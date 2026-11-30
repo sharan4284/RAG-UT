@@ -1,0 +1,1622 @@
+"""
+Microsoft Excel Desktop & File-Level Automation Engine.
+Integrates xlwings (live COM connection to open Microsoft Excel on Windows) and
+openpyxl (atomic file-level engine preserving .xlsm VBA macros, ListObject tables,
+trailing aggregate formulas, native dates, currency formatting, filters & freeze panes).
+
+Strict Safety Rule:
+- Never modifies an actively open Microsoft Excel workbook with openpyxl.
+  Updates open workbooks live through xlwings COM and verifies written cell values via Excel Range readback.
+- Uses openpyxl atomically for closed workbooks, then re-opens read-only to verify saved cells on disk.
+"""
+
+import ctypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import logging
+from contextlib import contextmanager
+from datetime import datetime, date
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.filters import AutoFilter
+from openpyxl.worksheet.table import Table, TableColumn, TableStyleInfo
+
+from app.core.config import get_settings, resolve_local_workbook_path
+
+try:
+    import xlwings as xw
+    HAS_XLWINGS = True
+except Exception:
+    xw = None
+    HAS_XLWINGS = False
+
+try:
+    import pythoncom
+    HAS_PYTHONCOM = True
+except Exception:
+    pythoncom = None
+    HAS_PYTHONCOM = False
+
+logger = logging.getLogger(__name__)
+
+
+class ExcelAutomationEngine:
+    """Unified Microsoft Excel Desktop (xlwings) + Atomic File (openpyxl) Engine."""
+
+    _env_cache_lock = threading.Lock()
+    _env_cache: Optional[Dict[str, Any]] = None
+    _env_cache_ts: float = 0.0
+    _ENV_CACHE_TTL_SEC: float = 3.0
+
+    @classmethod
+    def invalidate_env_cache(cls) -> None:
+        with cls._env_cache_lock:
+            cls._env_cache = None
+            cls._env_cache_ts = 0.0
+
+    HEADER_FILL = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    HEADER_FONT = Font(color="FFFFFF", bold=True, size=10.5, name="Calibri")
+    REVIEW_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    ALT_FILL = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    THIN_BORDER = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+
+    SYNONYM_GROUPS = [
+        {"date", "transaction date", "posting date", "posted date", "allocation date", "value date"},
+        {"reference number", "reference / cheque no", "transaction id", "ref", "ref no", "reference", "cheque no", "txn id"},
+        {"description", "details", "particulars", "narration", "memo", "title", "equipment name"},
+        {"debit", "debit amount", "withdrawal", "dr", "paid out"},
+        {"credit", "credit amount", "deposit", "cr", "paid in"},
+        {"amount", "value", "extracted value", "total amount", "cost", "price", "unit price", "fee"},
+        {"balance", "running balance", "closing balance"},
+        {"signal id", "signal_id", "signal / gear id", "signal number", "signal no", "gear id", "gear no", "sig id", "signal"},
+        {"signal type", "equipment type", "type", "category"},
+        {"location", "station", "zone", "site", "area"},
+        {"indication", "aspect", "status", "state", "route / aspect"},
+        {"equipment id", "item no", "item code", "part sku", "sku", "id", "code", "component id"},
+        {"quantity", "qty", "count", "units", "credits"},
+        {"remarks", "notes", "comment", "comments", "observation", "validation status"},
+        {"unit", "uom"},
+        {"confidence", "score"},
+        {"source document", "document", "document name", "filename", "source"},
+        {"page", "page number", "page reference", "page ref"},
+        {"field name", "field", "parameter", "attribute"},
+    ]
+
+    PRIMARY_KEY_CANDIDATES = {
+        "signal id", "signal / gear id", "signal number", "signal no", "equipment id", "component id",
+        "part sku", "item no", "item code", "reference / cheque no", "reference number",
+        "transaction id", "waybill id", "invoice number", "invoice no", "id", "code", "course code",
+    }
+
+    DATE_COL_HINTS = {"date", "transaction date", "posting date", "posted date", "value date", "allocation date"}
+    CURRENCY_COL_HINTS = {"debit", "debit amount", "credit", "credit amount", "amount", "balance", "closing balance", "running balance", "fee", "price", "unit price", "total amount", "cost"}
+
+    @staticmethod
+    @contextmanager
+    def _com_context():
+        """Initializes COM apartment safely for the current thread and balances only if succeeded."""
+        should_uninit = False
+        if os.name == "nt":
+            try:
+                ole32 = ctypes.windll.ole32
+                hr = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+                # 0 = S_OK, 1 = S_FALSE (both require matching CoUninitialize per MSDN)
+                if hr in (0, 1):
+                    should_uninit = True
+            except Exception:
+                pass
+        try:
+            yield
+        finally:
+            if should_uninit:
+                try:
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _agent_request(endpoint: str, payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """Optionally forwards desktop Excel COM calls to standalone windows excel_agent.py when EXCEL_AGENT_URL is set."""
+        base = (get_settings().excel_agent_url or "").strip().rstrip("/")
+        if not base:
+            return None
+        import httpx
+        with httpx.Client(timeout=30.0) as client:
+            if payload is None:
+                resp = client.get(f"{base}{endpoint}")
+            else:
+                resp = client.post(f"{base}{endpoint}", json=payload)
+            if resp.status_code >= 400:
+                detail = resp.json().get("detail", resp.text) if resp.text else str(resp.status_code)
+                if resp.status_code == 404:
+                    raise FileNotFoundError(detail)
+                if resp.status_code in (403, 423):
+                    raise PermissionError(detail)
+                raise RuntimeError(detail)
+            return resp.json()
+
+    @classmethod
+    def detect_excel_installation(cls, force_refresh: bool = False) -> Dict[str, Any]:
+        delegated = cls._agent_request("/health")
+        if delegated is not None:
+            return delegated
+
+        now = time.monotonic()
+        if not force_refresh:
+            with cls._env_cache_lock:
+                if cls._env_cache is not None and (now - cls._env_cache_ts) < cls._ENV_CACHE_TTL_SEC:
+                    return dict(cls._env_cache)
+
+        candidates = [
+            r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"C:\Program Files\Microsoft Office\Office16\EXCEL.EXE",
+            r"C:\Program Files\Microsoft Office\Office15\EXCEL.EXE",
+        ]
+        found_exe = next((p for p in candidates if Path(p).exists()), shutil.which("excel"))
+        open_books = cls.list_open_workbooks()
+        payload = {
+            "excel_installed": bool(found_exe),
+            "excel_executable": found_exe,
+            "xlwings_available": HAS_XLWINGS,
+            "openpyxl_available": True,
+            "open_workbooks_count": len(open_books),
+            "open_workbooks": open_books,
+            "execution_mode": "local_interactive_session",
+            "status": "EXCEL_OPEN" if open_books else ("EXCEL_INSTALLED" if found_exe else "FILE_MODE_ONLY"),
+        }
+        with cls._env_cache_lock:
+            cls._env_cache = dict(payload)
+            cls._env_cache_ts = time.monotonic()
+        return payload
+
+    @classmethod
+    def _candidate_onedrive_roots(cls) -> List[Path]:
+        roots: List[Path] = []
+        for env_key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            val = os.environ.get(env_key)
+            if val and Path(val).exists():
+                roots.append(Path(val).resolve())
+        for fallback in (
+            Path.home() / "OneDrive",
+            Path.home() / "Documents",
+            Path.home() / "Desktop",
+            Path.home() / "Downloads",
+            get_settings().output_path,
+        ):
+            if fallback.exists() and fallback.resolve() not in roots:
+                roots.append(fallback.resolve())
+        roots.extend(get_settings().allowed_local_roots)
+        dedup: List[Path] = []
+        seen = set()
+        for r in roots:
+            key = str(r).lower()
+            if key not in seen and r.exists():
+                seen.add(key)
+                dedup.append(r)
+        return dedup
+
+    @classmethod
+    def _resolve_com_book_local_path(cls, bk) -> Optional[Path]:
+        """Resolves a COM Workbook object's path to a real local Path, translating OneDrive/SharePoint https URLs."""
+        try:
+            full = (getattr(bk, "fullname", "") or "").strip()
+        except Exception:
+            full = ""
+        try:
+            bk_name = (getattr(bk, "name", "") or "").strip()
+        except Exception:
+            bk_name = ""
+
+        if not full:
+            return None
+
+        # Standard local filesystem path
+        if not full.lower().startswith(("http://", "https://", "file://")):
+            p = Path(full)
+            if p.suffix.lower() in (".xlsx", ".xlsm") and p.exists():
+                return p.resolve()
+            return None
+
+        # file:// URI
+        if full.lower().startswith("file://"):
+            parsed = urlparse(full)
+            local_str = unquote(parsed.path).lstrip("/")
+            p = Path(local_str)
+            if p.suffix.lower() in (".xlsx", ".xlsm") and p.exists():
+                return p.resolve()
+
+        # OneDrive / SharePoint https://d.docs.live.net/<cid>/... URL returned by Excel COM
+        parsed = urlparse(full)
+        rel_parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+        if rel_parts:
+            roots = cls._candidate_onedrive_roots()
+            for root in roots:
+                for start_idx in range(len(rel_parts)):
+                    candidate = root.joinpath(*rel_parts[start_idx:])
+                    if candidate.suffix.lower() in (".xlsx", ".xlsm") and candidate.exists():
+                        return candidate.resolve()
+            # Direct filename fallback inside root directories if URL path layout differs
+            fname = rel_parts[-1] if rel_parts else bk_name
+            if fname and Path(fname).suffix.lower() in (".xlsx", ".xlsm"):
+                for root in roots:
+                    direct = root / fname
+                    if direct.exists():
+                        return direct.resolve()
+        return None
+
+    @classmethod
+    def list_open_workbooks(cls) -> List[Dict[str, Any]]:
+        """Lists workbooks currently open inside running Microsoft Excel instances."""
+        if not HAS_XLWINGS:
+            return []
+        result: List[Dict[str, Any]] = []
+        seen_paths = set()
+        with cls._com_context():
+            try:
+                for app in list(xw.apps):
+                    try:
+                        for bk in list(app.books):
+                            resolved_p = cls._resolve_com_book_local_path(bk)
+                            if resolved_p is None:
+                                continue
+                            key = str(resolved_p).lower()
+                            if key in seen_paths:
+                                continue
+                            seen_paths.add(key)
+                            sheets = [s.name for s in bk.sheets]
+                            active_sheet = bk.sheets.active.name if sheets else "Sheet1"
+                            result.append({
+                                "name": bk.name,
+                                "file_path": str(resolved_p),
+                                "sheets": sheets,
+                                "active_sheet": active_sheet,
+                            })
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        return result
+
+    @classmethod
+    def _find_open_xlwings_book(cls, target_path: Path):
+        """Must be called with COM initialized inside the caller thread."""
+        if not HAS_XLWINGS:
+            return None
+        resolved_target = str(target_path.resolve()).lower()
+        target_name = target_path.name.lower()
+        for app in list(xw.apps):
+            try:
+                for bk in list(app.books):
+                    resolved_com = cls._resolve_com_book_local_path(bk)
+                    if resolved_com is not None and str(resolved_com).lower() == resolved_target:
+                        return bk
+                    # Secondary match by workbook name + matching parent folder only if fullname was a OneDrive cloud URL
+                    full = (getattr(bk, "fullname", "") or "").strip()
+                    if full.lower().startswith("https://") and (getattr(bk, "name", "") or "").lower() == target_name:
+                        parent_hint = target_path.parent.name.lower()
+                        if resolved_com is None and parent_hint and parent_hint in unquote(full).lower():
+                            return bk
+            except Exception:
+                continue
+        return None
+
+    @classmethod
+    def open_native_file_dialog(cls, initial_dir: Optional[str] = None) -> Optional[str]:
+        """Opens a native Windows Explorer file dialog in an isolated main-thread GUI subprocess."""
+        start_dir = initial_dir
+        if not start_dir:
+            docs_dir = Path.home() / "Documents"
+            out_dir = get_settings().output_path
+            start_dir = str(docs_dir if docs_dir.exists() else out_dir)
+
+        tk_script = (
+            "import sys, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "root = tk.Tk()\n"
+            "root.withdraw()\n"
+            "try:\n"
+            "    root.attributes('-topmost', True)\n"
+            "    root.update()\n"
+            "except Exception:\n"
+            "    pass\n"
+            "sel = filedialog.askopenfilename(\n"
+            "    parent=root,\n"
+            "    title='Select Microsoft Excel Workbook (.xlsx or .xlsm)',\n"
+            "    initialdir=sys.argv[1],\n"
+            "    filetypes=[('Microsoft Excel Workbooks', '*.xlsx *.xlsm'), ('Excel Workbook', '*.xlsx'), ('Macro-Enabled Workbook', '*.xlsm')]\n"
+            ")\n"
+            "try:\n"
+            "    root.destroy()\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print(sel or '')\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", tk_script, start_dir],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            chosen = (proc.stdout or "").strip()
+            return chosen or None
+        except Exception as exc:
+            logger.warning(f"Native OS file dialog unavailable ({exc})")
+            return None
+
+    @classmethod
+    def browse_filesystem(cls, dir_path: Optional[str] = None) -> Dict[str, Any]:
+        """Lists permitted local folders and .xlsx/.xlsm workbooks for instant in-app browsing."""
+        settings = get_settings()
+        allowed_roots = settings.allowed_local_roots
+
+        quick_places: List[Dict[str, str]] = []
+        candidates = [
+            ("Outputs Folder", settings.output_path),
+            ("Project Root", settings.output_path.parent.parent),
+            ("OneDrive", Path.home() / "OneDrive"),
+            ("Documents", Path.home() / "Documents"),
+            ("Desktop", Path.home() / "Desktop"),
+            ("Downloads", Path.home() / "Downloads"),
+        ]
+        seen_q = set()
+        for label, p in candidates:
+            if p.exists():
+                rp = str(p.resolve())
+                if rp.lower() not in seen_q:
+                    seen_q.add(rp.lower())
+                    quick_places.append({"label": label, "path": rp})
+
+        if dir_path:
+            target = Path(dir_path.strip()).resolve()
+        else:
+            target = settings.output_path.resolve() if settings.output_path.exists() else Path.home().resolve()
+
+        in_scope = any(target == r or r in target.parents for r in allowed_roots)
+        if not in_scope:
+            raise PermissionError("Requested folder is outside permitted user/project directories.")
+        if not target.exists() or not target.is_dir():
+            raise FileNotFoundError(f"Directory not found: {target}")
+
+        parent = target.parent
+        parent_in_scope = parent != target and any(parent == r or r in parent.parents for r in allowed_roots)
+
+        skip_dirs = {"node_modules", ".git", "__pycache__", ".venv", "venv", ".excel_backups", "chroma_db"}
+        directories: List[Dict[str, str]] = []
+        workbooks: List[Dict[str, Any]] = []
+        for entry in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if entry.name.startswith("~$"):
+                continue
+            try:
+                if entry.is_dir():
+                    if entry.name in skip_dirs or entry.name.startswith("."):
+                        continue
+                    directories.append({"name": entry.name, "path": str(entry.resolve())})
+                elif entry.is_file() and entry.suffix.lower() in (".xlsx", ".xlsm"):
+                    st = entry.stat()
+                    workbooks.append({
+                        "name": entry.name,
+                        "file_path": str(entry.resolve()),
+                        "size_kb": round(st.st_size / 1024, 1),
+                        "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(),
+                    })
+            except PermissionError:
+                continue
+
+        return {
+            "current_dir": str(target),
+            "parent_dir": str(parent) if parent_in_scope else None,
+            "quick_places": quick_places,
+            "directories": directories,
+            "workbooks": workbooks,
+        }
+
+    @classmethod
+    def open_workbook_in_desktop_excel(cls, file_path_str: str, approved_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+        cls.invalidate_env_cache()
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            raise FileNotFoundError(f"Workbook not found: {p}")
+
+        # Repair any stale ListObject table autoFilter mismatch from older runs before Excel Desktop opens it
+        try:
+            cls._repair_openpyxl_table_filters(p)
+        except Exception as repair_exc:
+            logger.debug(f"Table metadata pre-open check note: {repair_exc}")
+
+        if not HAS_XLWINGS or os.name != "nt":
+            if os.name == "nt":
+                os.startfile(str(p))
+            return {"opened": True, "method": "os_startfile", "file_path": str(p)}
+
+        with cls._com_context():
+            try:
+                bk = cls._find_open_xlwings_book(p)
+                if bk is not None:
+                    try:
+                        bk.app.visible = True
+                        bk.activate()
+                    except Exception:
+                        pass
+                    return {
+                        "opened": True,
+                        "method": "xlwings_com",
+                        "file_path": str(p),
+                        "sheets": [s.name for s in bk.sheets],
+                    }
+                # If Excel Desktop is already open, attach directly via COM; otherwise launch via Shell (os.startfile)
+                if list(xw.apps):
+                    bk = xw.apps.active.books.open(str(p))
+                    try:
+                        bk.app.visible = True
+                    except Exception:
+                        pass
+                    return {
+                        "opened": True,
+                        "method": "xlwings_com",
+                        "file_path": str(p),
+                        "sheets": [s.name for s in bk.sheets],
+                    }
+            except Exception as com_exc:
+                logger.warning(f"Excel COM open fallback to OS shell for '{p.name}': {com_exc}")
+
+        os.startfile(str(p))
+        return {"opened": True, "method": "os_startfile", "file_path": str(p)}
+
+    @classmethod
+    def inspect_workbook(
+        cls, file_path_str: str, approved_paths: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Reads worksheets, Row 1 headers, row counts, and live Excel status safely."""
+        cls.invalidate_env_cache()
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            # Convenience fallback: resolve bare filenames (e.g. "ExcelFlow_Auto_Output.xlsx") inside backend/outputs/
+            raw_clean = (file_path_str or "").strip().strip('"').strip("'")
+            if raw_clean and not Path(raw_clean).is_absolute() and Path(raw_clean).parent == Path("."):
+                alt = (get_settings().output_path / raw_clean).resolve()
+                if alt.exists():
+                    p = alt
+        if not p.exists():
+            raise FileNotFoundError(f"Excel workbook not found: {p}")
+
+        with cls._com_context():
+            try:
+                open_bk = cls._find_open_xlwings_book(p)
+                if open_bk is not None:
+                    sheets_meta: List[Dict[str, Any]] = []
+                    for ws in open_bk.sheets:
+                        used = ws.used_range
+                        vals = used.value if used else []
+                        if vals is None:
+                            vals = []
+                        elif vals and not isinstance(vals[0], list):
+                            vals = [vals]
+                        headers = [str(c).strip() for c in vals[0] if c is not None and str(c).strip()] if vals else []
+                        data_rows = []
+                        for r in vals[1:9]:
+                            if any(c is not None and str(c).strip() != "" for c in r):
+                                data_rows.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+                        sheets_meta.append({
+                            "sheet_name": ws.name,
+                            "headers": headers,
+                            "column_types": cls._infer_column_types(headers, data_rows),
+                            "row_count": max(0, len(vals) - (1 if headers else 0)),
+                            "has_formulas": any(isinstance(c, str) and c.startswith("=") for r in vals[1:] for c in r if c is not None),
+                            "preview_rows": data_rows,
+                        })
+                    return {
+                        "workbook_name": p.name,
+                        "file_path": str(p),
+                        "is_open_in_excel": True,
+                        "is_macro_enabled": p.suffix.lower() == ".xlsm",
+                        "sheets": sheets_meta,
+                    }
+            except Exception as e:
+                logger.debug(f"Live Excel inspect fallback to openpyxl: {e}")
+
+        # Closed workbook -> read cleanly via openpyxl read_only
+        wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
+        sheets_meta = []
+        try:
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                rows_iter = ws.iter_rows(values_only=True)
+                all_rows = []
+                for r_idx, r in enumerate(rows_iter):
+                    if r_idx > 2500:
+                        break
+                    all_rows.append(r)
+
+                headers: List[str] = []
+                if all_rows:
+                    headers = [str(c).strip() for c in all_rows[0] if c is not None and str(c).strip()]
+
+                preview_rows: List[List[str]] = []
+                non_empty_data = 0
+                has_formulas = False
+                for row in all_rows[1:]:
+                    if any(c is not None and str(c).strip() != "" for c in row):
+                        non_empty_data += 1
+                        if any(isinstance(c, str) and c.strip().startswith("=") for c in row):
+                            has_formulas = True
+                        if len(preview_rows) < 8:
+                            col_lim = len(headers) or len(row)
+                            preview_rows.append(["" if c is None else str(c) for c in row[:col_lim]])
+
+                col_types = cls._infer_column_types(headers, preview_rows)
+                sheets_meta.append({
+                    "sheet_name": sname,
+                    "headers": headers,
+                    "column_types": col_types,
+                    "row_count": non_empty_data,
+                    "has_formulas": has_formulas,
+                    "preview_rows": preview_rows,
+                })
+        finally:
+            wb.close()
+
+        return {
+            "workbook_name": p.name,
+            "file_path": str(p),
+            "is_open_in_excel": False,
+            "is_macro_enabled": p.suffix.lower() == ".xlsm",
+            "sheets": sheets_meta,
+        }
+
+    @classmethod
+    def create_new_workbook(
+        cls,
+        file_path_str: str,
+        worksheet_name: str = "Extracted_Data",
+        headers: Optional[List[str]] = None,
+        approved_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if p.suffix.lower() == ".xlsm":
+            raise ValueError("Creating brand-new macro-enabled .xlsm templates from scratch is unsupported; select an existing .xlsm or create .xlsx.")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        clean_tab = cls.sanitize_sheet_name(worksheet_name or "Extracted_Data")
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = clean_tab
+        ws.views.sheetView[0].showGridLines = True
+
+        if headers:
+            cls._write_styled_headers_openpyxl(ws, headers)
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+            cls._autofit_columns(ws)
+
+        wb.save(str(p))
+        wb.close()
+        return cls.inspect_workbook(str(p), approved_paths=approved_paths)
+
+    @classmethod
+    def create_worksheet(
+        cls,
+        file_path_str: str,
+        worksheet_name: str,
+        headers: Optional[List[str]] = None,
+        approved_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            raise FileNotFoundError(f"Workbook not found: {p}")
+        clean_tab = cls.sanitize_sheet_name(worksheet_name)
+
+        with cls._com_context():
+            open_bk = cls._find_open_xlwings_book(p)
+            if open_bk is not None:
+                if clean_tab not in [s.name for s in open_bk.sheets]:
+                    ws = open_bk.sheets.add(name=clean_tab, after=open_bk.sheets[-1])
+                    if headers:
+                        ws.range("A1").value = [headers]
+                        cls._style_headers_xlwings(ws, len(headers))
+                open_bk.save()
+                return cls.inspect_workbook(str(p), approved_paths=approved_paths)
+
+        keep_vba = p.suffix.lower() == ".xlsm"
+        wb = openpyxl.load_workbook(str(p), keep_vba=keep_vba)
+        if clean_tab not in wb.sheetnames:
+            ws = wb.create_sheet(title=clean_tab)
+            ws.views.sheetView[0].showGridLines = True
+            if headers:
+                cls._write_styled_headers_openpyxl(ws, headers)
+                ws.freeze_panes = "A2"
+                ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+                cls._autofit_columns(ws)
+        cls._atomic_save_openpyxl(wb, p)
+        return cls.inspect_workbook(str(p), approved_paths=approved_paths)
+
+    @classmethod
+    def suggest_column_mapping(
+        cls, records: List[Dict[str, Any]], target_headers: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        source_fields = cls._collect_source_fields(records)
+        if not target_headers:
+            proposed = list(source_fields)
+            for meta in ("Source Document", "Page"):
+                if meta not in proposed:
+                    proposed.append(meta)
+            mapping = {h: h for h in proposed}
+            return {
+                "target_headers": proposed,
+                "source_fields": source_fields,
+                "suggested_mapping": mapping,
+                "ambiguous_fields": [],
+                "unmapped_source_fields": [],
+                "incompatible_columns": False,
+                "requires_user_approval": False,
+                "is_new_schema": True,
+                "preview_rows": cls._preview_rows(records, proposed, mapping),
+            }
+
+        # Global pairwise scoring for highest-accuracy mapping (Transaction Date -> Date, Reference Number -> Transaction ID, etc.)
+        pairs: List[Tuple[float, str, str]] = []
+        for tgt in target_headers:
+            for src in source_fields:
+                sc = cls._similarity(tgt, src)
+                if sc >= 0.52:
+                    pairs.append((sc, tgt, src))
+        pairs.sort(key=lambda x: x[0], reverse=True)
+
+        mapping: Dict[str, str] = {}
+        used_sources = set()
+        ambiguous: List[Dict[str, Any]] = []
+        for sc, tgt, src in pairs:
+            if tgt in mapping or src in used_sources:
+                continue
+            mapping[tgt] = src
+            used_sources.add(src)
+            if sc < 0.78:
+                ambiguous.append({
+                    "target_column": tgt,
+                    "suggested_source": src,
+                    "confidence": round(sc, 2),
+                })
+
+        unmapped_sources = [s for s in source_fields if s not in used_sources]
+        non_meta_mapped = [
+            k for k in mapping.keys()
+            if cls._norm_name(k) not in ("source document", "page", "page number", "page reference", "confidence")
+        ]
+        incompatible = (len(non_meta_mapped) == 0 and len(source_fields) > 0)
+        return {
+            "target_headers": list(target_headers),
+            "source_fields": source_fields,
+            "suggested_mapping": mapping,
+            "ambiguous_fields": ambiguous,
+            "unmapped_source_fields": unmapped_sources,
+            "incompatible_columns": incompatible,
+            "requires_user_approval": incompatible or bool(ambiguous),
+            "is_new_schema": False,
+            "preview_rows": cls._preview_rows(records, list(target_headers), mapping),
+        }
+
+    @classmethod
+    def update_workbook_records(
+        cls,
+        file_path_str: str,
+        worksheet_name: Optional[str],
+        records_to_insert: List[Dict[str, Any]],
+        column_mapping: Optional[Dict[str, str]] = None,
+        duplicate_handling: str = "update_existing",
+        create_missing_columns: bool = True,
+        force_incompatible_columns: bool = False,
+        approved_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Automatically chooses:
+        - Live Microsoft Excel Desktop COM update (xlwings) when workbook is currently open in Excel.
+        - Atomic openpyxl file update (preserving .xlsm macros, tables & formulas) when workbook is closed.
+        Saves the workbook cleanly and verifies written cells afterwards.
+        """
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            raise FileNotFoundError(f"Target workbook does not exist: {p}")
+
+        clean_tab = cls.sanitize_sheet_name(worksheet_name or "Extracted_Data")
+        if not records_to_insert:
+            return {
+                "status": "Synchronized",
+                "workbook_name": p.name,
+                "file_path": str(p),
+                "worksheet_name": clean_tab,
+                "engine_used": "none",
+                "live_excel_updated": False,
+                "rows_added": 0,
+                "rows_updated": 0,
+                "duplicates_skipped": 0,
+                "columns_added": 0,
+                "total_rows": 0,
+                "inserted_row_numbers": [],
+                "mapping_used": {},
+                "backup_created": "",
+                "verified": True,
+                "verification_details": "No candidate rows to insert.",
+            }
+
+        delegated = cls._agent_request("/update", {
+            "file_path": str(p),
+            "worksheet_name": clean_tab,
+            "records": records_to_insert,
+            "column_mapping": column_mapping,
+            "duplicate_handling": duplicate_handling,
+            "create_missing_columns": create_missing_columns,
+            "force_incompatible_columns": force_incompatible_columns,
+            "approved_paths": approved_paths,
+        })
+        if delegated is not None:
+            return delegated
+
+        # Check if Excel is actively controlling this workbook via COM!
+        with cls._com_context():
+            open_bk = cls._find_open_xlwings_book(p)
+            if open_bk is not None:
+                return cls._update_via_xlwings_live(
+                    book=open_bk,
+                    path=p,
+                    sheet_name=clean_tab,
+                    records=records_to_insert,
+                    column_mapping=column_mapping,
+                    duplicate_handling=duplicate_handling,
+                    create_missing_columns=create_missing_columns,
+                    force_incompatible_columns=force_incompatible_columns,
+                )
+
+        return cls._update_via_openpyxl_closed(
+            path=p,
+            sheet_name=clean_tab,
+            records=records_to_insert,
+            column_mapping=column_mapping,
+            duplicate_handling=duplicate_handling,
+            create_missing_columns=create_missing_columns,
+            force_incompatible_columns=force_incompatible_columns,
+        )
+
+    # ── OpenPyXL Atomic Closed-Workbook Writer ───────────────────────────
+
+    @classmethod
+    def _update_via_openpyxl_closed(
+        cls,
+        path: Path,
+        sheet_name: str,
+        records: List[Dict[str, Any]],
+        column_mapping: Optional[Dict[str, str]],
+        duplicate_handling: str,
+        create_missing_columns: bool,
+        force_incompatible_columns: bool,
+    ) -> Dict[str, Any]:
+        # Timestamped safety backup before mutation (placed in .backups/ subfolder to keep target folder clean)
+        backup_dir = path.parent / ".excel_backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = backup_dir / f"{path.stem}_{ts}{path.suffix}.bak"
+        shutil.copy2(str(path), str(backup_path))
+
+        keep_vba = path.suffix.lower() == ".xlsm"
+        try:
+            wb = openpyxl.load_workbook(str(path), keep_vba=keep_vba)
+        except PermissionError as pe:
+            raise PermissionError(
+                f"Workbook '{path.name}' is locked by another process ({pe}). Close or unlock it and retry."
+            ) from pe
+
+        if sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+        else:
+            ws = wb.create_sheet(title=sheet_name)
+            ws.views.sheetView[0].showGridLines = True
+
+        existing_headers: List[str] = []
+        if ws.max_row >= 1:
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(row=1, column=c).value
+                if v is not None and str(v).strip():
+                    existing_headers.append(str(v).strip())
+
+        columns_added = 0
+        if not existing_headers:
+            suggestion = cls.suggest_column_mapping(records, None)
+            existing_headers = suggestion["target_headers"]
+            effective_mapping = column_mapping or suggestion["suggested_mapping"]
+            cls._write_styled_headers_openpyxl(ws, existing_headers)
+            ws.freeze_panes = "A2"
+            columns_added = len(existing_headers)
+        else:
+            if column_mapping:
+                effective_mapping = dict(column_mapping)
+            else:
+                suggestion = cls.suggest_column_mapping(records, existing_headers)
+                if suggestion.get("incompatible_columns") and not force_incompatible_columns:
+                    wb.close()
+                    return {
+                        "status": "awaiting_approval",
+                        "workbook_name": path.name,
+                        "file_path": str(path),
+                        "worksheet_name": sheet_name,
+                        "engine_used": "openpyxl",
+                        "live_excel_updated": False,
+                        "rows_added": 0,
+                        "rows_updated": 0,
+                        "duplicates_skipped": 0,
+                        "columns_added": 0,
+                        "total_rows": ws.max_row,
+                        "inserted_row_numbers": [],
+                        "mapping_used": suggestion.get("suggested_mapping", {}),
+                        "backup_created": str(backup_path),
+                        "verified": False,
+                        "error_message": (
+                            f"Worksheet '{sheet_name}' columns ({', '.join(existing_headers)}) differ from document fields "
+                            f"({', '.join(suggestion['source_fields'][:6])}). Review column mapping or enable 'Separate worksheet per document'."
+                        ),
+                    }
+                effective_mapping = suggestion["suggested_mapping"]
+
+            if create_missing_columns:
+                mapped_srcs = set(effective_mapping.values())
+                unmapped_srcs = [s for s in cls._collect_source_fields(records) if s not in mapped_srcs]
+                for tgt_col in list(effective_mapping.keys()):
+                    if tgt_col and tgt_col not in existing_headers:
+                        existing_headers.append(tgt_col)
+                        c = ws.cell(row=1, column=len(existing_headers), value=tgt_col)
+                        cls._style_single_header(c)
+                        columns_added += 1
+                if not column_mapping and unmapped_srcs:
+                    for src_col in unmapped_srcs:
+                        if src_col not in existing_headers:
+                            existing_headers.append(src_col)
+                            effective_mapping[src_col] = src_col
+                            c = ws.cell(row=1, column=len(existing_headers), value=src_col)
+                            cls._style_single_header(c)
+                            columns_added += 1
+
+        # Scan existing rows, preserve trailing summary formula row (e.g. =SUM(D2:D10)), and build PK index
+        existing_signatures = set()
+        pk_col_idx = cls._find_primary_key_col(existing_headers)
+        pk_to_row: Dict[str, Tuple[int, Tuple[str, ...]]] = {}
+        summary_formula_row: Optional[int] = None
+        last_data_row = 1
+
+        for r in range(2, ws.max_row + 1):
+            row_vals = [ws.cell(row=r, column=c).value for c in range(1, len(existing_headers) + 1)]
+            if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                continue
+
+            has_agg_formula = any(
+                isinstance(v, str) and v.strip().startswith("=") and any(fn in v.upper() for fn in ("SUM(", "AVERAGE(", "COUNT(", "SUBTOTAL("))
+                for v in row_vals
+            )
+            has_total_lbl = any(
+                isinstance(v, str) and v.strip().lower() in ("total", "grand total", "summary total")
+                for v in row_vals
+            )
+            if has_agg_formula or has_total_lbl:
+                if summary_formula_row is None:
+                    summary_formula_row = r
+                continue
+
+            last_data_row = r
+            sig = tuple(cls._norm_cell(v) for v in row_vals)
+            existing_signatures.add(sig)
+            if pk_col_idx is not None:
+                pk_val = cls._norm_cell(row_vals[pk_col_idx])
+                if pk_val and pk_val not in ("-", "n/a"):
+                    pk_to_row[pk_val] = (r, sig)
+
+        new_rows: List[Tuple[Dict[str, Any], List[Any]]] = []
+        updated_rows_list: List[Tuple[int, Dict[str, Any], List[Any]]] = []
+        duplicates_skipped = 0
+
+        for rec in records:
+            flat = cls._record_to_flat_dict(rec)
+            row_vals: List[Any] = []
+            for h in existing_headers:
+                src_key = effective_mapping.get(h)
+                if not src_key:
+                    src_key = next((k for k in flat if cls._norm_name(k) == cls._norm_name(h)), None)
+                raw_v = flat.get(src_key, "") if src_key else ""
+                row_vals.append(cls._parse_typed_cell(h, raw_v))
+
+            non_meta = [
+                row_vals[i]
+                for i, h in enumerate(existing_headers)
+                if cls._norm_name(h) not in ("source document", "page", "page number", "page reference", "confidence")
+            ]
+            if not any(v is not None and str(v).strip() != "" for v in non_meta):
+                continue
+
+            sig = tuple(cls._norm_cell(v) for v in row_vals)
+            if duplicate_handling != "append_all" and sig in existing_signatures:
+                duplicates_skipped += 1
+                continue
+
+            did_update = False
+            if duplicate_handling == "update_existing" and pk_col_idx is not None:
+                pk_val = sig[pk_col_idx]
+                if pk_val in pk_to_row:
+                    t_row, old_sig = pk_to_row[pk_val]
+                    if sig != old_sig:
+                        updated_rows_list.append((t_row, rec, row_vals))
+                        existing_signatures.add(sig)
+                        pk_to_row[pk_val] = (t_row, sig)
+                        did_update = True
+                    else:
+                        duplicates_skipped += 1
+                        did_update = True
+
+            if not did_update:
+                existing_signatures.add(sig)
+                new_rows.append((rec, row_vals))
+
+        # Apply in-place updates
+        for target_r, rec_meta, vals in updated_rows_list:
+            cls._write_row_openpyxl(ws, target_r, existing_headers, vals, rec_meta)
+
+        inserted_row_numbers: List[int] = []
+        inserted_count = len(new_rows)
+        if inserted_count > 0:
+            insert_start = (last_data_row + 1) if summary_formula_row is not None else (last_data_row + 1 if last_data_row >= 2 else 2)
+            if summary_formula_row is not None and insert_start <= summary_formula_row:
+                ws.insert_rows(summary_formula_row, amount=inserted_count)
+                cls._shift_summary_formulas(ws, summary_formula_row + inserted_count, insert_start - 1 + inserted_count)
+                insert_start = summary_formula_row
+
+            for offset, (rec_meta, vals) in enumerate(new_rows):
+                r_idx = insert_start + offset
+                inserted_row_numbers.append(r_idx)
+                cls._write_row_openpyxl(ws, r_idx, existing_headers, vals, rec_meta)
+
+            final_data_end = inserted_row_numbers[-1]
+        else:
+            final_data_end = max(last_data_row, 2)
+
+        # Keep AutoFilter & Excel ListObject table bounds + autoFilter.ref + TableColumns synchronized
+        cls._sync_worksheet_table_bounds(ws, sheet_name, existing_headers, final_data_end, is_xlsx=(path.suffix.lower() == ".xlsx"))
+
+        ws.freeze_panes = "A2"
+        cls._autofit_columns(ws)
+        total_rows_after = ws.max_row
+
+        cls._atomic_save_openpyxl(wb, path)
+
+        # Post-save disk verification
+        verified = False
+        details = ""
+        try:
+            v_wb = openpyxl.load_workbook(str(path), data_only=False, read_only=True)
+            v_ws = v_wb[sheet_name]
+            v_rows = v_ws.max_row or 0
+            if inserted_count == 0 or (inserted_row_numbers and v_rows >= inserted_row_numbers[-1]):
+                verified = True
+                details = f"Verified saved on disk ({v_rows} rows in '{sheet_name}')."
+            else:
+                details = f"Saved row mismatch ({v_rows} < {inserted_row_numbers[-1]})."
+            v_wb.close()
+        except Exception as ve:
+            details = f"Verification read error: {ve}"
+
+        return {
+            "status": "Synchronized" if verified else "Failed",
+            "workbook_name": path.name,
+            "file_path": str(path),
+            "worksheet_name": sheet_name,
+            "engine_used": "openpyxl",
+            "live_excel_updated": False,
+            "rows_added": inserted_count,
+            "rows_updated": len(updated_rows_list),
+            "duplicates_skipped": duplicates_skipped,
+            "columns_added": columns_added,
+            "total_rows": total_rows_after,
+            "inserted_row_numbers": inserted_row_numbers,
+            "mapping_used": effective_mapping,
+            "backup_created": str(backup_path),
+            "verified": verified,
+            "verification_details": details,
+        }
+
+    # ── Live Microsoft Excel Desktop Writer (xlwings COM) ────────────────
+
+    @classmethod
+    def _update_via_xlwings_live(
+        cls,
+        book: Any,
+        path: Path,
+        sheet_name: str,
+        records: List[Dict[str, Any]],
+        column_mapping: Optional[Dict[str, str]],
+        duplicate_handling: str,
+        create_missing_columns: bool,
+        force_incompatible_columns: bool,
+    ) -> Dict[str, Any]:
+        """Must run inside active COM context (caller wraps _co_init / _co_uninit)."""
+        sheet_names = [s.name for s in book.sheets]
+        if sheet_name in sheet_names:
+            ws = book.sheets[sheet_name]
+        else:
+            ws = book.sheets.add(name=sheet_name, after=book.sheets[-1])
+
+        used = ws.used_range
+        vals = used.value if used else []
+        if vals is None:
+            vals = []
+        elif vals and not isinstance(vals[0], list):
+            vals = [vals]
+
+        existing_headers = [str(c).strip() for c in vals[0] if c is not None and str(c).strip()] if vals else []
+        columns_added = 0
+        if not existing_headers:
+            suggestion = cls.suggest_column_mapping(records, None)
+            existing_headers = suggestion["target_headers"]
+            effective_mapping = column_mapping or suggestion["suggested_mapping"]
+            ws.range("A1").value = [existing_headers]
+            cls._style_headers_xlwings(ws, len(existing_headers))
+            columns_added = len(existing_headers)
+        else:
+            if column_mapping:
+                effective_mapping = dict(column_mapping)
+            else:
+                suggestion = cls.suggest_column_mapping(records, existing_headers)
+                if suggestion.get("incompatible_columns") and not force_incompatible_columns:
+                    return {
+                        "status": "awaiting_approval",
+                        "workbook_name": path.name,
+                        "file_path": str(path),
+                        "worksheet_name": sheet_name,
+                        "engine_used": "xlwings_live",
+                        "live_excel_updated": True,
+                        "rows_added": 0,
+                        "rows_updated": 0,
+                        "duplicates_skipped": 0,
+                        "columns_added": 0,
+                        "total_rows": len(vals),
+                        "inserted_row_numbers": [],
+                        "mapping_used": suggestion.get("suggested_mapping", {}),
+                        "backup_created": "",
+                        "verified": False,
+                        "error_message": f"Open worksheet '{sheet_name}' columns differ from document fields; approve mapping before inserting.",
+                    }
+                effective_mapping = suggestion["suggested_mapping"]
+
+            if create_missing_columns:
+                mapped_srcs = set(effective_mapping.values())
+                unmapped_srcs = [s for s in cls._collect_source_fields(records) if s not in mapped_srcs]
+                for tgt_col in list(effective_mapping.keys()):
+                    if tgt_col and tgt_col not in existing_headers:
+                        existing_headers.append(tgt_col)
+                        col_let = get_column_letter(len(existing_headers))
+                        ws.range(f"{col_let}1").value = tgt_col
+                        columns_added += 1
+                if not column_mapping and unmapped_srcs:
+                    for src_col in unmapped_srcs:
+                        if src_col not in existing_headers:
+                            existing_headers.append(src_col)
+                            effective_mapping[src_col] = src_col
+                            col_let = get_column_letter(len(existing_headers))
+                            ws.range(f"{col_let}1").value = src_col
+                            columns_added += 1
+
+        existing_signatures = set()
+        pk_col_idx = cls._find_primary_key_col(existing_headers)
+        pk_to_row: Dict[str, Tuple[int, Tuple[str, ...]]] = {}
+        last_data_row = 1
+        for idx_offset, r_vals in enumerate(vals[1:] if len(vals) > 1 else []):
+            row_idx = idx_offset + 2
+            padded = [r_vals[i] if i < len(r_vals) else None for i in range(len(existing_headers))]
+            if not any(v is not None and str(v).strip() != "" for v in padded):
+                continue
+            last_data_row = row_idx
+            sig = tuple(cls._norm_cell(v) for v in padded)
+            existing_signatures.add(sig)
+            if pk_col_idx is not None:
+                pk_val = cls._norm_cell(padded[pk_col_idx])
+                if pk_val and pk_val not in ("-", "n/a"):
+                    pk_to_row[pk_val] = (row_idx, sig)
+
+        new_rows: List[List[Any]] = []
+        updated_count = 0
+        duplicates_skipped = 0
+        for rec in records:
+            flat = cls._record_to_flat_dict(rec)
+            row_vals: List[Any] = []
+            for h in existing_headers:
+                src_key = effective_mapping.get(h) or next((k for k in flat if cls._norm_name(k) == cls._norm_name(h)), None)
+                row_vals.append(cls._parse_typed_cell(h, flat.get(src_key, "") if src_key else ""))
+            sig = tuple(cls._norm_cell(v) for v in row_vals)
+            if duplicate_handling != "append_all" and sig in existing_signatures:
+                duplicates_skipped += 1
+                continue
+            if duplicate_handling == "update_existing" and pk_col_idx is not None and sig[pk_col_idx] in pk_to_row:
+                t_row, old_sig = pk_to_row[sig[pk_col_idx]]
+                if sig != old_sig:
+                    ws.range(f"A{t_row}").value = row_vals
+                    existing_signatures.add(sig)
+                    pk_to_row[sig[pk_col_idx]] = (t_row, sig)
+                    updated_count += 1
+                    continue
+            existing_signatures.add(sig)
+            new_rows.append(row_vals)
+
+        inserted_row_numbers: List[int] = []
+        if new_rows:
+            start_row = last_data_row + 1 if last_data_row >= 2 else 2
+            ws.range(f"A{start_row}").value = new_rows
+            inserted_row_numbers = list(range(start_row, start_row + len(new_rows)))
+            # Apply date / currency formats live on inserted Excel columns
+            try:
+                end_row = inserted_row_numbers[-1]
+                for c_idx, h in enumerate(existing_headers, start=1):
+                    col_let = get_column_letter(c_idx)
+                    h_low = cls._norm_name(h)
+                    if h_low in cls.DATE_COL_HINTS:
+                        ws.range(f"{col_let}{start_row}:{col_let}{end_row}").number_format = "yyyy-mm-dd"
+                    elif h_low in cls.CURRENCY_COL_HINTS:
+                        ws.range(f"{col_let}{start_row}:{col_let}{end_row}").number_format = "#,##0.00"
+            except Exception:
+                pass
+
+        try:
+            ws.autofit("c")
+        except Exception:
+            pass
+        book.save()
+
+        # Verify live Excel cell readback across the whole inserted row
+        verified = True
+        details = f"Updated open Microsoft Excel live: +{len(new_rows)} rows, {updated_count} updated."
+        if inserted_row_numbers:
+            last_r = inserted_row_numbers[-1]
+            last_col = get_column_letter(len(existing_headers))
+            readback = ws.range(f"A{last_r}:{last_col}{last_r}").value
+            if not readback or not any(v is not None and str(v).strip() != "" for v in (readback if isinstance(readback, list) else [readback])):
+                verified = False
+                details = "Live Excel readback check failed."
+
+        return {
+            "status": "Synchronized" if verified else "Failed",
+            "workbook_name": path.name,
+            "file_path": str(path),
+            "worksheet_name": sheet_name,
+            "engine_used": "xlwings_live",
+            "live_excel_updated": True,
+            "rows_added": len(new_rows),
+            "rows_updated": updated_count,
+            "duplicates_skipped": duplicates_skipped,
+            "columns_added": columns_added,
+            "total_rows": (inserted_row_numbers[-1] if inserted_row_numbers else last_data_row),
+            "inserted_row_numbers": inserted_row_numbers,
+            "mapping_used": effective_mapping,
+            "backup_created": "",
+            "verified": verified,
+            "verification_details": details,
+        }
+
+    # ── Shared Styling, Typing & Utilities ───────────────────────────────
+
+    @classmethod
+    def _sync_worksheet_table_bounds(
+        cls, ws, sheet_name: str, existing_headers: List[str], final_data_end: int, is_xlsx: bool = True
+    ) -> None:
+        """Keeps worksheet auto_filter, ListObject Table ref, inner table.autoFilter, and tableColumns in strict sync."""
+        if not existing_headers:
+            return
+        last_col_let = get_column_letter(len(existing_headers))
+        target_ref = f"A1:{last_col_let}{max(final_data_end, 2)}"
+        ws.auto_filter.ref = target_ref
+
+        # Build deduplicated unique column names required by Excel ListObject XML schema
+        seen_names: Dict[str, int] = {}
+        unique_col_names: List[str] = []
+        for idx, raw_h in enumerate(existing_headers, start=1):
+            base = str(raw_h or f"Column_{idx}").strip() or f"Column_{idx}"
+            low = base.lower()
+            cnt = seen_names.get(low, 0) + 1
+            seen_names[low] = cnt
+            unique_col_names.append(base if cnt == 1 else f"{base}_{cnt}")
+
+        if ws.tables:
+            ws.auto_filter.ref = None  # Microsoft Excel COM rejects workbooks having both sheet auto_filter and Table.autoFilter
+            for tbl in ws.tables.values():
+                tbl.ref = target_ref
+                tbl.autoFilter = AutoFilter(ref=target_ref)
+                tbl.tableColumns = [TableColumn(id=i + 1, name=cname) for i, cname in enumerate(unique_col_names)]
+        elif is_xlsx and final_data_end >= 2:
+            try:
+                t_name = f"Tbl_{re.sub(r'[^A-Za-z0-9]', '', sheet_name)[:20] or 'Data'}"
+                if t_name not in ws.tables:
+                    tab = Table(displayName=t_name, ref=target_ref)
+                    tab.autoFilter = AutoFilter(ref=target_ref)
+                    tab.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+                    tab.tableColumns = [TableColumn(id=i + 1, name=cname) for i, cname in enumerate(unique_col_names)]
+                    ws.add_table(tab)
+                    ws.auto_filter.ref = None
+            except Exception:
+                ws.auto_filter.ref = target_ref
+        else:
+            ws.auto_filter.ref = target_ref
+
+    @classmethod
+    def _repair_openpyxl_table_filters(cls, path: Path) -> bool:
+        """Repairs any closed workbook where ListObject table.autoFilter or dual sheet auto_filter breaks Excel COM open."""
+        if path.suffix.lower() not in (".xlsx", ".xlsm") or not path.exists():
+            return False
+        keep_vba = path.suffix.lower() == ".xlsm"
+        wb = openpyxl.load_workbook(str(path), keep_vba=keep_vba)
+        changed = False
+        try:
+            for ws in wb.worksheets:
+                if not ws.tables:
+                    continue
+                for tbl in ws.tables.values():
+                    af_ref = getattr(getattr(tbl, "autoFilter", None), "ref", None)
+                    col_cnt = len(tbl.tableColumns or [])
+                    hdrs = [
+                        str(ws.cell(row=1, column=c).value or f"Col_{c}").strip()
+                        for c in range(1, max(ws.max_column, 1) + 1)
+                    ]
+                    if af_ref != tbl.ref or col_cnt != len(hdrs) or ws.auto_filter.ref is not None:
+                        cls._sync_worksheet_table_bounds(ws, ws.title, hdrs, max(ws.max_row, 2), is_xlsx=not keep_vba)
+                        changed = True
+            if changed:
+                cls._atomic_save_openpyxl(wb, path)
+                wb = None
+                return True
+        finally:
+            if wb is not None:
+                wb.close()
+        return False
+
+    @classmethod
+    def read_worksheet_snapshot(
+        cls,
+        file_path_str: str,
+        worksheet_name: Optional[str] = None,
+        approved_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Reads all headers & non-empty rows cleanly for bidirectional Excel <-> App synchronization."""
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            raise FileNotFoundError(f"Workbook not found: {p}")
+
+        headers: List[str] = []
+        rows_list: List[Dict[str, Any]] = []
+        chosen_sheet = cls.sanitize_sheet_name(worksheet_name) if worksheet_name else None
+
+        used_live = False
+        with cls._com_context():
+            try:
+                open_bk = cls._find_open_xlwings_book(p)
+                if open_bk is not None:
+                    sheet_names = [s.name for s in open_bk.sheets]
+                    target_name = chosen_sheet if (chosen_sheet and chosen_sheet in sheet_names) else (sheet_names[0] if sheet_names else "Sheet1")
+                    ws = open_bk.sheets[target_name]
+                    vals = ws.used_range.value if ws.used_range else []
+                    if vals is None:
+                        vals = []
+                    elif vals and not isinstance(vals[0], list):
+                        vals = [vals]
+                    if vals:
+                        headers = [str(c).strip() if c is not None else f"Col_{i+1}" for i, c in enumerate(vals[0])]
+                        for r_idx, row_vals in enumerate(vals[1:], start=2):
+                            padded = [row_vals[i] if i < len(row_vals) else None for i in range(len(headers))]
+                            if not any(v is not None and str(v).strip() != "" for v in padded):
+                                continue
+                            if any(isinstance(v, str) and v.strip().startswith("=") for v in padded):
+                                continue
+                            row_dict = {headers[i]: ("" if padded[i] is None else str(padded[i]).strip()) for i in range(len(headers))}
+                            rows_list.append({"row_number": r_idx, "cells": row_dict})
+                    chosen_sheet = target_name
+                    used_live = True
+            except Exception as exc:
+                logger.debug(f"Live snapshot read fallback to openpyxl: {exc}")
+
+        if not used_live:
+            wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
+            try:
+                target_name = chosen_sheet if (chosen_sheet and chosen_sheet in wb.sheetnames) else wb.sheetnames[0]
+                chosen_sheet = target_name
+                ws = wb[target_name]
+                for r_idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
+                    if r_idx == 1:
+                        headers = [str(c).strip() if c is not None else f"Col_{i+1}" for i, c in enumerate(row_vals)]
+                        continue
+                    if not headers:
+                        break
+                    padded = [row_vals[i] if i < len(row_vals) else None for i in range(len(headers))]
+                    if not any(v is not None and str(v).strip() != "" for v in padded):
+                        continue
+                    if any(isinstance(v, str) and v.strip().startswith("=") for v in padded):
+                        continue
+                    row_dict = {headers[i]: ("" if padded[i] is None else str(padded[i]).strip()) for i in range(len(headers))}
+                    rows_list.append({"row_number": r_idx, "cells": row_dict})
+            finally:
+                wb.close()
+
+        pk_col_idx = cls._find_primary_key_col(headers)
+        pk_header = headers[pk_col_idx] if pk_col_idx is not None and pk_col_idx < len(headers) else None
+        snapshot_map: Dict[str, Dict[str, Any]] = {}
+        for entry in rows_list:
+            pk_val = (entry["cells"].get(pk_header) if pk_header else None) or f"row_{entry['row_number']}"
+            snapshot_map[str(pk_val)] = {
+                "row_number": entry["row_number"],
+                "cells": entry["cells"],
+            }
+
+        return {
+            "workbook_name": p.name,
+            "file_path": str(p),
+            "worksheet_name": chosen_sheet or "Sheet1",
+            "headers": headers,
+            "primary_key_column": pk_header,
+            "rows": rows_list,
+            "snapshot": snapshot_map,
+            "engine_used": "xlwings_live" if used_live else "openpyxl",
+        }
+
+    @classmethod
+    def _atomic_save_openpyxl(cls, wb: openpyxl.Workbook, path: Path):
+        tmp_path = path.with_name(f".~tmp_{os.getpid()}_{path.name}")
+        try:
+            wb.save(str(tmp_path))
+            wb.close()
+            os.replace(str(tmp_path), str(path))
+        except PermissionError as pe:
+            try:
+                wb.close()
+            except Exception:
+                pass
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise PermissionError(
+                f"Workbook '{path.name}' is locked or read-only ({pe}). Close conflicting processes and retry."
+            ) from pe
+        except Exception:
+            try:
+                wb.close()
+            except Exception:
+                pass
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    @classmethod
+    def _write_styled_headers_openpyxl(cls, ws, headers: List[str]):
+        for c_idx, h in enumerate(headers, start=1):
+            c = ws.cell(row=1, column=c_idx, value=h)
+            cls._style_single_header(c)
+        ws.row_dimensions[1].height = 24
+
+    @classmethod
+    def _style_single_header(cls, cell):
+        cell.fill = cls.HEADER_FILL
+        cell.font = cls.HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = cls.THIN_BORDER
+
+    @staticmethod
+    def _style_headers_xlwings(ws, num_cols: int):
+        try:
+            rng = ws.range((1, 1), (1, max(num_cols, 1)))
+            rng.color = (30, 58, 95)
+            rng.api.Font.Color = 0xFFFFFF
+            rng.api.Font.Bold = True
+        except Exception:
+            pass
+
+    @classmethod
+    def _write_row_openpyxl(cls, ws, row_idx: int, headers: List[str], vals: List[Any], rec_meta: Dict[str, Any]):
+        is_uncertain = rec_meta.get("validation_status") == "needs_review"
+        for c_idx, (h, val) in enumerate(zip(headers, vals), start=1):
+            cell = ws.cell(row=row_idx, column=c_idx, value=val)
+            cell.border = cls.THIN_BORDER
+            if is_uncertain:
+                cell.fill = cls.REVIEW_FILL
+            elif row_idx % 2 == 0:
+                cell.fill = cls.ALT_FILL
+
+            h_low = cls._norm_name(h)
+            if isinstance(val, date):
+                cell.number_format = "YYYY-MM-DD"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif isinstance(val, (int, float)):
+                if h_low in cls.CURRENCY_COL_HINTS:
+                    cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    @staticmethod
+    def _shift_summary_formulas(ws, row_idx: int, new_end: int):
+        for col in range(1, ws.max_column + 1):
+            c = ws.cell(row=row_idx, column=col)
+            if isinstance(c.value, str) and c.value.strip().startswith("="):
+                col_let = get_column_letter(col)
+                c.value = re.sub(
+                    rf"({col_let}\d+):({col_let})(\d+)",
+                    lambda m: f"{m.group(1)}:{m.group(2)}{new_end}",
+                    c.value,
+                    flags=re.IGNORECASE,
+                )
+
+    @staticmethod
+    def _autofit_columns(ws):
+        for col in ws.columns:
+            max_len = 10
+            col_let = get_column_letter(col[0].column)
+            for cell in col:
+                if cell.value is not None:
+                    max_len = max(max_len, min(len(str(cell.value)) + 4, 48))
+            ws.column_dimensions[col_let].width = max_len
+
+    @staticmethod
+    def sanitize_sheet_name(name: str) -> str:
+        cleaned = re.sub(r"[\[\]\*\?:/\\]", "_", str(name or "Extracted_Data")).strip()
+        return (cleaned[:31] or "Extracted_Data")
+
+    @classmethod
+    def make_document_worksheet_name(cls, doc_filename: str, doc_id: int) -> str:
+        stem = re.sub(r"[^A-Za-z0-9_\- ]+", "_", Path(doc_filename).stem).strip()[:20]
+        return cls.sanitize_sheet_name(f"{stem}_Doc{doc_id}")
+
+    @staticmethod
+    def _norm_name(name: str) -> str:
+        return re.sub(r"\s+", " ", str(name or "").replace("_", " ").replace("-", " ")).strip().lower()
+
+    @staticmethod
+    def _norm_cell(val: Any) -> str:
+        if isinstance(val, datetime):
+            return val.date().isoformat()
+        if isinstance(val, date):
+            return val.isoformat()
+        s = str(val if val is not None else "").strip()
+        if not s:
+            return ""
+        num_probe = s.replace(",", "").strip("$€£₹ ")
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", num_probe):
+            try:
+                return f"{float(num_probe):.4f}"
+            except ValueError:
+                pass
+        return re.sub(r"\s+", " ", s.lower())
+
+    @classmethod
+    def _parse_typed_cell(cls, header: str, raw_val: Any) -> Any:
+        if raw_val is None or raw_val == "":
+            return ""
+        if isinstance(raw_val, (int, float, date, datetime)):
+            return raw_val
+        s = str(raw_val).strip()
+        if not s:
+            return ""
+
+        if cls._norm_name(header) in cls.DATE_COL_HINTS:
+            for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y"):
+                try:
+                    return datetime.strptime(s, fmt).date()
+                except ValueError:
+                    continue
+
+        cleaned = s.replace(",", "").strip("$€£₹ ")
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", cleaned):
+            try:
+                f = float(cleaned)
+                return int(f) if f.is_integer() and "." not in s else round(f, 4)
+            except ValueError:
+                pass
+        return s
+
+    @classmethod
+    def _similarity(cls, a: str, b: str) -> float:
+        na, nb = cls._norm_name(a), cls._norm_name(b)
+        if not na or not nb:
+            return 0.0
+        if na == nb:
+            return 1.0
+        for grp in cls.SYNONYM_GROUPS:
+            if na in grp and nb in grp:
+                return 0.94
+        seq = SequenceMatcher(None, na, nb).ratio()
+        ta, tb = set(na.split()), set(nb.split())
+        jac = len(ta & tb) / max(len(ta | tb), 1)
+        return max(seq, jac)
+
+    @classmethod
+    def _record_to_flat_dict(cls, rec: Dict[str, Any]) -> Dict[str, Any]:
+        flat: Dict[str, Any] = {}
+        struct = rec.get("structured_row")
+        if isinstance(struct, dict):
+            for k, v in struct.items():
+                if v is not None:
+                    flat[str(k)] = v
+        else:
+            flat["Category"] = rec.get("category", "General")
+            flat["Field Name"] = rec.get("field_name", "")
+            flat["Extracted Value"] = rec.get("value", "")
+            if rec.get("unit"):
+                flat["Unit"] = rec.get("unit")
+
+        if "Source Document" not in flat and rec.get("document_name"):
+            flat["Source Document"] = rec.get("document_name")
+        if "Page" not in flat and rec.get("page_number") is not None:
+            flat["Page"] = f"Page {rec['page_number']}"
+        if "Confidence" not in flat and rec.get("confidence") is not None:
+            flat["Confidence"] = f"{round(float(rec['confidence']) * 100)}%"
+        return flat
+
+    @classmethod
+    def _collect_source_fields(cls, records: List[Dict[str, Any]]) -> List[str]:
+        fields: List[str] = []
+        seen = set()
+        for rec in records:
+            for k in cls._record_to_flat_dict(rec).keys():
+                if k not in seen:
+                    seen.add(k)
+                    fields.append(k)
+        return fields
+
+    @classmethod
+    def _preview_rows(
+        cls, records: List[Dict[str, Any]], headers: List[str], mapping: Dict[str, str], limit: int = 8
+    ) -> List[Dict[str, Any]]:
+        preview = []
+        for rec in records[:limit]:
+            flat = cls._record_to_flat_dict(rec)
+            row_obj = {}
+            for h in headers:
+                src = mapping.get(h)
+                val = cls._parse_typed_cell(h, flat.get(src, "")) if src else ""
+                row_obj[h] = val.isoformat() if isinstance(val, (date, datetime)) else val
+            preview.append(row_obj)
+        return preview
+
+    @classmethod
+    def _find_primary_key_col(cls, headers: List[str]) -> Optional[int]:
+        for idx, h in enumerate(headers):
+            if cls._norm_name(h) in cls.PRIMARY_KEY_CANDIDATES:
+                return idx
+        # Domain-agnostic identifier fallback (e.g. Unit ID, Order ID, Asset Code, Part SKU)
+        meta_excluded = {"source document", "page number", "page reference", "document id", "page"}
+        for idx, h in enumerate(headers):
+            nh = cls._norm_name(h)
+            if not nh or nh in meta_excluded:
+                continue
+            if nh.endswith((" id", " code", " sku", " key", " no", " number")):
+                return idx
+        return None
+
+    @classmethod
+    def _infer_column_types(cls, headers: List[str], rows: List[List[str]]) -> Dict[str, str]:
+        types: Dict[str, str] = {}
+        for idx, h in enumerate(headers):
+            h_low = cls._norm_name(h)
+            if h_low in cls.DATE_COL_HINTS:
+                types[h] = "Date"
+                continue
+            if h_low in cls.CURRENCY_COL_HINTS:
+                types[h] = "Currency"
+                continue
+            col_vals = [str(r[idx]).strip() for r in rows if idx < len(r) and str(r[idx]).strip()]
+            if col_vals and all(re.fullmatch(r"-?[\d,]+(?:\.\d+)?", v.strip("$€£₹ ")) for v in col_vals):
+                types[h] = "Number"
+            else:
+                types[h] = "Text"
+        return types

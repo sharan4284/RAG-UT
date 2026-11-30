@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 *.so
 .env
+backend/.env
+backend/.oauth_key
+backend/google_client_secret.json
+*client_secret*.json
 venv/
 env/
 ENV/
@@ -15,6 +19,9 @@ backend/app.db
 backend/uploads/
 backend/outputs/
 backend/vector_db/
+backend/chroma_db/
+_project_backup/
+tests/artifacts/
 
 # Node
 frontend/node_modules/
@@ -28,3 +35,17 @@ yarn-error.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Enterprise runtime, database, and standalone Windows agent artifacts
+backend/.runtime_secret
+backend/app.db
+backend/app.db-*
+app.db
+app.db-*
+outputs/
+windows_excel_agent/.agent_venv/
+windows_excel_agent/dist/
+windows_excel_agent/build/
+windows_excel_agent/*.spec
+.excel_backups/
+*.xlsx.bak

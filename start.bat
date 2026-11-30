@@ -1,41 +1,25 @@
 @echo off
-title Intelligent Multimodal RAG Automation
-echo ========================================================
-echo   INTELLIGENT MULTIMODAL RAG AUTOMATION PLATFORM
-echo ========================================================
+title ExcelFlow - PDF & Image to Microsoft Excel Automation
+echo ========================================================================
+echo   Starting ExcelFlow (PDF & Image to Microsoft Excel Automation)
+echo ========================================================================
 echo.
 
-REM 1. Verify Python
-python --version >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Python is not found in system PATH.
-    echo Please install Python 3.10+ and re-run.
-    pause
-    exit /b 1
-)
+cd /d "%~dp0"
 
-REM 2. Verify Node
-node --version >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Node.js is not found in system PATH.
-    echo Please install Node.js 18+ and re-run.
-    pause
-    exit /b 1
-)
+echo [1/2] Starting FastAPI Backend Server on http://127.0.0.1:8000 ...
+start "ExcelFlow Backend" cmd /k "cd /d "%~dp0backend" && if exist "venv\Scripts\activate.bat" (call venv\Scripts\activate.bat) && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
 
-echo [1/3] Starting FastAPI Backend on http://localhost:8000 ...
-start "RAG Backend Server" cmd /k "cd backend && python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+timeout /t 4 /nobreak >nul
 
-echo [2/3] Starting Vite React Frontend on http://localhost:5173 ...
-start "RAG Frontend Server" cmd /k "cd frontend && npm run dev"
+echo [2/2] Starting Frontend App on http://localhost:5173 ...
+start "ExcelFlow Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev -- --host 127.0.0.1 --port 5173"
+
+timeout /t 3 /nobreak >nul
+start "" http://localhost:5173
 
 echo.
-echo ========================================================
-echo   Application Launched Successfully!
-echo   ------------------------------------------------------
-echo   Frontend UI:      http://localhost:5173
-echo   Backend API:      http://localhost:8000
-echo   API Swagger Docs: http://localhost:8000/docs
-echo ========================================================
+echo Services launched cleanly:
+echo   Web App  : http://localhost:5173
+echo   API Docs : http://127.0.0.1:8000/docs
 echo.
-pause

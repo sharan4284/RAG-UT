@@ -1,11 +1,11 @@
 """
-Automated Multimodal Information Extraction Engine.
+Automated Multimodal Information Extraction & Data Validation Engine.
 Extracts structured technical records from raw PDF text, OCR output,
-tables, and diagram computer vision analysis.
-Classifies items into components, measurements, specifications, connections,
-process steps, and bill-of-materials with confidence scoring and duplicate detection.
+tables, and diagram computer vision analysis, validates records,
+flags uncertain extractions as needs_review, and preserves structured JSON rows.
 """
 
+import json
 import re
 import logging
 from typing import List, Dict, Any, Optional, Tuple
@@ -16,11 +16,8 @@ logger = logging.getLogger(__name__)
 
 
 class InformationExtractor:
-    """
-    Core extraction and classification engine for technical documents.
-    """
+    """Core extraction, validation, and classification engine for documents."""
 
-    # Comprehensive unit pattern covering SI, imperial, electrical, thermal, mechanical units
     UNIT_REGEX = re.compile(
         r"\b(\d+(?:\.\d+)?)\s*(mm|cm|m|km|in|ft|mil|µm|um|nm|"
         r"kg|g|mg|µg|ug|lb|oz|"
@@ -30,45 +27,28 @@ class InformationExtractor:
         r"F|µF|uF|nF|pF|H|mH|µH|uH|"
         r"°C|°F|K|psi|bar|kPa|MPa|Pa|rpm|dB|dBm|%|ppm|"
         r"ms|µs|us|ns|s|min|hrs?)\b",
-        re.IGNORECASE
+        re.IGNORECASE,
     )
 
-    # Component designator pattern (R1, C12, U3, IC4, Q2, D1, L5, SW1, J2, TB1, etc.)
-    DESIGNATOR_REGEX = re.compile(
-        r"\b([A-Z]{1,4}[-_]?[0-9]{1,4}[A-Z]?)\b"
-    )
-
-    # Model / Part Number pattern (e.g., XR-500, STM32F401, ATmega328P, LM7805, NE555)
     PART_NO_REGEX = re.compile(
         r"\b([A-Z]{2,6}[-_][0-9]{3,6}[A-Z0-9]*|[A-Z]{2,}[0-9]{3,}[A-Z0-9]*)\b"
     )
 
-    # Key-Value specification pattern (e.g. "Operating Voltage: 5V", "Tolerance = ±5%")
-    KV_REGEX = re.compile(
-        r"^([A-Za-z0-9\s\-_/]{3,35})\s*[:=]\s*(.+)$",
-        re.MULTILINE
-    )
+    KV_REGEX = re.compile(r"^([A-Za-z0-9\s\-_/]{3,38})\s*[:=]\s*(.+)$", re.MULTILINE)
 
-    # Process step pattern (e.g. "Step 1: Surface Preparation", "1. Initial Inspection")
     PROCESS_STEP_REGEX = re.compile(
-        r"^(?:Step\s*(\d+)[:.]|(\d+)[.)])\s+(.+)$",
-        re.IGNORECASE | re.MULTILINE
+        r"^(?:Step\s*(\d+)[:.]|(\d+)[.)])\s+(.+)$", re.IGNORECASE | re.MULTILINE
     )
 
-    # Dimension pattern (e.g., "120 x 80 x 25 mm", "50mm x 30mm")
     DIMENSION_REGEX = re.compile(
         r"\b(\d+(?:\.\d+)?)\s*(?:mm|cm|in)?\s*[xX×]\s*(\d+(?:\.\d+)?)\s*(?:mm|cm|in)?(?:\s*[xX×]\s*(\d+(?:\.\d+)?))?\s*(mm|cm|in|m)\b",
-        re.IGNORECASE
+        re.IGNORECASE,
     )
 
-    # Connection pattern (e.g. "PIN 1 connects to GND", "OUT -> IN", "R1 connected to VCC")
     CONNECTION_REGEX = re.compile(
         r"([A-Za-z0-9_\-]+)\s*(?:->|-->|connects to|connected to|wired to|linked with)\s*([A-Za-z0-9_\-]+)",
-        re.IGNORECASE
+        re.IGNORECASE,
     )
-
-    def __init__(self):
-        pass
 
     async def extract_structured_data(
         self,
@@ -77,48 +57,36 @@ class InformationExtractor:
         tables: List[Dict[str, Any]],
         diagram_analyses: List[Dict[str, Any]],
         db_session: Optional[AsyncSession] = None,
-        custom_rules: Optional[Dict[str, Any]] = None
+        custom_rules: Optional[Dict[str, Any]] = None,
+        skip_table_extraction: bool = False,
     ) -> List[Dict[str, Any]]:
-        """
-        Coordinates all extraction modules across text, tables, and computer vision diagrams.
-        Stores ExtractedData entities in the database if db_session is provided.
-        """
         records: List[Dict[str, Any]] = []
 
-        # 1. Extract from standard and OCR text pages
         for page_info in text_pages:
             page_no = page_info.get("page", 1)
             raw_text = page_info.get("text", "")
             source_type = "ocr" if page_info.get("is_scanned") else "text"
+            records.extend(self._extract_from_text(raw_text, page_no, source_type))
 
-            page_records = self._extract_from_text(raw_text, page_no, source_type)
-            records.extend(page_records)
+        if not skip_table_extraction:
+            for tbl in tables:
+                page_no = tbl.get("page", 1)
+                headers = tbl.get("headers", [])
+                rows = tbl.get("rows", [])
+                records.extend(self._extract_from_table(headers, rows, page_no))
 
-        # 2. Extract from structured tables
-        for tbl in tables:
-            page_no = tbl.get("page", 1)
-            headers = tbl.get("headers", [])
-            rows = tbl.get("rows", [])
-            tbl_records = self._extract_from_table(headers, rows, page_no)
-            records.extend(tbl_records)
-
-        # 3. Extract from computer vision diagram analysis
         for diag in diagram_analyses:
             page_no = diag.get("page_number", 1)
-            diag_records = self._extract_from_diagram(diag, page_no)
-            records.extend(diag_records)
+            records.extend(self._extract_from_diagram(diag, page_no))
 
-        # 4. Apply custom extraction requirements if provided
         if custom_rules:
-            custom_records = self._apply_custom_rules(text_pages, custom_rules)
-            records.extend(custom_records)
+            records.extend(self._apply_custom_rules(text_pages, custom_rules))
 
-        # 5. Deduplicate and clean records
         deduped = self._deduplicate_records(records)
+        validated = self.validate_records(deduped)
 
-        # 6. Persist records to database if session provided
         if db_session:
-            for item in deduped:
+            for item in validated:
                 db_item = ExtractedData(
                     document_id=document_id,
                     category=item.get("category"),
@@ -127,56 +95,78 @@ class InformationExtractor:
                     unit=item.get("unit"),
                     confidence=float(item.get("confidence", 0.7)),
                     page_number=item.get("page_number", 1),
-                    source_type=item.get("source_type", "text")
+                    source_type=item.get("source_type", "text"),
+                    structured_json=json.dumps(item["structured_row"]) if item.get("structured_row") else None,
+                    validation_status=item.get("validation_status", "valid"),
+                    validation_note=item.get("validation_note"),
+                    is_approved=item.get("validation_status", "valid") == "valid",
                 )
                 db_session.add(db_item)
             await db_session.flush()
 
-        return deduped
+        return validated
+
+    @staticmethod
+    def validate_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Validates extracted fields and marks low-confidence or malformed items as needs_review."""
+        validated = []
+        for rec in records:
+            conf = float(rec.get("confidence", 0.8))
+            val = str(rec.get("value") or "").strip()
+            field_name = str(rec.get("field_name") or "").strip()
+
+            status = rec.get("validation_status", "valid")
+            note = rec.get("validation_note")
+
+            if not val:
+                status = "needs_review"
+                note = "Missing or empty value extracted"
+            elif conf < 0.75:
+                status = "needs_review"
+                note = f"Low extraction confidence ({round(conf * 100)}%)"
+            elif len(field_name) < 2:
+                status = "needs_review"
+                note = "Ambiguous field identifier"
+
+            rec["validation_status"] = status
+            rec["validation_note"] = note
+            validated.append(rec)
+        return validated
 
     def _extract_from_text(self, text: str, page_no: int, source_type: str) -> List[Dict[str, Any]]:
-        """Extracts measurements, dimensions, key-values, component IDs, and process steps from text."""
         records: List[Dict[str, Any]] = []
         if not text:
             return records
 
-        # Dimensions (e.g. 150 x 80 x 25 mm)
         for m in self.DIMENSION_REGEX.finditer(text):
-            dim_str = m.group(0)
-            unit = m.group(4)
             records.append({
                 "category": "Dimensions",
                 "field_name": "Physical Dimension",
-                "value": dim_str,
-                "unit": unit,
+                "value": m.group(0),
+                "unit": m.group(4),
                 "confidence": 0.95,
                 "page_number": page_no,
-                "source_type": source_type
+                "source_type": source_type,
             })
 
-        # Numerical Measurements with units
         for m in self.UNIT_REGEX.finditer(text):
             val = m.group(1)
             unit = m.group(2)
-            # Find preceding label context (up to 40 chars before)
             start_pos = max(0, m.start() - 40)
-            context = text[start_pos:m.start()].strip()
-            # Clean context to form a sensible field name
-            lines = context.split("\n")
-            ctx_line = lines[-1].strip(" -:;,")
-            field_name = ctx_line if len(ctx_line) > 2 and len(ctx_line) < 35 else "Measurement"
+            context = text[start_pos: m.start()].strip()
+            ctx_line = context.split("\n")[-1].strip(" -:;,")
+            field_name = ctx_line if 2 < len(ctx_line) < 35 else "Measurement"
 
             records.append({
                 "category": "Measurements",
                 "field_name": field_name,
                 "value": val,
                 "unit": unit,
-                "confidence": 0.90,
+                "confidence": 0.90 if source_type == "text" else 0.80,
                 "page_number": page_no,
-                "source_type": source_type
+                "source_type": source_type,
             })
 
-        # Key-Value Technical Specifications
         for line in text.split("\n"):
             line = line.strip()
             kv_match = self.KV_REGEX.match(line)
@@ -184,20 +174,17 @@ class InformationExtractor:
                 k = kv_match.group(1).strip()
                 v = kv_match.group(2).strip()
                 if len(k) >= 3 and len(v) >= 1 and not k.lower().startswith("http"):
-                    # Check if value has a unit
                     u_match = self.UNIT_REGEX.search(v)
-                    unit = u_match.group(2) if u_match else None
                     records.append({
                         "category": "Specifications",
                         "field_name": k,
                         "value": v,
-                        "unit": unit,
-                        "confidence": 0.88,
+                        "unit": u_match.group(2) if u_match else None,
+                        "confidence": 0.88 if source_type == "text" else 0.78,
                         "page_number": page_no,
-                        "source_type": source_type
+                        "source_type": source_type,
                     })
 
-        # Process steps
         for m in self.PROCESS_STEP_REGEX.finditer(text):
             step_no = m.group(1) or m.group(2)
             step_desc = m.group(3).strip()
@@ -209,10 +196,9 @@ class InformationExtractor:
                     "unit": None,
                     "confidence": 0.92,
                     "page_number": page_no,
-                    "source_type": source_type
+                    "source_type": source_type,
                 })
 
-        # Inter-component connections
         for m in self.CONNECTION_REGEX.finditer(text):
             src = m.group(1).strip()
             dst = m.group(2).strip()
@@ -224,14 +210,12 @@ class InformationExtractor:
                     "unit": None,
                     "confidence": 0.85,
                     "page_number": page_no,
-                    "source_type": source_type
+                    "source_type": source_type,
                 })
 
-        # Component Part numbers / IDs
         for m in self.PART_NO_REGEX.finditer(text):
             part_no = m.group(1)
-            # Filter out generic words that match uppercase regex
-            if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE"]):
+            if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE", "TXN", "CHQ"]):
                 records.append({
                     "category": "Components",
                     "field_name": "Part Number / Model",
@@ -239,7 +223,7 @@ class InformationExtractor:
                     "unit": None,
                     "confidence": 0.82,
                     "page_number": page_no,
-                    "source_type": source_type
+                    "source_type": source_type,
                 })
 
         return records
@@ -247,15 +231,32 @@ class InformationExtractor:
     def _extract_from_table(
         self, headers: List[str], rows: List[List[str]], page_no: int
     ) -> List[Dict[str, Any]]:
-        """Maps structured PDF tables into structured relational records."""
         records: List[Dict[str, Any]] = []
         if not rows:
             return records
 
         clean_headers = [str(h).strip() if h else f"Col_{i+1}" for i, h in enumerate(headers)]
-
-        # Classify table category based on header terms
         header_text = " ".join(clean_headers).lower()
+
+        if any(w in header_text for w in ["debit", "credit", "balance", "particular", "withdrawal"]):
+            # Banking tables handled row-wise cleanly by SpecializedDomainExtractor; still extract full rows if not handled
+            category = "Banking Table Row"
+            for r_idx, row in enumerate(rows):
+                if not row or not any(row):
+                    continue
+                row_map = {clean_headers[i]: str(row[i]).strip() for i in range(min(len(clean_headers), len(row)))}
+                records.append({
+                    "category": category,
+                    "field_name": f"Row {r_idx + 1}: {row[0]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": "Currency",
+                    "confidence": 0.94,
+                    "page_number": page_no,
+                    "source_type": "table",
+                    "structured_row": row_map,
+                })
+            return records
+
         if any(w in header_text for w in ["part", "qty", "quantity", "price", "cost", "supplier", "bom", "mfg"]):
             category = "Bill of Materials"
         elif any(w in header_text for w in ["spec", "parameter", "condition", "min", "typ", "max", "unit"]):
@@ -270,97 +271,97 @@ class InformationExtractor:
         for r_idx, row in enumerate(rows):
             if not row or not any(row):
                 continue
-            
-            # Find primary key or row identifier
-            row_id = f"Row {r_idx + 1}"
-            first_val = str(row[0]).strip() if len(row) > 0 and row[0] else ""
-            if first_val and len(first_val) < 40:
-                row_id = first_val
+            row_map = {clean_headers[i]: str(row[i]).strip() for i in range(min(len(clean_headers), len(row)))}
+            first_val = str(row[0]).strip() if row else ""
+            row_id = first_val if first_val and len(first_val) < 40 else f"Row {r_idx + 1}"
 
-            for c_idx, cell_value in enumerate(row):
-                if c_idx >= len(clean_headers):
-                    break
-                val_str = str(cell_value).strip() if cell_value is not None else ""
-                if not val_str:
-                    continue
-
-                col_name = clean_headers[c_idx]
-                # Detect unit in cell or in column header
-                unit = None
-                unit_match = self.UNIT_REGEX.search(val_str) or self.UNIT_REGEX.search(col_name)
-                if unit_match:
-                    unit = unit_match.group(2)
-
-                records.append({
-                    "category": category,
-                    "field_name": f"{row_id} - {col_name}",
-                    "value": val_str,
-                    "unit": unit,
-                    "confidence": 0.94,
-                    "page_number": page_no,
-                    "source_type": "table"
-                })
+            # Row-level record carrying complete structured_row so Excel column mapping works accurately!
+            summary_val = " | ".join(f"{k}: {v}" for k, v in row_map.items() if v)
+            records.append({
+                "category": category,
+                "field_name": row_id,
+                "value": summary_val,
+                "unit": None,
+                "confidence": 0.94,
+                "page_number": page_no,
+                "source_type": "table",
+                "structured_row": row_map,
+            })
 
         return records
 
-    def _extract_from_diagram(self, diag: Dict[str, Any], page_no: int) -> List[Dict[str, Any]]:
-        """Transforms computer vision diagram features into cataloged engineering records."""
+    @staticmethod
+    def _extract_from_diagram(diag: Dict[str, Any], page_no: int) -> List[Dict[str, Any]]:
         records: List[Dict[str, Any]] = []
 
-        # Components
         for comp in diag.get("components", []):
+            lbl = str(comp.get("label", "")).strip()
+            is_unlabeled = lbl.startswith("Unlabeled Region") or not lbl
             records.append({
-                "category": "Components",
-                "field_name": f"{comp.get('id', 'C')} ({comp.get('shape', 'node')})",
-                "value": comp.get("label", "Component"),
+                "category": "Diagram Components",
+                "field_name": f"{comp.get('id', 'N')} ({comp.get('shape', 'node')})",
+                "value": lbl if not is_unlabeled else "Unlabeled Diagram Node",
                 "unit": None,
-                "confidence": comp.get("confidence", 0.8),
+                "confidence": float(comp.get("confidence", 0.70 if not is_unlabeled else 0.55)),
                 "page_number": page_no,
-                "source_type": "diagram"
+                "source_type": "diagram",
+                "structured_row": {
+                    "Component ID": comp.get("id", "N"),
+                    "Shape Type": comp.get("shape", "node"),
+                    "Description": lbl,
+                    "Page Reference": f"Page {page_no}",
+                },
             })
 
-        # Technical Symbols
         for sym in diag.get("symbols", []):
             records.append({
                 "category": "Symbols",
                 "field_name": sym.get("symbol_name", "Symbol"),
-                "value": sym.get("designator", "Unknown"),
+                "value": sym.get("designator", ""),
                 "unit": None,
-                "confidence": sym.get("confidence", 0.85),
+                "confidence": float(sym.get("confidence", 0.85)),
                 "page_number": page_no,
-                "source_type": "diagram"
+                "source_type": "diagram",
+                "structured_row": {
+                    "Component ID": sym.get("designator", ""),
+                    "Description": sym.get("symbol_name", "Symbol"),
+                    "Page Reference": f"Page {page_no}",
+                },
             })
 
-        # Connections
         for conn in diag.get("connections", []):
             records.append({
                 "category": "Connections",
                 "field_name": f"{conn.get('from')} -> {conn.get('to')}",
-                "value": f"Pathway length {conn.get('length', 0)}px",
+                "value": f"Link ({conn.get('type', 'bus')}, {conn.get('length', 0)}px)",
                 "unit": "px",
-                "confidence": conn.get("confidence", 0.80),
+                "confidence": float(conn.get("confidence", 0.80)),
                 "page_number": page_no,
-                "source_type": "diagram"
+                "source_type": "diagram",
+                "structured_row": {
+                    "Connection / Pinout": f"{conn.get('from')} -> {conn.get('to')}",
+                    "Description": conn.get("type", "signal_bus"),
+                    "Page Reference": f"Page {page_no}",
+                },
             })
 
-        # Visual Measurements
         for m in diag.get("measurements", []):
             records.append({
                 "category": "Measurements",
-                "field_name": "Visual Measurement",
+                "field_name": "Diagram Measurement",
                 "value": m.get("value", ""),
                 "unit": m.get("unit"),
-                "confidence": m.get("confidence", 0.80),
+                "confidence": float(m.get("confidence", 0.82)),
                 "page_number": page_no,
-                "source_type": "diagram"
+                "source_type": "diagram",
             })
 
         return records
 
+    @staticmethod
     def _apply_custom_rules(
-        self, text_pages: List[Dict[str, Any]], custom_rules: Dict[str, Any]
+        text_pages: List[Dict[str, Any]], custom_rules: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        """Applies user-defined extraction patterns / regex queries."""
         custom_records = []
         for rule_name, rule_pattern in custom_rules.items():
             try:
@@ -374,30 +375,20 @@ class InformationExtractor:
                             "unit": None,
                             "confidence": 0.95,
                             "page_number": page.get("page", 1),
-                            "source_type": "custom_rule"
+                            "source_type": "custom_rule",
                         })
             except Exception as e:
                 logger.error(f"Custom rule '{rule_name}' error: {e}")
-
         return custom_records
 
-    def _deduplicate_records(self, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        Deduplicates records based on (category, normalized field_name, value),
-        keeping the instance with higher confidence.
-        """
+    @staticmethod
+    def _deduplicate_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         seen: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         for r in records:
             cat = (r.get("category") or "general").strip().lower()
             field = (r.get("field_name") or "").strip().lower()
             val = str(r.get("value") or "").strip().lower()
             key = (cat, field, val)
-
-            if key not in seen:
+            if key not in seen or r.get("confidence", 0.0) > seen[key].get("confidence", 0.0):
                 seen[key] = r
-            else:
-                # Keep higher confidence
-                if r.get("confidence", 0.0) > seen[key].get("confidence", 0.0):
-                    seen[key] = r
-
         return list(seen.values())

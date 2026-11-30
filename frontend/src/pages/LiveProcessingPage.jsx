@@ -1,0 +1,305 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Activity, CheckCircle2, AlertCircle, Clock, XCircle, RefreshCw, Play, AlertTriangle
+} from 'lucide-react';
+import {
+  listDocuments, listJobs, getProcessingStatus, getDocumentDetails, cancelJob,
+  processDocument, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
+} from '../services/api';
+
+const PIPELINE_STAGES = [
+  'uploaded', 'validating', 'reading', 'ocr', 'table_extraction', 'vision_analysis',
+  'chunking', 'embeddings', 'vector_storage', 'retrieval', 'structured_extraction',
+  'validation', 'excel_mapping', 'excel_writing', 'workbook_saving', 'cell_verification', 'completed'
+];
+
+export default function LiveProcessingPage() {
+  const [documents, setDocuments] = useState([]);
+  const [jobs, setJobs] = useState([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [docDetail, setDocDetail] = useState(null);
+  const [statusData, setStatusData] = useState(null);
+  const [liveFeed, setLiveFeed] = useState([]);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const docWsRef = useRef(null);
+  const globalWsRef = useRef(null);
+
+  const loadBase = async () => {
+    try {
+      setError(null);
+      const [docs, jobList] = await Promise.all([listDocuments(), listJobs(30)]);
+      setDocuments(docs);
+      setJobs(jobList);
+      if (!selectedId && docs.length > 0) {
+        setSelectedId(String(docs[0].id));
+      }
+    } catch (err) {
+      setError(formatApiError(err));
+    }
+  };
+
+  const loadDocStatus = async (docId) => {
+    if (!docId) return;
+    try {
+      const [det, st] = await Promise.all([
+        getDocumentDetails(docId),
+        getProcessingStatus(docId),
+      ]);
+      setDocDetail(det);
+      setStatusData(st);
+    } catch (err) {
+      setError(formatApiError(err));
+    }
+  };
+
+  useEffect(() => {
+    loadBase();
+    const gws = new WebSocket(getWebSocketGlobalUrl());
+    globalWsRef.current = gws;
+    gws.onopen = () => setWsConnected(true);
+    gws.onclose = () => setWsConnected(false);
+    gws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.stage) {
+          setLiveFeed((prev) => [msg, ...prev].slice(0, 30));
+        }
+      } catch {}
+    };
+    const ping = setInterval(() => {
+      if (gws.readyState === WebSocket.OPEN) gws.send('ping');
+    }, 15000);
+    return () => {
+      clearInterval(ping);
+      gws.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    loadDocStatus(selectedId);
+    if (docWsRef.current) docWsRef.current.close();
+    const ws = new WebSocket(getWebSocketProcessingUrl(selectedId));
+    docWsRef.current = ws;
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === 'initial_state') {
+          setStatusData(msg.data);
+        } else if (msg.stage) {
+          setStatusData((prev) => ({
+            ...(prev || {}),
+            document_id: Number(selectedId),
+            job_id: msg.job_id || prev?.job_id,
+            overall_status: msg.stage === 'completed' ? 'completed' : (msg.status === 'failed' ? 'failed' : 'processing'),
+            current_stage: msg.stage,
+            progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+            stages: [...(prev?.stages || []), {
+              stage: msg.stage,
+              status: msg.status,
+              message: msg.message,
+              job_id: msg.job_id,
+              timestamp: msg.timestamp,
+            }],
+          }));
+          if (msg.stage === 'completed' || msg.stage === 'error') {
+            loadBase();
+            loadDocStatus(selectedId);
+          }
+        }
+      } catch {}
+    };
+    return () => ws.close();
+  }, [selectedId]);
+
+  const handleRerun = async () => {
+    if (!selectedId) return;
+    try {
+      setBusy(true);
+      await processDocument(selectedId);
+      await loadDocStatus(selectedId);
+      await loadBase();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async (jobId) => {
+    try {
+      setBusy(true);
+      await cancelJob(jobId);
+      await loadBase();
+      if (selectedId) await loadDocStatus(selectedId);
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stageMap = new Map();
+  for (const s of statusData?.stages || []) {
+    stageMap.set(s.stage, s);
+  }
+  const activeJob = jobs.find((j) => String(j.document_id) === String(selectedId) && j.status === 'processing');
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Live Processing Pipeline</h2>
+          <p className="page-desc">
+            Real-time WebSocket stage events across ingestion, OCR, RAG indexing, Excel writing, and cell verification.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <span className={`badge ${wsConnected ? 'badge-success' : 'badge-neutral'}`}>
+            <Activity size={12} /> {wsConnected ? 'Live Stream Active' : 'Stream Idle'}
+          </span>
+          <select className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+            <option value="">-- Select Document --</option>
+            {documents.map((d) => (
+              <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>
+            ))}
+          </select>
+          <button className="btn btn-secondary" onClick={() => { loadBase(); if (selectedId) loadDocStatus(selectedId); }}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+          {selectedId && (
+            <button className="btn btn-primary" onClick={handleRerun} disabled={busy}>
+              <Play size={14} /> Reprocess
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && <div className="alerts alert-danger">{error}</div>}
+
+      {docDetail?.failed_pages && docDetail.failed_pages.length > 0 && (
+        <div className="alerts alert-warning">
+          <span>
+            <AlertTriangle size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            <strong>{docDetail.failed_pages.length} page(s) reported OCR/read warnings:</strong>{' '}
+            {docDetail.failed_pages.map((fp) => `Page ${fp.page} (${fp.error})`).join('; ')}
+          </span>
+        </div>
+      )}
+
+      {/* Selected Document Progress & 17-Stage Matrix */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: '0.98rem' }}>
+              {docDetail ? `Document #${docDetail.id} — ${docDetail.filename}` : 'No document selected'}
+            </div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+              Stage: <strong>{statusData?.current_stage || '—'}</strong> · Sync Status: <strong>{statusData?.sync_status || '—'}</strong>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {activeJob && (
+              <button className="btn btn-danger btn-sm" onClick={() => handleCancel(activeJob.id)} disabled={busy}>
+                <XCircle size={13} /> Cancel Job
+              </button>
+            )}
+            {selectedId && (
+              <Link to={`/extracted-data?id=${selectedId}`} className="btn btn-secondary btn-sm">
+                Inspect Extracted Data
+              </Link>
+            )}
+          </div>
+        </div>
+
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 4 }}>
+            <span>Pipeline Progress</span>
+            <span>{statusData?.progress_percent ?? 0}%</span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${statusData?.progress_percent ?? 0}%` }} />
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+          {PIPELINE_STAGES.map((st, idx) => {
+            const info = stageMap.get(st);
+            const done = info?.status === 'completed';
+            const running = info?.status === 'running';
+            const warn = info?.status === 'needs_review' || info?.status === 'failed';
+            return (
+              <div
+                key={st}
+                style={{
+                  padding: '9px 11px',
+                  borderRadius: 8,
+                  border: done ? '1px solid var(--success-border)' : running ? '1px solid var(--primary-border)' : warn ? '1px solid var(--warning-border)' : '1px solid var(--glass-border)',
+                  background: done ? 'var(--success-bg)' : running ? 'var(--primary-tint)' : warn ? 'var(--warning-bg)' : 'var(--bg-subtle)',
+                  fontSize: '0.8rem',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600 }}>
+                  <span>{idx + 1}. {st.replace(/_/g, ' ')}</span>
+                  {done ? <CheckCircle2 size={13} color="var(--success)" /> : warn ? <AlertCircle size={13} color="var(--warning)" /> : <Clock size={13} color="var(--text-muted)" />}
+                </div>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                  {info?.message || 'Pending'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="two-col">
+        <div className="card">
+          <div className="card-title">Recent Background Worker Jobs ({jobs.length})</div>
+          {jobs.length === 0 ? (
+            <div className="empty-state">No jobs queued yet.</div>
+          ) : (
+            <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
+              <table className="data-table">
+                <thead>
+                  <tr><th>Doc</th><th>Stage</th><th>Progress</th><th>Sync</th></tr>
+                </thead>
+                <tbody>
+                  {jobs.map((j) => (
+                    <tr key={j.id} onClick={() => setSelectedId(String(j.document_id))} style={{ cursor: 'pointer' }}>
+                      <td><strong>#{j.document_id}</strong></td>
+                      <td>{j.current_stage}</td>
+                      <td>{j.progress_percent}%</td>
+                      <td><span className={`badge badge-${j.sync_status}`}>{j.sync_status}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-title">Global Live WebSocket Event Stream</div>
+          {liveFeed.length === 0 ? (
+            <div className="empty-state">Upload or reprocess a document to watch live WebSocket events appear here.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
+              {liveFeed.map((ev, i) => (
+                <div key={i} style={{ padding: '7px 10px', borderRadius: 6, background: 'var(--bg-subtle)', fontSize: '0.78rem', border: '1px solid var(--glass-border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                    <span>Doc #{ev.document_id} · {ev.stage} ({ev.status})</span>
+                    <span style={{ color: 'var(--text-muted)' }}>{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : ''}</span>
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)' }}>{ev.message}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

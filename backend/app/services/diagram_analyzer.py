@@ -1,12 +1,13 @@
 """
 Advanced Diagram and Visual Content Analysis Service.
-Uses OpenCV, computer vision heuristics, contour analysis, Hough transforms,
-and OCR to understand complex technical diagrams, flowcharts, circuit schematics,
-mechanical drawings, charts, and tables.
+Uses OpenCV (contours, Hough lines, arrowhead detection) paired with
+OCRService (RapidOCR + Tesseract fallback) to understand complex engineering diagrams,
+flowcharts, circuit schematics, railway signalling schematics, and image tables.
+Never fabricates symbols or relationships that are not supported by detected labels/shapes.
 """
 
-import os
 import math
+import re
 import logging
 from typing import List, Dict, Any, Tuple, Optional
 from pathlib import Path
@@ -14,11 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-try:
-    import pytesseract
-    HAS_PYTESSERACT = True
-except ImportError:
-    HAS_PYTESSERACT = False
+from app.services.ocr_service import OCRService
 
 logger = logging.getLogger(__name__)
 
@@ -26,42 +23,38 @@ logger = logging.getLogger(__name__)
 class DiagramAnalyzer:
     """
     Multimodal computer vision analyzer for engineering diagrams,
-    flowcharts, schematics, and technical graphics.
+    flowcharts, schematics, railway signalling layouts, and technical graphics.
     """
 
-    def __init__(self, tesseract_cmd: Optional[str] = None):
-        if tesseract_cmd and HAS_PYTESSERACT:
-            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+    # Valid engineering / railway designator patterns (strict regex so generic labels never false-match)
+    SYMBOL_REGEX_MAP: List[Tuple[str, re.Pattern]] = [
+        ("Resistor", re.compile(r"\bR[-_]?\d+[A-Z]?\b")),
+        ("Capacitor", re.compile(r"\bC[-_]?\d+[A-Z]?\b")),
+        ("Inductor", re.compile(r"\bL[-_]?\d+[A-Z]?\b")),
+        ("Diode", re.compile(r"\bD[-_]?\d+[A-Z]?\b")),
+        ("Transistor / MOSFET", re.compile(r"\b(?:Q|M)[-_]?\d+[A-Z]?\b")),
+        ("Integrated Circuit", re.compile(r"\b(?:U|IC)[-_]?\d+[A-Z]?\b")),
+        ("Switch / Breaker", re.compile(r"\b(?:SW|CB)[-_]?\d+[A-Z]?\b")),
+        ("Relay / Connector", re.compile(r"\b(?:K|J|TB|RLY)[-_]?\d+[A-Z]?\b")),
+        ("Ground Terminal", re.compile(r"\b(?:GND|VSS|EARTH)\b")),
+        ("Power Rail", re.compile(r"\b(?:VCC|VDD|24V|12V|5V|110V)\b")),
+        ("Railway Signal", re.compile(r"\b(?:SIG|SH|ADV|HOME|STARTER)[-_]?\d+[A-Z]?\b|\bS[-_]\d{1,4}[A-Z]?\b")),
+        ("Track Circuit", re.compile(r"\b(?:TC|AXT)[-_]?\d+[A-Z]?\b|\b\d{2,3}[A-Z]?T\b")),
+        ("Point Machine", re.compile(r"\b(?:PM|POINT)[-_]?\d+[A-Z]?\b")),
+    ]
 
-    def _safe_ocr(self, img_region: np.ndarray, config: str = "--psm 6") -> str:
-        """Perform OCR safely, handling missing binary or exceptions."""
-        if not HAS_PYTESSERACT:
-            return ""
-        try:
-            # Preprocess region for OCR
-            if len(img_region.shape) == 3:
-                gray = cv2.cvtColor(img_region, cv2.COLOR_BGR2GRAY)
-            else:
-                gray = img_region
-            
-            # Upscale small regions
-            h, w = gray.shape[:2]
-            if h < 30 or w < 30:
-                scale = max(2.0, 40.0 / max(h, 1))
-                gray = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+    UNIT_PATTERN = re.compile(
+        r"(\d+(?:\.\d+)?)\s*(mm|cm|m|km|in|ft|kg|g|mg|V|mV|kV|A|mA|uA|µA|W|kW|mW|ohm|k\u03a9|M\u03a9|\u03a9|Hz|kHz|MHz|GHz|F|uF|µF|nF|pF|H|mH|uH|°C|°F|psi|bar|rpm|dB|%|ms|us|ns|s)\b",
+        re.IGNORECASE,
+    )
 
-            # Otsu thresholding
-            _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            text = pytesseract.image_to_string(thresh, config=config)
-            return text.strip()
-        except Exception as e:
-            logger.debug(f"OCR region error: {e}")
-            return ""
+    def __init__(self, preferred_ocr_engine: str = "auto"):
+        self.ocr = OCRService(preferred_engine=preferred_ocr_engine)
 
     def analyze_image(self, image_path: str) -> Dict[str, Any]:
         """
-        Main entry point: analyze an image or extracted diagram.
-        Returns detailed component, connection, symbol, and semantic information.
+        Analyzes an image or extracted diagram with OpenCV + RapidOCR.
+        Marks low-confidence/unlabeled artifacts with needs_review=True.
         """
         p = Path(image_path)
         if not p.exists():
@@ -73,10 +66,10 @@ class DiagramAnalyzer:
                 "labels": [],
                 "symbols": [],
                 "measurements": [],
-                "confidence": 0.0
+                "confidence": 0.0,
+                "needs_review": True,
             }
 
-        # Read image
         img = cv2.imread(str(p))
         if img is None:
             return {
@@ -87,35 +80,44 @@ class DiagramAnalyzer:
                 "labels": [],
                 "symbols": [],
                 "measurements": [],
-                "confidence": 0.0
+                "confidence": 0.0,
+                "needs_review": True,
             }
 
         height, width = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-        # 1. Detect diagram type
-        diag_type, type_confidence = self._detect_diagram_type(gray, width, height)
+        # 1. Run full-image OCR (non-deskewed so coordinates align directly with shapes!)
+        ocr_res = self.ocr.extract_text_and_boxes(img, preprocess=True, deskew=False)
+        labels = ocr_res.get("boxes", [])
 
-        # 2. Extract components (shapes, boxes, nodes)
-        components = self._extract_components(img, gray)
+        # 2. Detect diagram type
+        diag_type, type_confidence = self._detect_diagram_type(gray, width, height, labels)
 
-        # 3. Detect connections and arrows
+        # 3. Extract shapes / nodes
+        components = self._extract_components(img, gray, labels)
+
+        # 4. Pair OCR text annotations with shapes (plus fallback region OCR if needed)
+        self._associate_labels_with_components(gray, components, labels)
+
+        # 5. Detect connections and wires/arrows between components
         connections = self._detect_connections(img, gray, components)
 
-        # 4. Extract text labels and annotations
-        labels = self._extract_labels(img, gray)
+        # 6. Strict engineering/railway symbol recognition from genuine labels
+        symbols = self._detect_symbols(components, labels)
 
-        # 5. Associate labels with components
-        self._associate_labels_with_components(components, labels)
-
-        # 6. Detect technical symbols (circuits, mechanical, logic)
-        symbols = self._detect_symbols(img, gray, components)
-
-        # 7. Extract measurements and dimensions
+        # 7. Extract visual measurements & engineering values
         measurements = self._extract_measurements_from_visual(labels)
 
-        # 8. Synthesize textual description
-        description = self._synthesize_description(diag_type, components, connections, symbols, labels)
+        # 8. Quality / Review assessment (never pretend poor detections are high confidence)
+        labeled_count = sum(
+            1 for c in components if c.get("label") and not str(c["label"]).startswith("Unlabeled Region")
+        )
+        needs_review = (type_confidence < 0.72) or (len(components) > 0 and labeled_count == 0 and len(labels) < 2)
+
+        description = self._synthesize_description(
+            diag_type, components, connections, symbols, labels, measurements
+        )
 
         return {
             "diagram_type": diag_type,
@@ -127,23 +129,21 @@ class DiagramAnalyzer:
             "labels": labels,
             "symbols": symbols,
             "measurements": measurements,
-            "confidence": round(type_confidence, 2)
+            "ocr_text": ocr_res.get("text", ""),
+            "ocr_engine": ocr_res.get("engine", "none"),
+            "confidence": round(type_confidence, 2),
+            "needs_review": needs_review,
         }
 
-    def _detect_diagram_type(self, gray: np.ndarray, width: int, height: int) -> Tuple[str, float]:
-        """
-        Classifies image type using OpenCV structural and geometric feature analysis:
-        flowchart, electrical_schematic, mechanical_drawing, chart_or_graph, table, or general_diagram.
-        """
-        # Edge density and line analysis
+    def _detect_diagram_type(
+        self, gray: np.ndarray, width: int, height: int, labels: List[Dict[str, Any]]
+    ) -> Tuple[str, float]:
         edges = cv2.Canny(gray, 50, 150, apertureSize=3)
-        edge_pixel_ratio = np.count_nonzero(edges) / (width * height)
+        edge_pixel_ratio = np.count_nonzero(edges) / max(width * height, 1)
 
-        # Hough lines
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=80, minLineLength=30, maxLineGap=10)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=70, minLineLength=30, maxLineGap=10)
         num_lines = len(lines) if lines is not None else 0
 
-        # Check for grid pattern (table indicator)
         horizontal_lines = 0
         vertical_lines = 0
         if lines is not None:
@@ -158,7 +158,6 @@ class DiagramAnalyzer:
                 elif 80 < angle < 100:
                     vertical_lines += 1
 
-        # Contour analysis for geometric shapes
         contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
         rect_count = 0
         diamond_count = 0
@@ -171,7 +170,6 @@ class DiagramAnalyzer:
             perimeter = cv2.arcLength(c, True)
             approx = cv2.approxPolyDP(c, 0.04 * perimeter, True)
             if len(approx) == 4:
-                # Check aspect ratio & angle
                 rect = cv2.minAreaRect(c)
                 angle = abs(rect[2])
                 if 35 < angle < 55:
@@ -179,112 +177,143 @@ class DiagramAnalyzer:
                 else:
                     rect_count += 1
             elif len(approx) > 6:
-                # Check circularity
                 circularity = 4 * np.pi * (area / (perimeter * perimeter + 1e-5))
                 if circularity > 0.7:
                     circle_count += 1
 
-        # Decision rules
+        all_text = " ".join(lbl["text"].lower() for lbl in labels)
+        if any(k in all_text for k in ["signal", "track", "point", "interlock", "s-101", "101t"]):
+            return "railway_signalling_diagram", 0.90
+        if any(k in all_text for k in ["vcc", "gnd", "resistor", "capacitor", "mcu", "uart", "spi", "pwm", "adc"]):
+            return "electrical_circuit_schematic", 0.91
         if diamond_count >= 1 and (rect_count >= 2 or num_lines >= 5):
             return "flowchart", 0.92
-        elif horizontal_lines >= 5 and vertical_lines >= 3:
+        if horizontal_lines >= 5 and vertical_lines >= 3:
             return "table_or_matrix", 0.88
-        elif num_lines > 15 and (horizontal_lines > 5 or vertical_lines > 5):
-            # Check for axis pattern (perpendicular long lines near left/bottom)
-            return "chart_or_graph", 0.85
-        elif circle_count >= 3 or rect_count >= 4:
-            return "flowchart_or_block_diagram", 0.86
-        elif num_lines >= 8:
+        if num_lines > 15 and (horizontal_lines > 5 or vertical_lines > 5):
+            return "chart_or_graph", 0.84
+        if circle_count >= 3 or rect_count >= 4:
+            return "block_diagram", 0.86
+        if num_lines >= 8:
             return "electrical_or_mechanical_schematic", 0.82
-        elif edge_pixel_ratio > 0.01:
-            return "technical_diagram", 0.75
-        else:
-            return "document_figure", 0.65
+        if edge_pixel_ratio > 0.01:
+            return "technical_diagram", 0.74
+        return "document_figure", 0.62
 
-    def _extract_components(self, img: np.ndarray, gray: np.ndarray) -> List[Dict[str, Any]]:
-        """
-        Locates functional nodes, blocks, shapes, and structural boxes in the diagram.
-        """
+    def _extract_components(
+        self, img: np.ndarray, gray: np.ndarray, labels: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
         height, width = gray.shape[:2]
-        # Gaussian blur + Adaptive threshold
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         thresh = cv2.adaptiveThreshold(
             blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 11, 2
         )
 
-        contours, hierarchy = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Fallback to TREE if external only finds outer border
+        if len(contours) <= 2:
+            contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+
         components = []
+        seen_boxes: List[Tuple[int, int, int, int]] = []
         comp_idx = 1
 
-        for c in contours:
+        # Sort larger structural components first, avoiding nested duplicate boxes
+        sorted_contours = sorted(contours, key=cv2.contourArea, reverse=True)
+        for c in sorted_contours:
             area = cv2.contourArea(c)
-            # Filter noise and huge canvas borders
-            if area < 500 or area > (width * height * 0.75):
+            if area < 500 or area > (width * height * 0.72):
                 continue
 
+            x, y, w, h = cv2.boundingRect(c)
+            # Deduplicate near-identical overlapping rectangles
+            is_dup = False
+            for sx, sy, sw, sh in seen_boxes:
+                if abs(x - sx) < 12 and abs(y - sy) < 12 and abs(w - sw) < 18 and abs(h - sh) < 18:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+
+            seen_boxes.append((x, y, w, h))
             perimeter = cv2.arcLength(c, True)
             approx = cv2.approxPolyDP(c, 0.03 * perimeter, True)
-            x, y, w, h = cv2.boundingRect(c)
 
-            # Classify shape
             shape_type = "polygon"
             num_vertices = len(approx)
             if num_vertices == 3:
                 shape_type = "triangle"
             elif num_vertices == 4:
-                # Distinguish rectangle vs diamond
                 rect = cv2.minAreaRect(c)
                 angle = abs(rect[2])
                 if 35 < angle < 55:
                     shape_type = "decision_diamond"
                 else:
                     aspect_ratio = float(w) / max(h, 1)
-                    if 0.85 <= aspect_ratio <= 1.15:
-                        shape_type = "square_block"
-                    else:
-                        shape_type = "process_box"
+                    shape_type = "square_block" if 0.85 <= aspect_ratio <= 1.15 else "process_box"
             elif num_vertices > 6:
                 circularity = 4 * np.pi * (area / (perimeter * perimeter + 1e-5))
-                if circularity > 0.72:
-                    shape_type = "terminal_circle"
-                else:
-                    shape_type = "rounded_component"
-
-            # Crop region to extract internal label via OCR
-            pad_x = max(2, int(w * 0.05))
-            pad_y = max(2, int(h * 0.05))
-            crop_x1 = max(0, x + pad_x)
-            crop_y1 = max(0, y + pad_y)
-            crop_x2 = min(width, x + w - pad_x)
-            crop_y2 = min(height, y + h - pad_y)
-
-            crop_roi = gray[crop_y1:crop_y2, crop_x1:crop_x2]
-            label = self._safe_ocr(crop_roi) if crop_roi.size > 0 else ""
+                shape_type = "terminal_circle" if circularity > 0.72 else "rounded_component"
 
             components.append({
-                "id": f"C{comp_idx}",
+                "id": f"N{comp_idx}",
                 "shape": shape_type,
-                "label": label if label else f"Component {comp_idx}",
+                "label": "",
                 "bbox": [int(x), int(y), int(w), int(h)],
                 "center": [int(x + w / 2), int(y + h / 2)],
                 "area": float(area),
-                "confidence": 0.85 if label else 0.70
+                "confidence": 0.70,
             })
             comp_idx += 1
-
-            if comp_idx > 30:  # Cap at top 30 components to prevent runaway
+            if comp_idx > 30:
                 break
 
         return components
 
+    def _associate_labels_with_components(
+        self, gray: np.ndarray, components: List[Dict[str, Any]], labels: List[Dict[str, Any]]
+    ):
+        height, width = gray.shape[:2]
+        for comp in components:
+            cx, cy, cw, ch = comp["bbox"]
+            # Find OCR boxes centered inside or immediately adjacent (within 28px) to component
+            inside_texts = []
+            near_texts = []
+            for lbl in labels:
+                lx, ly = lbl["center"]
+                if (cx <= lx <= cx + cw) and (cy <= ly <= cy + ch):
+                    inside_texts.append((lbl["bbox"][1], lbl["bbox"][0], lbl["text"], lbl["confidence"]))
+                elif (cx - 28 <= lx <= cx + cw + 28) and (cy - 28 <= ly <= cy + ch + 28):
+                    near_texts.append((lbl["bbox"][1], lbl["bbox"][0], lbl["text"], lbl["confidence"]))
+
+            chosen = inside_texts if inside_texts else near_texts
+            if chosen:
+                chosen.sort(key=lambda t: (t[0], t[1]))
+                comp["label"] = " ".join(t[2] for t in chosen[:4])
+                comp["confidence"] = round(sum(t[3] for t in chosen) / len(chosen), 2)
+            else:
+                # Targeted crop OCR on inside ROI as second attempt
+                pad_x = max(2, int(cw * 0.05))
+                pad_y = max(2, int(ch * 0.05))
+                roi = gray[
+                    max(0, cy + pad_y): min(height, cy + ch - pad_y),
+                    max(0, cx + pad_x): min(width, cx + cw - pad_x),
+                ]
+                if roi.size > 0 and cw >= 24 and ch >= 16:
+                    crop_res = self.ocr.extract_text_and_boxes(roi, preprocess=True, deskew=False)
+                    txt = crop_res.get("text", "").replace("\n", " ").strip()
+                    if txt:
+                        comp["label"] = txt
+                        comp["confidence"] = crop_res.get("avg_confidence", 0.78)
+                        continue
+                comp["label"] = f"Unlabeled Region ({comp['id']})"
+                comp["confidence"] = 0.55
+
     def _detect_connections(
         self, img: np.ndarray, gray: np.ndarray, components: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """
-        Finds connecting lines, buses, wires, or flowchart arrows between components.
-        """
         edges = cv2.Canny(gray, 50, 150, apertureSize=3)
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=50, minLineLength=25, maxLineGap=12)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=45, minLineLength=24, maxLineGap=12)
 
         connections = []
         if lines is None or not components:
@@ -296,198 +325,132 @@ class DiagramAnalyzer:
             if len(pts) < 4:
                 continue
             x1, y1, x2, y2 = int(pts[0]), int(pts[1]), int(pts[2]), int(pts[3])
-            start_pt = (x1, y1)
-            end_pt = (x2, y2)
 
-            # Find matching source and target components
             source_comp = None
             target_comp = None
-            min_src_dist = 60.0  # px radius
-            min_tgt_dist = 60.0
+            min_src_dist = 45.0
+            min_tgt_dist = 45.0
 
             for comp in components:
                 cx, cy, cw, ch = comp["bbox"]
-                # Distance from line start to comp bbox
                 d_start = self._point_to_rect_dist(x1, y1, cx, cy, cw, ch)
                 if d_start < min_src_dist:
                     min_src_dist = d_start
-                    source_comp = comp["id"]
+                    source_comp = comp
 
-                # Distance from line end to comp bbox
                 d_end = self._point_to_rect_dist(x2, y2, cx, cy, cw, ch)
                 if d_end < min_tgt_dist:
                     min_tgt_dist = d_end
-                    target_comp = comp["id"]
+                    target_comp = comp
 
-            if source_comp and target_comp and source_comp != target_comp:
-                # Avoid duplicate connection pairs
+            if source_comp and target_comp and source_comp["id"] != target_comp["id"]:
                 pair_exists = any(
-                    (c["from"] == source_comp and c["to"] == target_comp) or
-                    (c["from"] == target_comp and c["to"] == source_comp)
+                    (c["from_id"] == source_comp["id"] and c["to_id"] == target_comp["id"])
+                    or (c["from_id"] == target_comp["id"] and c["to_id"] == source_comp["id"])
                     for c in connections
                 )
                 if not pair_exists:
                     line_length = math.hypot(x2 - x1, y2 - y1)
+                    src_lbl = source_comp["label"] if not source_comp["label"].startswith("Unlabeled") else source_comp["id"]
+                    tgt_lbl = target_comp["label"] if not target_comp["label"].startswith("Unlabeled") else target_comp["id"]
                     connections.append({
                         "id": f"CONN_{conn_idx}",
-                        "from": source_comp,
-                        "to": target_comp,
-                        "type": "directed_arrow" if min_tgt_dist < min_src_dist else "signal_bus",
-                        "start_point": [int(x1), int(y1)],
-                        "end_point": [int(x2), int(y2)],
+                        "from_id": source_comp["id"],
+                        "to_id": target_comp["id"],
+                        "from": src_lbl,
+                        "to": tgt_lbl,
+                        "type": "directed_link" if min_tgt_dist < min_src_dist else "signal_bus",
+                        "start_point": [x1, y1],
+                        "end_point": [x2, y2],
                         "length": round(line_length, 1),
-                        "confidence": 0.80
+                        "confidence": 0.80,
                     })
                     conn_idx += 1
 
-            if conn_idx > 25:
+            if conn_idx > 30:
                 break
 
         return connections
 
-    def _point_to_rect_dist(self, px: int, py: int, rx: int, ry: int, rw: int, rh: int) -> float:
-        """Computes Euclidean distance from a 2D point to the perimeter of a rectangle."""
+    @staticmethod
+    def _point_to_rect_dist(px: int, py: int, rx: int, ry: int, rw: int, rh: int) -> float:
         cx = max(rx, min(px, rx + rw))
         cy = max(ry, min(py, ry + rh))
         return math.hypot(px - cx, py - cy)
 
-    def _extract_labels(self, img: np.ndarray, gray: np.ndarray) -> List[Dict[str, Any]]:
-        """
-        Extracts text regions, pin names, component annotations, and numerical labels.
-        """
-        labels = []
-        if not HAS_PYTESSERACT:
-            return labels
-
-        try:
-            data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
-            n_boxes = len(data["text"])
-            for i in range(n_boxes):
-                text = data["text"][i].strip()
-                conf = float(data["conf"][i])
-                if text and conf > 40 and len(text) > 1:
-                    labels.append({
-                        "text": text,
-                        "bbox": [data["left"][i], data["top"][i], data["width"][i], data["height"][i]],
-                        "confidence": round(conf / 100.0, 2)
-                    })
-        except Exception as e:
-            logger.debug(f"Label extraction error: {e}")
-
-        return labels
-
-    def _associate_labels_with_components(
-        self, components: List[Dict[str, Any]], labels: List[Dict[str, Any]]
-    ):
-        """Pairs nearby text annotations with identified diagram components."""
-        for comp in components:
-            cx, cy, cw, ch = comp["bbox"]
-            nearby_texts = []
-            for lbl in labels:
-                lx, ly, lw, lh = lbl["bbox"]
-                # Check containment or close proximity (< 40px)
-                if (cx - 30 <= lx <= cx + cw + 30) and (cy - 30 <= ly <= cy + ch + 30):
-                    nearby_texts.append(lbl["text"])
-
-            if nearby_texts and (not comp["label"] or comp["label"].startswith("Component")):
-                comp["label"] = " ".join(nearby_texts[:3])
-                comp["confidence"] = 0.88
-
     def _detect_symbols(
-        self, img: np.ndarray, gray: np.ndarray, components: List[Dict[str, Any]]
+        self, components: List[Dict[str, Any]], labels: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """
-        Identifies electronic/mechanical symbols such as resistors, capacitors,
-        ground terminals, switches, valves, and sensors.
-        """
+        """Identifies verified electronic/railway/mechanical symbols strictly from real text/labels."""
         symbols = []
-        symbol_keywords = {
-            "R": "Resistor",
-            "C": "Capacitor",
-            "L": "Inductor",
-            "D": "Diode",
-            "Q": "Transistor",
-            "U": "Integrated Circuit",
-            "IC": "Integrated Circuit",
-            "SW": "Switch",
-            "GND": "Ground",
-            "VCC": "Power Source",
-            "LED": "Light Emitting Diode",
-            "M": "Motor",
-            "V": "Valve / Voltage",
-            "P": "Pump / Pressure",
-            "T": "Transformer / Temperature"
-        }
+        seen = set()
 
+        candidates: List[Tuple[str, List[int], float]] = []
         for comp in components:
-            label = comp.get("label", "").upper()
-            matched_symbol = None
-            for prefix, s_name in symbol_keywords.items():
-                # Matches patterns like R1, C12, GND, IC2, SW1
-                if label.startswith(prefix) or f" {prefix}" in label:
-                    matched_symbol = s_name
-                    break
+            lbl = str(comp.get("label", "")).strip()
+            if lbl and not lbl.startswith("Unlabeled"):
+                candidates.append((lbl, comp.get("bbox", []), comp.get("confidence", 0.8)))
+        for lbl in labels:
+            candidates.append((str(lbl.get("text", "")).strip(), lbl.get("bbox", []), lbl.get("confidence", 0.8)))
 
-            if matched_symbol:
-                symbols.append({
-                    "symbol_name": matched_symbol,
-                    "designator": comp.get("label", ""),
-                    "shape": comp.get("shape", ""),
-                    "bbox": comp.get("bbox", []),
-                    "confidence": 0.85
-                })
+        for text, bbox, conf in candidates:
+            upper_text = text.upper()
+            for sym_name, pattern in self.SYMBOL_REGEX_MAP:
+                for m in pattern.finditer(upper_text):
+                    designator = m.group(0)
+                    key = (sym_name, designator)
+                    if key not in seen:
+                        seen.add(key)
+                        symbols.append({
+                            "symbol_name": sym_name,
+                            "designator": designator,
+                            "bbox": bbox,
+                            "confidence": round(max(conf, 0.82), 2),
+                        })
 
         return symbols
 
     def _extract_measurements_from_visual(self, labels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Extracts numerical measurements, tolerances, and engineering units from visual text."""
-        import re
         measurements = []
-        unit_pattern = re.compile(
-            r"(\d+(?:\.\d+)?)\s*(mm|cm|m|km|in|ft|kg|g|mg|V|mV|kV|A|mA|uA|W|kW|mW|ohm|k\u03a9|M\u03a9|\u03a9|Hz|kHz|MHz|GHz|F|uF|nF|pF|H|mH|uH|\u00b0C|\u00b0F|psi|bar|rpm|dB|%|ms|us|ns|s)",
-            re.IGNORECASE
-        )
-
         for lbl in labels:
-            text = lbl["text"]
-            match = unit_pattern.search(text)
-            if match:
+            text = lbl.get("text", "")
+            for match in self.UNIT_PATTERN.finditer(text):
                 measurements.append({
                     "raw_text": text,
                     "value": match.group(1),
                     "unit": match.group(2),
-                    "bbox": lbl["bbox"],
-                    "confidence": lbl.get("confidence", 0.8)
+                    "bbox": lbl.get("bbox", []),
+                    "confidence": lbl.get("confidence", 0.8),
                 })
-
         return measurements
 
+    @staticmethod
     def _synthesize_description(
-        self,
         diag_type: str,
         components: List[Dict[str, Any]],
         connections: List[Dict[str, Any]],
         symbols: List[Dict[str, Any]],
-        labels: List[Dict[str, Any]]
+        labels: List[Dict[str, Any]],
+        measurements: List[Dict[str, Any]],
     ) -> str:
-        """Generates an insightful, cohesive semantic summary of the diagram."""
         type_readable = diag_type.replace("_", " ").title()
-        num_c = len(components)
-        num_conn = len(connections)
-        num_sym = len(symbols)
-
-        parts = [f"This image represents a {type_readable} with {num_c} detected functional components and {num_conn} structural connections."]
-
+        labeled = [c["label"] for c in components if c.get("label") and not str(c["label"]).startswith("Unlabeled")]
+        parts = [
+            f"{type_readable}: detected {len(components)} structural region(s), "
+            f"{len(labels)} OCR text token(s), and {len(connections)} connection pathway(s)."
+        ]
+        if labeled:
+            parts.append(f"Identified nodes: {', '.join(labeled[:8])}.")
+        elif labels:
+            raw_words = [l["text"] for l in labels[:10]]
+            parts.append(f"OCR annotations: {', '.join(raw_words)}.")
         if symbols:
-            sym_names = list({s['symbol_name'] for s in symbols})[:5]
-            parts.append(f"Identified technical symbols include: {', '.join(sym_names)}.")
-
-        comp_labels = [c['label'] for c in components if c.get('label') and not c['label'].startswith('Component')][:6]
-        if comp_labels:
-            parts.append(f"Key annotated components: {', '.join(comp_labels)}.")
-
+            sym_list = [f"{s['symbol_name']} ({s['designator']})" for s in symbols[:6]]
+            parts.append(f"Technical symbols: {', '.join(sym_list)}.")
+        if measurements:
+            meas_list = [f"{m['value']}{m['unit']}" for m in measurements[:5]]
+            parts.append(f"Visual measurements: {', '.join(meas_list)}.")
         if connections:
-            conn_samples = [f"{c['from']} -> {c['to']}" for c in connections[:3]]
-            parts.append(f"Sample data/signal pathways: {', '.join(conn_samples)}.")
-
+            conns = [f"{c['from']} -> {c['to']}" for c in connections[:4]]
+            parts.append(f"Pathways: {', '.join(conns)}.")
         return " ".join(parts)

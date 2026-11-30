@@ -1,98 +1,104 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Routes, Route, NavLink, useLocation } from 'react-router-dom';
+import { Routes, Route, NavLink, useLocation, Link } from 'react-router-dom';
 import {
   LayoutDashboard,
-  Upload,
-  FileText,
-  Cpu,
-  GitBranch,
-  Database,
+  UploadCloud,
+  Activity,
   Table2,
-  Layers,
+  Cpu,
   FileSpreadsheet,
-  FolderOpen,
-  Clock,
+  History,
   Settings,
-  Sun,
-  Moon,
   Menu,
-  Zap,
+  User,
+  LogOut,
 } from 'lucide-react';
 
-import Dashboard from './pages/Dashboard';
-import UploadPage from './pages/Upload';
-import Documents from './pages/Documents';
-import Processing from './pages/Processing';
-import ExtractedData from './pages/ExtractedData';
-import TableExtraction from './pages/TableExtraction';
-import DiagramAnalysis from './pages/DiagramAnalysis';
-import RagPipeline from './pages/RagPipeline';
-import ExcelAutomation from './pages/ExcelAutomation';
-import WorkbookManager from './pages/WorkbookManager';
-import ExcelPreview from './pages/ExcelPreview';
-import Assistant from './pages/Assistant';
-import History from './pages/History';
-import SettingsPage from './pages/Settings';
+import { getDetailedHealth, getCurrentUser, logoutUser } from './services/api';
+import AuthModal from './components/AuthModal';
+
+import DashboardPage from './pages/DashboardPage';
+import UploadExtractPage from './pages/UploadExtractPage';
+import LiveProcessingPage from './pages/LiveProcessingPage';
+import ExtractionResultsPage from './pages/ExtractionResultsPage';
+import RagProcessingPage from './pages/RagProcessingPage';
+import ExcelConnectionPage from './pages/ExcelConnectionPage';
+import HistoryPage from './pages/HistoryPage';
+import SettingsPage from './pages/SettingsPage';
 
 const NAV_ITEMS = [
-  { path: '/', label: '1. Dashboard', icon: LayoutDashboard },
-  { path: '/upload', label: '2. Document Upload', icon: Upload },
-  { path: '/processing', label: '3. Real-Time Pipeline', icon: Cpu },
-  { path: '/extracted-data', label: '4. Extracted Information', icon: Database },
-  { path: '/tables', label: '5. Table Extraction', icon: Table2 },
-  { path: '/diagrams', label: '6. Diagram Analysis', icon: GitBranch },
-  { path: '/rag-pipeline', label: '7. RAG Pipeline', icon: Layers },
-  { path: '/excel-automation', label: '8. Excel Automation', icon: FileSpreadsheet },
-  { path: '/workbook-manager', label: '9. Workbook Manager', icon: FolderOpen },
-  { path: '/documents', label: 'Document Library', icon: FileText },
-  { path: '/excel-preview', label: 'Excel Studio Preview', icon: FileSpreadsheet },
-  { path: '/history', label: '10. Processing History', icon: Clock },
-  { path: '/settings', label: '11. Settings', icon: Settings },
+  { path: '/', label: 'Overview', icon: LayoutDashboard },
+  { path: '/upload', label: 'Upload & Extract', icon: UploadCloud },
+  { path: '/processing', label: 'Live Processing', icon: Activity },
+  { path: '/extracted-data', label: 'Extracted Data', icon: Table2 },
+  { path: '/rag', label: 'RAG Intelligence', icon: Cpu },
+  { path: '/excel', label: 'Excel Connection', icon: FileSpreadsheet },
+  { path: '/history', label: 'Processing History', icon: History },
+  { path: '/settings', label: 'Settings', icon: Settings },
 ];
 
 export default function App() {
-  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [health, setHealth] = useState(null);
+  const [offline, setOffline] = useState(false);
+  const [authInfo, setAuthInfo] = useState(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const location = useLocation();
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('theme', theme);
-  }, [theme]);
-
-  useEffect(() => {
-    setMobileSidebarOpen(false);
+    setMenuOpen(false);
   }, [location.pathname]);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  const pollHealth = useCallback(async () => {
+    try {
+      const [h, me] = await Promise.all([
+        getDetailedHealth(),
+        getCurrentUser().catch(() => null),
+      ]);
+      setHealth(h);
+      if (me) setAuthInfo(me);
+      setOffline(false);
+    } catch {
+      setOffline(true);
+    }
   }, []);
 
-  const currentPage = NAV_ITEMS.find(
-    (item) => item.path === location.pathname
-  ) || NAV_ITEMS[0];
+  useEffect(() => {
+    pollHealth();
+    const timer = setInterval(pollHealth, 30000);
+    return () => clearInterval(timer);
+  }, [pollHealth]);
+
+  const handleLogout = async () => {
+    await logoutUser().catch(() => {});
+    setAuthInfo(null);
+    await pollHealth();
+    window.location.reload();
+  };
+
+  const activeNav = NAV_ITEMS.find((n) => n.path === location.pathname) || NAV_ITEMS[0];
+  const wbConnected = health?.connected_workbook?.connected;
+  const excelAgent = health?.excel_agent;
 
   return (
-    <div className="app-layout">
-      {mobileSidebarOpen && (
-        <div className="sidebar-overlay" onClick={() => setMobileSidebarOpen(false)} />
+    <div className="app-shell">
+      {menuOpen && (
+        <div
+          onClick={() => setMenuOpen(false)}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.35)', zIndex: 35 }}
+        />
       )}
 
-      <aside className={`sidebar ${sidebarOpen ? 'expanded' : 'collapsed'} ${mobileSidebarOpen ? 'mobile-open' : ''}`}>
-        <div className="sidebar-header">
-          <div className="sidebar-logo">
-            <Zap size={22} className="logo-icon" />
-            {sidebarOpen && <span className="logo-text">Document Intel</span>}
+      <aside className={`sidebar ${menuOpen ? 'open' : ''}`}>
+        <Link to="/" className="sidebar-brand">
+          <div className="brand-mark">
+            <FileSpreadsheet size={17} />
           </div>
-          <button
-            className="sidebar-toggle desktop-only"
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            aria-label="Toggle sidebar"
-          >
-            <Menu size={18} />
-          </button>
-        </div>
+          <div>
+            <div className="brand-name">ExcelFlow</div>
+            <div className="brand-tag">RAG Document → Excel</div>
+          </div>
+        </Link>
 
         <nav className="sidebar-nav">
           {NAV_ITEMS.map((item) => {
@@ -102,69 +108,99 @@ export default function App() {
                 key={item.path}
                 to={item.path}
                 end={item.path === '/'}
-                className={({ isActive }) =>
-                  `nav-item ${isActive ? 'active' : ''}`
-                }
-                title={item.label}
+                className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
               >
-                <Icon size={18} />
-                {sidebarOpen && <span>{item.label}</span>}
+                <Icon size={17} style={{ flexShrink: 0 }} />
+                <span>{item.label}</span>
               </NavLink>
             );
           })}
         </nav>
 
         <div className="sidebar-footer">
-          <div className="system-status">
-            <div className="status-dot" />
-            {sidebarOpen && <span>Engine Online (v2.0)</span>}
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>RAG Vector DB</span>
+            <strong style={{ color: 'var(--text-secondary)' }}>
+              {offline ? 'Offline' : (health?.rag_engine?.status || '—')}
+            </strong>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>OCR Engine</span>
+            <strong style={{ color: 'var(--text-secondary)' }}>
+              {offline ? 'Offline' : (health?.ocr_engine?.status || '—')}
+            </strong>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>Excel Engine</span>
+            <strong style={{ color: 'var(--text-secondary)' }}>
+              {offline
+                ? 'Offline'
+                : excelAgent?.agent_online
+                  ? `Agent (${excelAgent.device_name})`
+                  : (excelAgent?.excel_installed ? 'Desktop COM' : 'File Mode')}
+            </strong>
           </div>
         </div>
       </aside>
 
-      <div className="main-wrapper">
-        <header className="top-header">
-          <div className="header-left">
-            <button
-              className="sidebar-toggle mobile-only"
-              onClick={() => setMobileSidebarOpen(true)}
-              aria-label="Open sidebar"
-            >
-              <Menu size={20} />
+      <div className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button className="menu-btn" onClick={() => setMenuOpen((o) => !o)} aria-label="Toggle menu">
+              <Menu size={17} />
             </button>
-            <h1 className="page-title">{currentPage.label}</h1>
+            <h1 className="topbar-title">{activeNav.label}</h1>
           </div>
 
-          <div className="header-actions">
-            <button
-              className="theme-toggle-btn"
-              onClick={toggleTheme}
-              aria-label="Toggle theme"
-            >
-              {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-            </button>
+          <div className="topbar-right" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {offline ? (
+              <span className="badge badge-danger">Backend Offline</span>
+            ) : wbConnected ? (
+              <Link to="/excel" className="badge badge-success" style={{ textDecoration: 'none' }}>
+                Excel Connected · {health.connected_workbook.workbook_name}
+              </Link>
+            ) : (
+              <Link to="/excel" className="badge badge-neutral" style={{ textDecoration: 'none' }}>
+                No Excel Workbook Selected
+              </Link>
+            )}
+
+            {authInfo?.authenticated && authInfo.user ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="badge badge-neutral">
+                  <User size={12} /> {authInfo.user.username}
+                </span>
+                <button className="btn btn-secondary btn-sm" onClick={handleLogout} title="Sign Out">
+                  <LogOut size={13} />
+                </button>
+              </div>
+            ) : (
+              <button className="btn btn-secondary btn-sm" onClick={() => setAuthModalOpen(true)}>
+                <User size={13} /> Sign In
+              </button>
+            )}
           </div>
         </header>
 
-        <main className="main-content">
+        <main className="page-content">
           <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/upload" element={<UploadPage />} />
-            <Route path="/processing" element={<Processing />} />
-            <Route path="/extracted-data" element={<ExtractedData />} />
-            <Route path="/tables" element={<TableExtraction />} />
-            <Route path="/diagrams" element={<DiagramAnalysis />} />
-            <Route path="/rag-pipeline" element={<RagPipeline />} />
-            <Route path="/excel-automation" element={<ExcelAutomation />} />
-            <Route path="/workbook-manager" element={<WorkbookManager />} />
-            <Route path="/documents" element={<Documents />} />
-            <Route path="/excel-preview" element={<ExcelPreview />} />
-            <Route path="/assistant" element={<Assistant />} />
-            <Route path="/history" element={<History />} />
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/upload" element={<UploadExtractPage />} />
+            <Route path="/processing" element={<LiveProcessingPage />} />
+            <Route path="/extracted-data" element={<ExtractionResultsPage />} />
+            <Route path="/rag" element={<RagProcessingPage />} />
+            <Route path="/excel" element={<ExcelConnectionPage />} />
+            <Route path="/history" element={<HistoryPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
         </main>
       </div>
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={() => window.location.reload()}
+      />
     </div>
   );
 }

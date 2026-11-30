@@ -1,0 +1,418 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  UploadCloud, FileText, Image, X, Play, CheckCircle2, AlertCircle,
+  Clock, Trash2, RefreshCw
+} from 'lucide-react';
+import {
+  uploadFiles, listDocuments, deleteDocument, processDocument, openWorkbookInDesktop,
+  getDashboardSummary, getProcessingStatus, getWebSocketProcessingUrl, getExcelDownloadUrl, formatApiError
+} from '../services/api';
+
+export default function UploadExtractPage() {
+  const [queuedFiles, setQueuedFiles] = useState([]);
+  const [documents, setDocuments] = useState([]);
+  const [dash, setDash] = useState(null);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [showPwdPrompt, setShowPwdPrompt] = useState(false);
+  const [activeDocId, setActiveDocId] = useState(null);
+  const [liveStatus, setLiveStatus] = useState(null);
+  const [error, setError] = useState(null);
+  const fileInputRef = useRef(null);
+  const wsRef = useRef(null);
+
+  const loadWorkspace = async () => {
+    try {
+      const [docs, d] = await Promise.all([listDocuments(), getDashboardSummary()]);
+      setDocuments(docs);
+      setDash(d);
+    } catch (err) {
+      setError(formatApiError(err));
+    }
+  };
+
+  useEffect(() => {
+    loadWorkspace();
+    const timer = setInterval(loadWorkspace, 15000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!activeDocId) return;
+    getProcessingStatus(activeDocId).then(setLiveStatus).catch(() => {});
+
+    if (wsRef.current) wsRef.current.close();
+    const ws = new WebSocket(getWebSocketProcessingUrl(activeDocId));
+    wsRef.current = ws;
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === 'initial_state') {
+          setLiveStatus(msg.data);
+        } else if (msg.stage) {
+          setLiveStatus((prev) => ({
+            ...(prev || {}),
+            document_id: activeDocId,
+            current_stage: msg.stage,
+            overall_status: msg.status === 'failed' ? 'failed' : (msg.stage === 'completed' ? 'completed' : 'processing'),
+            sync_status: msg.data?.sync_status || prev?.sync_status || 'processing',
+            progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+            stages: [
+              ...(prev?.stages || []),
+              { stage: msg.stage, status: msg.status, message: msg.message, timestamp: msg.timestamp },
+            ],
+          }));
+          if (msg.stage === 'completed' || msg.status === 'failed') {
+            loadWorkspace();
+          }
+        }
+      } catch {
+        // ignore invalid ws payload
+      }
+    };
+    return () => ws.close();
+  }, [activeDocId]);
+
+  const handleFilesSelected = (fileList) => {
+    const allowed = ['.pdf', '.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.webp'];
+    const valid = [];
+    const rejected = [];
+    for (const f of fileList) {
+      const ext = '.' + f.name.split('.').pop().toLowerCase();
+      if (allowed.includes(ext)) {
+        const preview = ext === '.pdf' ? null : URL.createObjectURL(f);
+        valid.push({ file: f, preview });
+      } else {
+        rejected.push(f.name);
+      }
+    }
+    if (rejected.length > 0) {
+      setError(`Unsupported file(s): ${rejected.join(', ')}. Supported formats: PDF, JPG, JPEG, PNG, TIFF.`);
+    } else {
+      setError(null);
+    }
+    if (valid.length > 0) {
+      setQueuedFiles((prev) => [...prev, ...valid]);
+    }
+  };
+
+  const handleExtractAndUpdateExcel = async () => {
+    if (queuedFiles.length === 0) return;
+    try {
+      setUploading(true);
+      setUploadProgress(0);
+      setError(null);
+      const rawFiles = queuedFiles.map((q) => q.file);
+      const uploaded = await uploadFiles(
+        rawFiles,
+        (e) => {
+          if (e.total) setUploadProgress(Math.round((e.loaded * 100) / e.total));
+        },
+        {
+          autoProcess: true,
+          operatingMode: dash?.operating_mode || 'auto',
+          workbookPath: dash?.workbook_path || null,
+          worksheetName: dash?.worksheet_name || null,
+          pdfPassword: pdfPassword.trim() || null,
+        }
+      );
+      queuedFiles.forEach((q) => q.preview && URL.revokeObjectURL(q.preview));
+      setQueuedFiles([]);
+      setPdfPassword('');
+      setShowPwdPrompt(false);
+      if (uploaded.length > 0) setActiveDocId(uploaded[0].id);
+      await loadWorkspace();
+    } catch (err) {
+      const msg = formatApiError(err);
+      if (String(msg).includes('PASSWORD_REQUIRED') || err?.response?.status === 422) {
+        setShowPwdPrompt(true);
+      }
+      setError(msg);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleReprocess = async (docId) => {
+    try {
+      setError(null);
+      await processDocument(docId, {
+        operatingMode: dash?.operating_mode || 'auto',
+        workbookPath: dash?.workbook_path || null,
+        worksheetName: dash?.worksheet_name || null,
+      });
+      setActiveDocId(docId);
+      await loadWorkspace();
+    } catch (err) {
+      setError(formatApiError(err));
+    }
+  };
+
+  const handleRemoveUploaded = async (docId) => {
+    await deleteDocument(docId);
+    if (activeDocId === docId) {
+      setActiveDocId(null);
+      setLiveStatus(null);
+    }
+    await loadWorkspace();
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Upload Documents</h2>
+          <p className="page-desc">Upload PDFs or images to run OCR, table & signal extraction, and update your Microsoft Excel workbook.</p>
+        </div>
+        <button className="btn btn-secondary" onClick={loadWorkspace}>
+          <RefreshCw size={15} /> Refresh
+        </button>
+      </div>
+
+      {/* Connected Excel Workbook Status Strip */}
+      <div className={`alerts ${dash?.workbook_connected ? 'alert-success' : 'alert-info'}`}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          {dash?.workbook_connected ? <CheckCircle2 size={17} /> : <AlertCircle size={17} />}
+          {dash?.workbook_connected ? (
+            <span>
+              Destination Workbook: <strong>{dash.workbook_name}</strong> → Worksheet <strong>{dash.worksheet_name}</strong>
+              {' '}({dash.operating_mode === 'auto' ? 'Automatic Update Mode' : 'Review Before Update'})
+            </span>
+          ) : (
+            <span>Automatic Excel Mode ready — uploading a PDF or image will automatically extract data and save it into <strong>ExcelFlow_Auto_Output.xlsx</strong> (or you can choose your own workbook).</span>
+          )}
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {dash?.workbook_connected && (
+            <>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => openWorkbookInDesktop(dash.workbook_path).catch((e) => setError(formatApiError(e)))}
+              >
+                Open in Excel
+              </button>
+              <a
+                href={getExcelDownloadUrl(dash.workbook_path)}
+                download={dash.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+                className="btn btn-primary btn-sm"
+                style={{ textDecoration: 'none' }}
+              >
+                Download Excel
+              </a>
+            </>
+          )}
+          <Link to="/excel" className="btn btn-secondary btn-sm">
+            {dash?.workbook_connected ? 'Change Workbook' : 'Select Workbook'}
+          </Link>
+        </div>
+      </div>
+
+      {error && <div className="alerts alert-danger">{error}</div>}
+
+      {/* Drag & Drop Upload Box */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div
+          className={`upload-zone ${dragging ? 'active' : ''}`}
+          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => { e.preventDefault(); setDragging(false); handleFilesSelected(e.dataTransfer.files); }}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".pdf,.jpg,.jpeg,.png,.tiff,.tif,.bmp,.webp"
+            style={{ display: 'none' }}
+            onChange={(e) => handleFilesSelected(e.target.files)}
+          />
+          <UploadCloud size={36} color="var(--primary)" style={{ marginBottom: 10 }} />
+          <div style={{ fontSize: '1rem', fontWeight: 600 }}>Drag & drop PDFs or images here</div>
+          <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 4, marginBottom: 14 }}>
+            Supports digital & scanned PDFs, multi-page PDFs, JPG, JPEG, PNG, and TIFF
+          </p>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
+          >
+            Browse Files
+          </button>
+        </div>
+
+        {/* Queued Files Preview List */}
+        {queuedFiles.length > 0 && (
+          <div style={{ marginTop: 18 }}>
+            <div style={{ fontWeight: 600, fontSize: '0.85rem', marginBottom: 8 }}>
+              Queued Documents ({queuedFiles.length})
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {queuedFiles.map((q, idx) => (
+                <div
+                  key={`${q.file.name}-${idx}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '10px 14px',
+                    borderRadius: 8,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                    {q.preview ? (
+                      <img src={q.preview} alt={q.file.name} style={{ width: 34, height: 34, objectFit: 'cover', borderRadius: 4, border: '1px solid var(--border)' }} />
+                    ) : q.file.name.toLowerCase().endsWith('.pdf') ? (
+                      <FileText size={20} color="var(--danger)" />
+                    ) : (
+                      <Image size={20} color="var(--primary)" />
+                    )}
+                    <div>
+                      <div style={{ fontWeight: 500 }}>{q.file.name}</div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{(q.file.size / 1024).toFixed(1)} KB</div>
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      if (q.preview) URL.revokeObjectURL(q.preview);
+                      setQueuedFiles((prev) => prev.filter((_, i) => i !== idx));
+                    }}
+                    title="Remove file"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {uploading && (
+              <div style={{ marginTop: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 4 }}>
+                  <span>Uploading files...</span>
+                  <span>{uploadProgress}%</span>
+                </div>
+                <div className="progress-track"><div className="progress-fill" style={{ width: `${uploadProgress}%` }} /></div>
+              </div>
+            )}
+
+            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShowPwdPrompt((p) => !p)}
+                >
+                  {showPwdPrompt ? 'Hide PDF Password' : 'Password-Protected PDF?'}
+                </button>
+                {showPwdPrompt && (
+                  <input
+                    className="input"
+                    type="password"
+                    style={{ width: 220 }}
+                    value={pdfPassword}
+                    onChange={(e) => setPdfPassword(e.target.value)}
+                    placeholder="Enter PDF password..."
+                  />
+                )}
+              </div>
+              <button className="btn btn-primary btn-lg" onClick={handleExtractAndUpdateExcel} disabled={uploading}>
+                <Play size={16} />
+                {uploading ? 'UPLOADING...' : 'EXTRACT AND UPDATE EXCEL'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Live WebSocket Pipeline Progress */}
+      {liveStatus && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <h3 className="card-title" style={{ marginBottom: 0 }}>Real-Time Pipeline (Doc #{liveStatus.document_id})</h3>
+              <span className={`badge badge-${liveStatus.sync_status || liveStatus.overall_status}`}>
+                {(liveStatus.sync_status || liveStatus.overall_status).replace(/_/g, ' ')}
+              </span>
+            </div>
+            <Link to={`/extracted-data?id=${liveStatus.document_id}`} className="btn btn-secondary btn-sm">
+              View Extracted Data
+            </Link>
+          </div>
+
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 4 }}>
+              <span>Stage: {(liveStatus.current_stage || 'starting').replace(/_/g, ' ')}</span>
+              <strong>{liveStatus.progress_percent ?? 0}%</strong>
+            </div>
+            <div className="progress-track"><div className="progress-fill" style={{ width: `${liveStatus.progress_percent ?? 0}%` }} /></div>
+          </div>
+
+          <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {(liveStatus.stages || []).slice(-18).map((s, idx) => (
+              <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', padding: '6px 10px', background: 'var(--bg-canvas)', borderRadius: 6, gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {s.status === 'completed' ? <CheckCircle2 size={14} color="var(--success)" /> : s.status === 'failed' ? <AlertCircle size={14} color="var(--danger)" /> : <Clock size={14} color="var(--primary)" />}
+                  <span className="badge badge-neutral" style={{ fontFamily: 'monospace', fontSize: '0.7rem' }}>{s.stage}</span>
+                  <span>{s.message}</span>
+                </div>
+                <span style={{ color: 'var(--text-muted)', fontSize: '0.74rem', whiteSpace: 'nowrap' }}>{s.timestamp ? new Date(s.timestamp).toLocaleTimeString() : ''}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Uploaded Documents List */}
+      <div className="card">
+        <h3 className="card-title">Uploaded Documents ({documents.length})</h3>
+        {documents.length === 0 ? (
+          <div className="empty-state">No documents uploaded yet.</div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Document</th>
+                  <th>Size</th>
+                  <th>Pages</th>
+                  <th>Extraction</th>
+                  <th>Excel Sync</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {documents.map((d) => (
+                  <tr key={d.id}>
+                    <td style={{ fontWeight: 600 }}>{d.filename}</td>
+                    <td>{(d.file_size / 1024).toFixed(1)} KB</td>
+                    <td>{d.page_count || 1}</td>
+                    <td><span className={`badge badge-${d.status}`}>{d.status}</span></td>
+                    <td><span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span></td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                        <button className="btn btn-secondary btn-sm" onClick={() => setActiveDocId(d.id)}>Track</button>
+                        <Link to={`/extracted-data?id=${d.id}`} className="btn btn-secondary btn-sm">Data</Link>
+                        <button className="btn btn-secondary btn-sm" onClick={() => handleReprocess(d.id)} title="Re-run Extract & Update Excel">
+                          <Play size={13} />
+                        </button>
+                        <button className="btn btn-danger btn-sm" onClick={() => handleRemoveUploaded(d.id)} title="Delete">
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

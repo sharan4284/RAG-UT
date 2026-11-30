@@ -1,221 +1,760 @@
 """
-REST and WebSocket API Routes for Real-Time Document Intelligence & Excel Automation.
-Provides endpoints for multi-format ingestion, live WebSocket pipeline updates,
-domain-driven extraction, and direct local Excel workbook automation.
+REST & WebSocket API Routes for PDF/Image-to-Microsoft-Excel Automation.
+Zero Google integrations; routes handle Dashboard, Upload & Extraction,
+Editable Extracted Data + Structured JSON, Local Microsoft Excel Connection
+(xlwings desktop live COM + native file dialog + openpyxl closed files),
+Persistent Processing History, and Settings.
 """
 
-import os
+import asyncio
+import base64
+import io
+import json
+import re
+import secrets
 import shutil
+import uuid
+import zipfile
 import logging
+from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
 from pathlib import Path
 
 from fastapi import (
     APIRouter, Depends, HTTPException, UploadFile, File,
-    BackgroundTasks, Query, WebSocket, WebSocketDisconnect
+    BackgroundTasks, Query, Request, Response, WebSocket, WebSocketDisconnect
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, text
 
 from app.core.database import get_db, async_session_factory
-from app.core.config import get_settings
-from app.models.database_models import Document, ExtractedData, ProcessingLog, ChatHistory
+from app.core.config import get_settings, BACKEND_DIR, PROJECT_ROOT
+from app.core.security import (
+    ACCESS_COOKIE_NAME,
+    create_signed_token,
+    decode_signed_token,
+    extract_bearer_or_cookie_claims,
+    get_session_id,
+    hash_agent_token,
+    hash_password,
+    rate_limiter,
+    verify_password,
+)
+from app.models.database_models import (
+    Document,
+    DocumentChunk,
+    RagRetrievalLog,
+    ExtractedData,
+    ExtractedTable,
+    ExtractedDiagram,
+    ProcessingJob,
+    ProcessingLog,
+    ExtractionAuditLog,
+    ExcelWorkbookConnection,
+    ExcelSyncAudit,
+    ExcelSyncConflict,
+    PendingExcelUpdate,
+    UserSettings,
+    UserAccount,
+    AgentPairingToken,
+    ExcelAgentDevice,
+)
 from app.models.schemas import (
-    DocumentUpload, DocumentDetail, DocumentListItem,
-    ProcessingStatus, ProcessingStage, ProcessingHistory,
-    ExtractedRecord, ExtractedRecordUpdate,
-    ExcelGenerationRequest, ExcelGenerationResponse,
-    ChatMessage, ChatResponse, DashboardStats, MessageResponse,
-    LocalExcelInspectRequest, LocalExcelCreateRequest, LocalExcelUpdateRequest
+    DocumentUpload,
+    DocumentDetail,
+    DocumentListItem,
+    ProcessingStatus,
+    ProcessingStage,
+    ProcessingJobItem,
+    ExtractedRecord,
+    ExtractedRecordUpdate,
+    ExtractedTableItem,
+    MessageResponse,
+    RagQueryRequest,
+    ExcelConnectRequest,
+    ExcelCreateWorkbookRequest,
+    ExcelCreateWorksheetRequest,
+    ExcelSuggestMappingRequest,
+    ExcelUpdateRequest,
+    ExcelWorkbookConnectionItem,
+    ExcelSyncAuditItem,
+    UserSettingsUpdateRequest,
+    UserRegisterRequest,
+    UserLoginRequest,
+    AgentPairCodeRequest,
+    AgentPairExchangeRequest,
+    ConflictResolveRequest,
 )
 from app.utils.helpers import generate_unique_filename, get_file_type, ensure_directory
 from app.services.diagram_analyzer import DiagramAnalyzer
-from app.services.embeddings import EmbeddingService
+from app.services.ocr_service import OCRService
+from app.services.vision_service import VisionService
 from app.services.extraction import InformationExtractor
-from app.services.excel_generator import ExcelGenerator
+from app.services.excel_automation import ExcelAutomationEngine
+from app.services.document_parser import MultiFormatDocumentParser, PDFPasswordRequiredError
+from app.services.agent_relay import agent_relay
+from app.services.bidirectional_sync import (
+    excel_dispatch,
+    capture_workbook_snapshot,
+    sync_from_workbook_to_app,
+    resolve_sync_conflict,
+)
+from app.services.rag_engine import RagDocumentEngine, compute_sha256
 from app.services.processing import DocumentProcessor
-from app.services.chat import ChatService
-from app.services.local_file_connector import LocalExcelConnector
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["API"])
 settings = get_settings()
 
-# Initialize core services
-diagram_analyzer = DiagramAnalyzer()
-embedding_service = EmbeddingService(
-    vector_db_dir=settings.vector_db_dir,
-    model_name=settings.embedding_model
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"}
+
+vision_service = VisionService(
+    gemini_api_key=settings.gemini_api_key,
+    openai_api_key=settings.openai_api_key,
+    preferred_provider=settings.vision_provider,
 )
+diagram_analyzer = DiagramAnalyzer(preferred_ocr_engine=settings.ocr_engine)
 extractor = InformationExtractor()
-excel_generator = ExcelGenerator(output_dir=settings.output_dir)
 processor = DocumentProcessor(
     diagram_analyzer=diagram_analyzer,
-    embedding_service=embedding_service,
     extractor=extractor,
-    excel_generator=excel_generator
+    vision_service=vision_service,
 )
-chat_service = ChatService(embedding_service=embedding_service)
-local_excel = LocalExcelConnector()
 
 
-async def _background_process_document(doc_id: int, target_local_excel_path: Optional[str] = None):
-    """Background task executor for asynchronous document processing and live sync."""
+async def _background_process_document(
+    doc_id: int,
+    job_id: str,
+    workbook_path: Optional[str] = None,
+    worksheet_name: Optional[str] = None,
+    operating_mode: Optional[str] = None,
+    pdf_password: Optional[str] = None,
+):
     async with async_session_factory() as session:
         try:
-            await processor.process_document(doc_id, session, target_local_excel_path=target_local_excel_path)
+            await processor.process_document(
+                document_id=doc_id,
+                db_session=session,
+                job_id=job_id,
+                workbook_path=workbook_path,
+                worksheet_name=worksheet_name,
+                operating_mode=operating_mode,
+                pdf_password=pdf_password,
+            )
         except Exception as e:
-            logger.error(f"Background processing failed for document {doc_id}: {e}", exc_info=True)
+            logger.error(f"Background job {job_id} for doc {doc_id} failed: {e}", exc_info=True)
+
+
+async def _resolve_excel_env(sid: str, force_refresh: bool = False) -> Dict[str, Any]:
+    remote = agent_relay.get_session_status(sid)
+    if remote is not None:
+        return {
+            **remote,
+            "xlwings_available": True,
+            "openpyxl_available": True,
+            "agent_online": True,
+        }
+    local = await asyncio.to_thread(ExcelAutomationEngine.detect_excel_installation, force_refresh)
+    return {**local, "agent_online": False}
+
+
+def _safe_json_list(raw: Optional[str]) -> List[Any]:
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
+async def _get_or_create_settings(db: AsyncSession, sid: str) -> UserSettings:
+    row = (await db.execute(select(UserSettings).where(UserSettings.session_id == sid))).scalar_one_or_none()
+    if not row:
+        row = UserSettings(session_id=sid, operating_mode=settings.default_operating_mode)
+        db.add(row)
+        await db.commit()
+        await db.refresh(row)
+    return row
+
+
+async def _approved_paths_for_session(db: AsyncSession, sid: str) -> List[str]:
+    rows = (
+        await db.execute(select(ExcelWorkbookConnection.file_path).where(ExcelWorkbookConnection.session_id == sid))
+    ).scalars().all()
+    return list(rows)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 1. Real-Time WebSockets
+# 1. Dashboard, Health, History & Settings
+# ═══════════════════════════════════════════════════════════════════════════
+
+@router.get("/health/detailed")
+async def detailed_system_health(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    db_status = "DISCONNECTED"
+    try:
+        await db.execute(text("SELECT 1"))
+        db_status = "CONNECTED"
+    except Exception:
+        db_status = "ERROR"
+
+    excel_env = await _resolve_excel_env(sid)
+    rag_health = await asyncio.to_thread(RagDocumentEngine.get_health)
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    agent_online = agent_relay.has_online_agent(sid)
+    wb_ok = bool(active_wb and (agent_online or Path(active_wb.file_path).exists()))
+
+    return {
+        "backend_api": {"status": "CONNECTED", "version": settings.app_version},
+        "database": {"status": db_status, "engine": "SQLite Async"},
+        "ocr_engine": OCRService.get_health(),
+        "vision_model": vision_service.get_health(),
+        "rag_engine": rag_health,
+        "excel_agent": excel_env,
+        "connected_workbook": {
+            "connected": wb_ok,
+            "workbook_name": active_wb.workbook_name if active_wb else None,
+            "file_path": active_wb.file_path if active_wb else None,
+            "worksheet_name": active_wb.default_worksheet if active_wb else None,
+        },
+    }
+
+
+@router.get("/dashboard")
+async def get_dashboard_summary(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    excel_env = await _resolve_excel_env(sid)
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    user_cfg = await _get_or_create_settings(db, sid)
+
+    docs = (
+        await db.execute(select(Document).where(Document.session_id == sid).order_by(Document.upload_time.desc()))
+    ).scalars().all()
+    doc_ids = [d.id for d in docs]
+
+    records_extracted = 0
+    rag_chunks_indexed = 0
+    rag_retrievals_count = 0
+    if doc_ids:
+        records_extracted = (
+            await db.execute(select(func.count(ExtractedData.id)).where(ExtractedData.document_id.in_(doc_ids)))
+        ).scalar_one()
+        rag_chunks_indexed = (
+            await db.execute(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id.in_(doc_ids)))
+        ).scalar_one()
+        rag_retrievals_count = (
+            await db.execute(select(func.count(RagRetrievalLog.id)).where(RagRetrievalLog.document_id.in_(doc_ids)))
+        ).scalar_one()
+
+    audits = (
+        await db.execute(
+            select(ExcelSyncAudit).where(
+                ExcelSyncAudit.session_id == sid,
+                ExcelSyncAudit.verified.is_(True),
+            )
+        )
+    ).scalars().all()
+    rows_inserted_excel = sum((a.rows_inserted or 0) + (a.rows_updated or 0) for a in audits)
+
+    recent_activity = []
+    if docs:
+        top_docs = docs[:8]
+        top_ids = [d.id for d in top_docs]
+        rec_cnt_rows = (
+            await db.execute(
+                select(ExtractedData.document_id, func.count(ExtractedData.id))
+                .where(ExtractedData.document_id.in_(top_ids))
+                .group_by(ExtractedData.document_id)
+            )
+        ).all()
+        rec_cnt_map = {int(did): int(cnt) for did, cnt in rec_cnt_rows}
+        for d in top_docs:
+            recent_activity.append({
+                "document_id": d.id,
+                "filename": d.filename,
+                "file_type": d.file_type,
+                "status": d.status,
+                "sync_status": d.sync_status,
+                "records_extracted": rec_cnt_map.get(d.id, 0),
+                "upload_time": d.upload_time.isoformat(),
+                "last_synced_at": d.last_synced_at.isoformat() if d.last_synced_at else None,
+                "sync_error": d.sync_error,
+            })
+
+    wb_exists = bool(active_wb and (agent_relay.has_online_agent(sid) or Path(active_wb.file_path).exists()))
+    open_paths = {b["file_path"].lower() for b in excel_env.get("open_workbooks", []) if b.get("file_path")}
+    pending_count = (
+        await db.execute(
+            select(func.count(PendingExcelUpdate.id)).where(
+                PendingExcelUpdate.session_id == sid,
+                PendingExcelUpdate.status == "pending",
+            )
+        )
+    ).scalar_one()
+    conflicts_count = (
+        await db.execute(
+            select(func.count(ExcelSyncConflict.id)).where(
+                ExcelSyncConflict.session_id == sid,
+                ExcelSyncConflict.status == "open",
+            )
+        )
+    ).scalar_one()
+
+    return {
+        "excel_installed": excel_env["excel_installed"],
+        "agent_online": bool(excel_env.get("agent_online")),
+        "agent_device": excel_env.get("device_name"),
+        "excel_open_count": excel_env["open_workbooks_count"],
+        "workbook_connected": wb_exists,
+        "excel_disconnected": bool(user_cfg.excel_disconnected),
+        "pending_updates_count": pending_count,
+        "open_conflicts_count": conflicts_count,
+        "workbook_name": active_wb.workbook_name if active_wb else None,
+        "workbook_path": active_wb.file_path if active_wb else None,
+        "worksheet_name": active_wb.default_worksheet if active_wb else None,
+        "workbook_live_open": bool(active_wb and active_wb.file_path.lower() in open_paths),
+        "last_saved_at": active_wb.last_saved_at.isoformat() if (active_wb and active_wb.last_saved_at) else None,
+        "operating_mode": user_cfg.operating_mode,
+        "documents_processed": sum(1 for d in docs if d.status == "completed"),
+        "total_documents": len(docs),
+        "records_extracted": records_extracted,
+        "rows_inserted_excel": rows_inserted_excel,
+        "rag_chunks_indexed": rag_chunks_indexed,
+        "rag_retrievals_count": rag_retrievals_count,
+        "recent_activity": recent_activity,
+    }
+
+
+@router.get("/history")
+async def get_processing_and_excel_history(
+    request: Request, response: Response, limit: int = Query(50, le=200), db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    docs = (
+        await db.execute(select(Document).where(Document.session_id == sid).order_by(Document.upload_time.desc()).limit(limit))
+    ).scalars().all()
+
+    if not docs:
+        return []
+
+    doc_ids = [d.id for d in docs]
+    rec_rows = (
+        await db.execute(
+            select(ExtractedData.document_id, func.count(ExtractedData.id))
+            .where(ExtractedData.document_id.in_(doc_ids))
+            .group_by(ExtractedData.document_id)
+        )
+    ).all()
+    rec_map = {int(did): int(cnt) for did, cnt in rec_rows}
+
+    tbl_rows = (
+        await db.execute(
+            select(ExtractedTable.document_id, func.count(ExtractedTable.id))
+            .where(ExtractedTable.document_id.in_(doc_ids))
+            .group_by(ExtractedTable.document_id)
+        )
+    ).all()
+    tbl_map = {int(did): int(cnt) for did, cnt in tbl_rows}
+
+    all_audits = (
+        await db.execute(
+            select(ExcelSyncAudit)
+            .where(ExcelSyncAudit.document_id.in_(doc_ids))
+            .order_by(ExcelSyncAudit.created_at.desc())
+        )
+    ).scalars().all()
+    latest_audit_map: Dict[int, ExcelSyncAudit] = {}
+    for a in all_audits:
+        if a.document_id not in latest_audit_map:
+            latest_audit_map[a.document_id] = a
+
+    all_logs = (
+        await db.execute(
+            select(ProcessingLog)
+            .where(ProcessingLog.document_id.in_(doc_ids))
+            .order_by(ProcessingLog.timestamp.desc())
+        )
+    ).scalars().all()
+    logs_map: Dict[int, List[ProcessingLog]] = {}
+    for log_row in all_logs:
+        bucket = logs_map.setdefault(log_row.document_id, [])
+        if len(bucket) < 10:
+            bucket.append(log_row)
+
+    items = []
+    for d in docs:
+        latest_audit = latest_audit_map.get(d.id)
+        stages = logs_map.get(d.id, [])
+        inserted_cnt = ((latest_audit.rows_inserted or 0) + (latest_audit.rows_updated or 0)) if latest_audit else 0
+        items.append({
+            "document_id": d.id,
+            "filename": d.filename,
+            "file_type": d.file_type,
+            "page_count": d.page_count or 1,
+            "upload_time": d.upload_time.isoformat(),
+            "processed_time": d.processed_time.isoformat() if d.processed_time else None,
+            "extraction_status": d.status,
+            "sync_status": d.sync_status,
+            "records_extracted": rec_map.get(d.id, 0),
+            "tables_detected": tbl_map.get(d.id, 0),
+            "rows_inserted": inserted_cnt,
+            "destination_workbook": latest_audit.workbook_name if latest_audit else None,
+            "destination_path": latest_audit.file_path if latest_audit else None,
+            "destination_worksheet": latest_audit.worksheet_name if latest_audit else None,
+            "engine_used": latest_audit.engine_used if latest_audit else None,
+            "error": d.sync_error or (latest_audit.error_message if latest_audit and latest_audit.status == "Failed" else None),
+            "details": [
+                {"stage": s.stage, "status": s.status, "message": s.message, "timestamp": s.timestamp.isoformat()}
+                for s in reversed(stages)
+            ],
+        })
+    return items
+
+
+@router.get("/settings")
+async def get_user_settings(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    cfg = await _get_or_create_settings(db, sid)
+    return {
+        "operating_mode": cfg.operating_mode,
+        "default_workbook_path": cfg.default_workbook_path,
+        "default_workbook_name": cfg.default_workbook_name,
+        "default_worksheet_name": cfg.default_worksheet_name,
+        "separate_worksheet_per_doc": cfg.separate_worksheet_per_doc,
+        "duplicate_handling": cfg.duplicate_handling,
+        "create_missing_columns": cfg.create_missing_columns,
+        "use_excel_com_when_closed": cfg.use_excel_com_when_closed,
+    }
+
+
+@router.put("/settings")
+async def update_user_settings(
+    payload: UserSettingsUpdateRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    cfg = await _get_or_create_settings(db, sid)
+    updates = payload.model_dump(exclude_unset=True)
+    for k, v in updates.items():
+        if k == "operating_mode" and v not in ("auto", "review"):
+            raise HTTPException(status_code=400, detail="operating_mode must be 'auto' or 'review'.")
+        if k == "duplicate_handling" and v not in ("skip", "update_existing", "append_all"):
+            raise HTTPException(status_code=400, detail="duplicate_handling must be skip, update_existing, or append_all.")
+        setattr(cfg, k, v)
+
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    if active_wb:
+        if "operating_mode" in updates:
+            active_wb.operating_mode = cfg.operating_mode
+        if "separate_worksheet_per_doc" in updates:
+            active_wb.separate_worksheet_per_doc = bool(cfg.separate_worksheet_per_doc)
+        if "duplicate_handling" in updates:
+            active_wb.duplicate_handling = cfg.duplicate_handling
+        if "create_missing_columns" in updates:
+            active_wb.create_missing_columns = bool(cfg.create_missing_columns)
+        if "default_worksheet_name" in updates and cfg.default_worksheet_name:
+            active_wb.default_worksheet = cfg.default_worksheet_name
+
+    await db.commit()
+    return await get_user_settings(request, response, db)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 2. Real-Time WebSockets
 # ═══════════════════════════════════════════════════════════════════════════
 
 @router.websocket("/ws/processing/{document_id}")
 async def websocket_processing_endpoint(websocket: WebSocket, document_id: int):
-    """
-    Subscribes client to real-time pipeline events, stage transitions, and telemetry.
-    """
     await ws_manager.connect(websocket, document_id)
     try:
-        # Send current logs immediately upon connection
         async with async_session_factory() as session:
-            doc_stmt = select(Document).where(Document.id == document_id)
-            doc_res = await session.execute(doc_stmt)
-            doc = doc_res.scalar_one_or_none()
+            doc = (await session.execute(select(Document).where(Document.id == document_id))).scalar_one_or_none()
+            job = (
+                await session.execute(
+                    select(ProcessingJob)
+                    .where(ProcessingJob.document_id == document_id)
+                    .order_by(ProcessingJob.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            logs = (
+                await session.execute(
+                    select(ProcessingLog)
+                    .where(ProcessingLog.document_id == document_id)
+                    .order_by(ProcessingLog.timestamp.asc())
+                )
+            ).scalars().all()
 
-            log_stmt = select(ProcessingLog).where(
-                ProcessingLog.document_id == document_id
-            ).order_by(ProcessingLog.timestamp.asc())
-            log_res = await session.execute(log_stmt)
-            logs = log_res.scalars().all()
+            await websocket.send_json({
+                "type": "initial_state",
+                "data": {
+                    "document_id": document_id,
+                    "job_id": job.id if job else None,
+                    "overall_status": job.status if job else (doc.status if doc else "unknown"),
+                    "sync_status": doc.sync_status if doc else "pending",
+                    "current_stage": job.current_stage if job else None,
+                    "progress_percent": job.progress_percent if job else 0,
+                    "stages": [
+                        {
+                            "stage": l.stage,
+                            "status": l.status,
+                            "message": l.message,
+                            "job_id": l.job_id,
+                            "timestamp": l.timestamp.isoformat(),
+                        }
+                        for l in logs
+                    ],
+                },
+            })
 
-            initial_payload = {
-                "document_id": document_id,
-                "overall_status": doc.status if doc else "unknown",
-                "stages": [
-                    {
-                        "stage": l.stage,
-                        "status": l.status,
-                        "message": l.message,
-                        "timestamp": l.timestamp.isoformat()
-                    }
-                    for l in logs
-                ]
-            }
-            await websocket.send_json({"type": "initial_state", "data": initial_payload})
-
-        # Keep socket open and listen for client pings
         while True:
-            client_msg = await websocket.receive_text()
-            if client_msg == "ping":
+            msg = await websocket.receive_text()
+            if msg == "ping":
                 await websocket.send_text("pong")
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket, document_id)
-    except Exception as e:
-        logger.debug(f"WS error for doc #{document_id}: {e}")
+    except Exception:
         ws_manager.disconnect(websocket, document_id)
 
 
+@router.websocket("/ws/events")
+async def websocket_global_events(websocket: WebSocket):
+    await ws_manager.connect_global(websocket)
+    try:
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        ws_manager.disconnect_global(websocket)
+    except Exception:
+        ws_manager.disconnect_global(websocket)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
-# 2. Document Ingestion & Management
+# 3. Document Upload, Extraction, Validation & Structured JSON
 # ═══════════════════════════════════════════════════════════════════════════
 
 @router.post("/upload", response_model=List[DocumentUpload])
 async def upload_documents(
+    request: Request,
+    response: Response,
     background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
-    auto_process: bool = Query(True, description="Automatically trigger processing pipeline"),
-    local_excel_path: Optional[str] = Query(None, description="Optional local Excel workbook to auto-update"),
-    db: AsyncSession = Depends(get_db)
+    auto_process: bool = Query(True),
+    operating_mode: Optional[str] = Query(None),
+    workbook_path: Optional[str] = Query(None),
+    worksheet_name: Optional[str] = Query(None),
+    pdf_password: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Accepts multiple documents: PDF, Scanned PDF, DOCX, PPTX, XLSX, CSV, and Images.
-    """
-    upload_path = ensure_directory(settings.upload_dir)
-    uploaded_docs = []
+    sid = get_session_id(request, response)
+    rate_limiter.check(f"upload:{sid}", settings.rate_limit_upload_per_min, 60)
+    cfg = await _get_or_create_settings(db, sid)
+    eff_mode = operating_mode or cfg.operating_mode
+    upload_path = ensure_directory(settings.upload_path)
+    uploaded_docs: List[Document] = []
 
     for f in files:
-        file_ext = Path(f.filename).suffix.lower()
-        file_type = get_file_type(f.filename)
-
-        unique_name = generate_unique_filename(f.filename)
-        dest_path = upload_path / unique_name
+        ext = Path(f.filename or "").suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported format '{ext}' for {f.filename}. Supported: PDF, JPG, JPEG, PNG, TIFF, BMP, WEBP.",
+            )
 
         content = await f.read()
         file_size = len(content)
+        if file_size == 0:
+            raise HTTPException(status_code=400, detail=f"Uploaded file {f.filename} is empty.")
         if file_size > settings.max_upload_size:
-            raise HTTPException(status_code=400, detail=f"File {f.filename} exceeds limit of {settings.max_upload_size} bytes.")
+            raise HTTPException(status_code=400, detail=f"File {f.filename} exceeds max upload size.")
 
-        with open(dest_path, "wb") as out_file:
-            out_file.write(content)
+        unique_name = generate_unique_filename(f.filename)
+        dest_path = upload_path / unique_name
+        dest_path.write_bytes(content)
+
+        # Verify PDF encryption cleanly before queuing background processing
+        if ext == ".pdf":
+            try:
+                await asyncio.to_thread(MultiFormatDocumentParser.verify_pdf_access, dest_path, pdf_password)
+            except PDFPasswordRequiredError as pw_err:
+                try:
+                    dest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise HTTPException(status_code=422, detail=f"PASSWORD_REQUIRED: {pw_err}")
+            except Exception as pdf_err:
+                try:
+                    dest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise HTTPException(status_code=400, detail=f"Invalid or corrupted PDF file: {pdf_err}")
+
+        content_hash = await asyncio.to_thread(compute_sha256, dest_path)
+        existing_dup = (
+            await db.execute(
+                select(Document).where(
+                    Document.session_id == sid,
+                    Document.content_hash == content_hash,
+                ).order_by(Document.id.asc()).limit(1)
+            )
+        ).scalar_one_or_none()
 
         doc = Document(
+            session_id=sid,
             filename=f.filename,
             file_path=str(dest_path),
-            file_type=file_type,
+            file_type=get_file_type(f.filename),
             file_size=file_size,
-            status="uploaded"
+            content_hash=content_hash,
+            duplicate_of_document_id=existing_dup.id if existing_dup else None,
+            status="queued" if auto_process else "uploaded",
+            sync_status="pending",
         )
         db.add(doc)
         await db.flush()
         uploaded_docs.append(doc)
 
         if auto_process:
-            background_tasks.add_task(_background_process_document, doc.id, local_excel_path)
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            db.add(ProcessingJob(
+                id=job_id,
+                document_id=doc.id,
+                status="queued",
+                current_stage="queued",
+                progress_percent=0,
+                target_workbook_path=workbook_path,
+                target_worksheet_name=worksheet_name,
+                operating_mode=eff_mode,
+                sync_status="pending",
+            ))
+            await db.flush()
+            background_tasks.add_task(
+                _background_process_document, doc.id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password
+            )
 
     await db.commit()
     for d in uploaded_docs:
         await db.refresh(d)
-
     return uploaded_docs
 
 
 @router.post("/process/{document_id}", response_model=MessageResponse)
 async def process_document_endpoint(
     document_id: int,
+    request: Request,
+    response: Response,
     background_tasks: BackgroundTasks,
-    local_excel_path: Optional[str] = Query(None),
-    db: AsyncSession = Depends(get_db)
+    operating_mode: Optional[str] = Query(None),
+    workbook_path: Optional[str] = Query(None),
+    worksheet_name: Optional[str] = Query(None),
+    pdf_password: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Triggers end-to-end processing pipeline for a specific document."""
-    stmt = select(Document).where(Document.id == document_id)
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
+    sid = get_session_id(request, response)
+    cfg = await _get_or_create_settings(db, sid)
+    eff_mode = operating_mode or cfg.operating_mode
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
+    if Path(doc.file_path).suffix.lower() == ".pdf":
+        try:
+            await asyncio.to_thread(MultiFormatDocumentParser.verify_pdf_access, Path(doc.file_path), pdf_password)
+        except PDFPasswordRequiredError as pw_err:
+            raise HTTPException(status_code=422, detail=f"PASSWORD_REQUIRED: {pw_err}")
+
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    db.add(ProcessingJob(
+        id=job_id,
+        document_id=document_id,
+        status="queued",
+        current_stage="queued",
+        progress_percent=0,
+        target_workbook_path=workbook_path,
+        target_worksheet_name=worksheet_name,
+        operating_mode=eff_mode,
+        sync_status="pending",
+    ))
     doc.status = "queued"
     await db.commit()
+    background_tasks.add_task(
+        _background_process_document, document_id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password
+    )
+    return MessageResponse(message="Processing job started.", detail=job_id)
 
-    background_tasks.add_task(_background_process_document, document_id, local_excel_path)
-    return MessageResponse(message="Document processing queued successfully.", detail=f"ID: {document_id}")
+
+@router.get("/jobs", response_model=List[ProcessingJobItem])
+async def list_jobs(request: Request, response: Response, limit: int = Query(30, le=100), db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    rows = (
+        await db.execute(
+            select(ProcessingJob)
+            .join(Document, ProcessingJob.document_id == Document.id)
+            .where(Document.session_id == sid)
+            .order_by(ProcessingJob.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return rows
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=MessageResponse)
+async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
+    job = (await db.execute(select(ProcessingJob).where(ProcessingJob.id == job_id))).scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Processing job not found.")
+    if job.status in ("completed", "failed", "cancelled"):
+        return MessageResponse(message=f"Job already {job.status}.")
+    job.cancel_requested = True
+    await db.commit()
+    return MessageResponse(message="Cancellation requested.", detail=job_id)
 
 
 @router.get("/documents", response_model=List[DocumentListItem])
-async def list_documents(db: AsyncSession = Depends(get_db)):
-    """Lists all uploaded documents."""
-    stmt = select(Document).order_by(Document.upload_time.desc())
-    res = await db.execute(stmt)
-    docs = res.scalars().all()
-    return docs
+async def list_documents(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    return (
+        await db.execute(select(Document).where(Document.session_id == sid).order_by(Document.upload_time.desc()))
+    ).scalars().all()
 
 
 @router.get("/documents/{document_id}", response_model=DocumentDetail)
-async def get_document_details(document_id: int, db: AsyncSession = Depends(get_db)):
-    """Retrieves full details for a document including extracted records count."""
-    stmt = select(Document).where(Document.id == document_id)
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
+async def get_document_details(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    count_stmt = select(func.count(ExtractedData.id)).where(ExtractedData.document_id == document_id)
-    count_res = await db.execute(count_stmt)
-    rec_count = count_res.scalar_one()
+    rec_count = (await db.execute(select(func.count(ExtractedData.id)).where(ExtractedData.document_id == document_id))).scalar_one()
+    tbl_count = (await db.execute(select(func.count(ExtractedTable.id)).where(ExtractedTable.document_id == document_id))).scalar_one()
+    diag_count = (await db.execute(select(func.count(ExtractedDiagram.id)).where(ExtractedDiagram.document_id == document_id))).scalar_one()
+    chunk_count = (await db.execute(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document_id))).scalar_one()
+    ret_count = (await db.execute(select(func.count(RagRetrievalLog.id)).where(RagRetrievalLog.document_id == document_id))).scalar_one()
 
     return DocumentDetail(
         id=doc.id,
@@ -224,115 +763,333 @@ async def get_document_details(document_id: int, db: AsyncSession = Depends(get_
         file_type=doc.file_type,
         file_size=doc.file_size,
         status=doc.status,
+        sync_status=doc.sync_status,
+        sync_error=doc.sync_error,
+        last_synced_at=doc.last_synced_at,
         upload_time=doc.upload_time,
         processed_time=doc.processed_time,
         page_count=doc.page_count,
+        domain=doc.domain,
+        domain_confidence=doc.domain_confidence or 0.0,
+        classification_summary=doc.classification_summary,
         text_content_summary=doc.text_content_summary,
-        extracted_records_count=rec_count
+        extracted_records_count=rec_count,
+        extracted_tables_count=tbl_count,
+        extracted_diagrams_count=diag_count,
+        content_hash=doc.content_hash,
+        duplicate_of_document_id=doc.duplicate_of_document_id,
+        rag_indexed=bool(doc.rag_indexed),
+        rag_chunk_count=chunk_count,
+        rag_retrieval_count=ret_count,
+        failed_pages=_safe_json_list(doc.failed_pages_json),
     )
-
-
-@router.get("/documents/{document_id}/domain")
-async def get_document_domain(document_id: int, db: AsyncSession = Depends(get_db)):
-    """Identifies document domain (Banking, Railway Signalling, Engineering) and target mapping columns."""
-    stmt = select(Document).where(Document.id == document_id)
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
-    summary_text = doc.text_content_summary or doc.filename
-    classification = processor.classifier.classify(summary_text, doc.filename)
-    return classification
 
 
 @router.delete("/documents/{document_id}", response_model=MessageResponse)
-async def delete_document(document_id: int, db: AsyncSession = Depends(get_db)):
-    """Deletes a document, files, outputs, and vector embeddings."""
-    stmt = select(Document).where(Document.id == document_id)
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
+async def delete_document(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    if os.path.exists(doc.file_path):
-        try:
-            os.remove(doc.file_path)
-        except Exception as e:
-            logger.warning(f"Failed to remove file {doc.file_path}: {e}")
+    await asyncio.to_thread(RagDocumentEngine.delete_document_vectors, document_id)
+    try:
+        Path(doc.file_path).unlink(missing_ok=True)
+        shutil.rmtree(settings.output_path / f"doc_{document_id}", ignore_errors=True)
+    except Exception:
+        pass
 
-    out_dir = Path(settings.output_dir) / f"doc_{document_id}"
-    if out_dir.exists():
-        try:
-            shutil.rmtree(out_dir)
-        except Exception as e:
-            logger.warning(f"Failed to remove directory {out_dir}: {e}")
-
-    await embedding_service.delete_document_chunks(document_id)
     await db.delete(doc)
     await db.commit()
+    return MessageResponse(message=f"Deleted '{doc.filename}'.")
 
-    return MessageResponse(message="Document and associated data deleted successfully.")
 
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3. Status & Pipeline Stages
-# ═══════════════════════════════════════════════════════════════════════════
-
-@router.get("/documents/{document_id}/status", response_model=ProcessingStatus)
-async def get_processing_status(document_id: int, db: AsyncSession = Depends(get_db)):
-    """Returns real-time processing status and stage progression logs."""
-    doc_stmt = select(Document).where(Document.id == document_id)
-    doc_res = await db.execute(doc_stmt)
-    doc = doc_res.scalar_one_or_none()
+@router.get("/documents/{document_id}/content")
+async def get_document_content(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    log_stmt = select(ProcessingLog).where(
-        ProcessingLog.document_id == document_id
-    ).order_by(ProcessingLog.timestamp.asc())
-    log_res = await db.execute(log_stmt)
-    logs = log_res.scalars().all()
+    pages = []
+    if doc.page_texts_json:
+        try:
+            pages = json.loads(doc.page_texts_json)
+        except Exception:
+            pages = []
 
-    stages = [
-        ProcessingStage(
-            stage=l.stage,
-            status=l.status,
-            message=l.message,
-            timestamp=l.timestamp
+    return {
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "file_type": doc.file_type,
+        "page_count": doc.page_count or len(pages) or 1,
+        "domain": doc.domain,
+        "domain_confidence": doc.domain_confidence or 0.0,
+        "classification_summary": doc.classification_summary,
+        "full_text": doc.full_text or doc.text_content_summary or "",
+        "pages": pages,
+        "failed_pages": _safe_json_list(doc.failed_pages_json),
+    }
+
+
+@router.get("/documents/{document_id}/pages/{page_num}/preview")
+async def get_document_page_preview(document_id: int, page_num: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    images_dir = settings.output_path / f"doc_{document_id}" / "images"
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        cand = images_dir / f"page_{page_num}.{ext}"
+        if cand.exists():
+            return FileResponse(str(cand))
+    raise HTTPException(status_code=404, detail=f"Preview for page {page_num} not found.")
+
+
+@router.get("/documents/{document_id}/processing-status", response_model=ProcessingStatus)
+async def get_processing_status(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    job = (
+        await db.execute(
+            select(ProcessingJob)
+            .where(ProcessingJob.document_id == document_id)
+            .order_by(ProcessingJob.created_at.desc())
+            .limit(1)
         )
-        for l in logs
-    ]
+    ).scalar_one_or_none()
+    logs = (
+        await db.execute(
+            select(ProcessingLog)
+            .where(ProcessingLog.document_id == document_id)
+            .order_by(ProcessingLog.timestamp.asc())
+        )
+    ).scalars().all()
 
     return ProcessingStatus(
-        document_id=doc.id,
-        overall_status=doc.status,
-        stages=stages
+        document_id=document_id,
+        job_id=job.id if job else None,
+        overall_status=job.status if job else doc.status,
+        sync_status=doc.sync_status,
+        current_stage=job.current_stage if job else doc.status,
+        progress_percent=job.progress_percent if job else (100 if doc.status == "completed" else 0),
+        stages=[
+            ProcessingStage(
+                stage=l.stage, status=l.status, message=l.message, job_id=l.job_id, timestamp=l.timestamp
+            )
+            for l in logs
+        ],
     )
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# 4. Extracted Structured Data & Editing
-# ═══════════════════════════════════════════════════════════════════════════
+@router.get("/documents/{document_id}/tables", response_model=List[ExtractedTableItem])
+async def get_document_tables(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    rows = (
+        await db.execute(
+            select(ExtractedTable)
+            .where(ExtractedTable.document_id == document_id)
+            .order_by(ExtractedTable.page_number, ExtractedTable.table_index)
+        )
+    ).scalars().all()
+    return [
+        ExtractedTableItem(
+            id=r.id,
+            document_id=r.document_id,
+            page_number=r.page_number,
+            table_index=r.table_index,
+            title=r.title,
+            category=r.category,
+            headers=json.loads(r.headers_json or "[]"),
+            rows=json.loads(r.rows_json or "[]"),
+            row_count=r.row_count,
+            col_count=r.col_count,
+            confidence=r.confidence,
+            extraction_method=r.extraction_method,
+        )
+        for r in rows
+    ]
+
+
+@router.get("/documents/{document_id}/structured-json")
+async def get_document_structured_json(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    """Exports canonical structured JSON schema matching {document, page, table, columns, rows} per Section 7."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    tables = (
+        await db.execute(
+            select(ExtractedTable).where(ExtractedTable.document_id == document_id).order_by(ExtractedTable.page_number, ExtractedTable.table_index)
+        )
+    ).scalars().all()
+    bundles = []
+    for t in tables:
+        cols = json.loads(t.headers_json or "[]")
+        raw_rows = json.loads(t.rows_json or "[]")
+        obj_rows = [{cols[i]: (r[i] if i < len(r) else "") for i in range(len(cols))} for r in raw_rows]
+        bundles.append({
+            "document": doc.filename,
+            "page": t.page_number,
+            "table": t.title or f"Table {t.table_index}",
+            "columns": cols,
+            "rows": obj_rows,
+        })
+    return {"document": doc.filename, "tables": bundles}
+
+
+@router.get("/documents/{document_id}/diagrams")
+async def get_document_diagrams(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    rows = (
+        await db.execute(
+            select(ExtractedDiagram)
+            .where(ExtractedDiagram.document_id == document_id)
+            .order_by(ExtractedDiagram.page_number, ExtractedDiagram.diagram_index)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": d.id,
+            "page_number": d.page_number,
+            "filename": d.filename,
+            "url": d.image_url,
+            "provider": d.provider,
+            "needs_review": d.needs_review,
+            "analysis": {
+                "diagram_type": d.diagram_type,
+                "description": d.description or "",
+                "components": json.loads(d.components_json or "[]"),
+                "connections": json.loads(d.connections_json or "[]"),
+                "symbols": json.loads(d.symbols_json or "[]"),
+                "labels": json.loads(d.labels_json or "[]"),
+                "measurements": json.loads(d.measurements_json or "[]"),
+                "confidence": d.confidence,
+                "needs_review": d.needs_review,
+            },
+        }
+        for d in rows
+    ]
+
+
+@router.get("/documents/{document_id}/rag-context")
+async def get_document_rag_context(
+    document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    """Returns persisted structure-aware chunks, embedding metadata, ChromaDB health, and retrieval logs."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    chunks = (
+        await db.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.document_id == document_id)
+            .order_by(DocumentChunk.chunk_index.asc())
+        )
+    ).scalars().all()
+    logs = (
+        await db.execute(
+            select(RagRetrievalLog)
+            .where(RagRetrievalLog.document_id == document_id)
+            .order_by(RagRetrievalLog.id.asc())
+        )
+    ).scalars().all()
+    rag_health = await asyncio.to_thread(RagDocumentEngine.get_health)
+
+    return {
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "content_hash": doc.content_hash,
+        "duplicate_of_document_id": doc.duplicate_of_document_id,
+        "rag_indexed": bool(doc.rag_indexed),
+        "vector_store": rag_health,
+        "chunks_count": len(chunks),
+        "chunks": [
+            {
+                "id": c.id,
+                "chunk_index": c.chunk_index,
+                "chunk_type": c.chunk_type,
+                "page_number": c.page_number,
+                "section_heading": c.section_heading,
+                "table_title": c.table_title,
+                "headers": json.loads(c.headers_json or "[]"),
+                "token_count": c.token_count,
+                "embedding_model": c.embedding_model,
+                "embedding_dim": c.embedding_dim,
+                "vector_id": c.vector_id,
+                "content": c.content,
+            }
+            for c in chunks
+        ],
+        "retrieval_logs": [
+            {
+                "id": lg.id,
+                "query_text": lg.query_text,
+                "retrieval_strategy": lg.retrieval_strategy,
+                "retrieved_count": lg.retrieved_count,
+                "context_summary": lg.context_summary,
+                "analysis_provider": lg.analysis_provider,
+                "structured_findings_count": lg.structured_findings_count,
+                "retrieved_chunks": json.loads(lg.retrieved_chunks_json or "[]"),
+                "created_at": lg.created_at.isoformat(),
+            }
+            for lg in logs
+        ],
+    }
+
+
+@router.post("/documents/{document_id}/rag-query")
+async def query_document_rag_endpoint(
+    document_id: int,
+    payload: RagQueryRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Runs hybrid ChromaDB Cosine + BM25 retrieval + evidence-grounded synthesis for a query."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if not (payload.query or "").strip():
+        raise HTTPException(status_code=400, detail="Query text cannot be empty.")
+
+    return await RagDocumentEngine.query_document_rag(
+        db_session=db,
+        document_id=document_id,
+        session_id=sid,
+        query_text=payload.query.strip(),
+        top_k=max(1, min(int(payload.top_k or 6), 20)),
+        chunk_type=payload.chunk_type,
+        page_number=payload.page_number,
+        cross_document=bool(payload.cross_document),
+    )
+
 
 @router.get("/documents/{document_id}/extracted-data", response_model=List[ExtractedRecord])
 async def get_extracted_data(
-    document_id: int,
-    category: Optional[str] = Query(None),
-    min_confidence: Optional[float] = Query(None),
-    db: AsyncSession = Depends(get_db)
+    document_id: int, request: Request, response: Response, validation_status: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)
 ):
-    """Retrieves all structured data items extracted from a document."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
     stmt = select(ExtractedData).where(ExtractedData.document_id == document_id)
-    if category:
-        stmt = stmt.where(ExtractedData.category == category)
-    if min_confidence is not None:
-        stmt = stmt.where(ExtractedData.confidence >= min_confidence)
-
-    stmt = stmt.order_by(ExtractedData.category, ExtractedData.page_number, ExtractedData.id)
-    res = await db.execute(stmt)
-    records = res.scalars().all()
-    return records
+    if validation_status:
+        stmt = stmt.where(ExtractedData.validation_status == validation_status)
+    stmt = stmt.order_by(ExtractedData.page_number, ExtractedData.id)
+    return (await db.execute(stmt)).scalars().all()
 
 
 @router.put("/documents/{document_id}/extracted-data/{record_id}", response_model=ExtractedRecord)
@@ -340,266 +1097,873 @@ async def update_extracted_record(
     document_id: int,
     record_id: int,
     payload: ExtractedRecordUpdate,
-    db: AsyncSession = Depends(get_db)
+    request: Request,
+    response: Response,
+    sync_excel: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Allows user to edit and correct extracted records inline."""
-    stmt = select(ExtractedData).where(
-        ExtractedData.id == record_id,
-        ExtractedData.document_id == document_id
-    )
-    res = await db.execute(stmt)
-    record = res.scalar_one_or_none()
-    if not record:
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    rec = (
+        await db.execute(select(ExtractedData).where(ExtractedData.id == record_id, ExtractedData.document_id == document_id))
+    ).scalar_one_or_none()
+    if not rec:
         raise HTTPException(status_code=404, detail="Extracted record not found.")
 
+    old_val, old_status = rec.value, rec.validation_status
     update_data = payload.model_dump(exclude_unset=True)
     for k, v in update_data.items():
-        setattr(record, k, v)
+        setattr(rec, k, v)
 
-    record.confidence = 1.0  # human verified
+    if ("value" in update_data or "field_name" in update_data) and rec.structured_json and "structured_json" not in update_data:
+        try:
+            srow = json.loads(rec.structured_json)
+            if isinstance(srow, dict):
+                tgt_k = next((k for k in srow if k.lower() == (rec.field_name or "").lower()), None)
+                if tgt_k and rec.value is not None:
+                    srow[tgt_k] = rec.value
+                    rec.structured_json = json.dumps(srow, ensure_ascii=False)
+        except Exception:
+            pass
+
+    if "value" in update_data or "field_name" in update_data or "structured_json" in update_data:
+        rec.confidence = 1.0
+        if "validation_status" not in update_data:
+            rec.validation_status = "approved"
+        rec.is_approved = True
+    rec.updated_at = datetime.now()
+
+    db.add(ExtractionAuditLog(
+        extracted_record_id=rec.id,
+        document_id=document_id,
+        field_name=rec.field_name,
+        old_value=old_val,
+        new_value=rec.value,
+        old_status=old_status,
+        new_status=rec.validation_status,
+    ))
     await db.commit()
-    await db.refresh(record)
-    return record
+    await db.refresh(rec)
+
+    if sync_excel and rec.is_approved and rec.validation_status != "rejected":
+        active_wb = (
+            await db.execute(
+                select(ExcelWorkbookConnection).where(
+                    ExcelWorkbookConnection.session_id == sid,
+                    ExcelWorkbookConnection.is_active.is_(True),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        cfg = await _get_or_create_settings(db, sid)
+        if active_wb and not cfg.excel_disconnected:
+            approved = await _approved_paths_for_session(db, sid)
+            one_payload = _build_excel_payload([rec], doc.filename)
+            try:
+                res = await excel_dispatch(
+                    sid,
+                    "update_workbook",
+                    {
+                        "file_path": active_wb.file_path,
+                        "worksheet_name": active_wb.default_worksheet,
+                        "records": one_payload,
+                        "duplicate_handling": "update_existing",
+                        "create_missing_columns": bool(active_wb.create_missing_columns),
+                        "force_incompatible_columns": True,
+                        "approved_paths": approved,
+                    },
+                    ExcelAutomationEngine.update_workbook_records,
+                    file_path_str=active_wb.file_path,
+                    worksheet_name=active_wb.default_worksheet,
+                    records_to_insert=one_payload,
+                    duplicate_handling="update_existing",
+                    create_missing_columns=bool(active_wb.create_missing_columns),
+                    force_incompatible_columns=True,
+                    approved_paths=approved,
+                )
+                if res.get("verified"):
+                    active_wb.last_saved_at = datetime.now()
+                    active_wb.total_rows_inserted += int(res.get("rows_added", 0))
+                    db.add(ExcelSyncAudit(
+                        session_id=sid,
+                        document_id=doc.id,
+                        workbook_name=res.get("workbook_name", active_wb.workbook_name),
+                        file_path=res.get("file_path", active_wb.file_path),
+                        worksheet_name=res.get("worksheet_name", active_wb.default_worksheet),
+                        engine_used=res.get("engine_used", "openpyxl"),
+                        operating_mode="app_edit_sync",
+                        rows_inserted=res.get("rows_added", 0),
+                        rows_updated=res.get("rows_updated", 0),
+                        duplicates_skipped=res.get("duplicates_skipped", 0),
+                        columns_added=res.get("columns_added", 0),
+                        total_rows_after=res.get("total_rows", 0),
+                        inserted_row_numbers_json=json.dumps(res.get("inserted_row_numbers", [])),
+                        verified=True,
+                        verification_details=res.get("verification_details", ""),
+                        status="Synchronized",
+                    ))
+                    await capture_workbook_snapshot(db, sid, active_wb, approved, commit=False)
+                    await db.commit()
+            except Exception as sync_err:
+                logger.debug(f"Auto app-edit Excel sync note: {sync_err}")
+
+    return rec
+
+
+@router.post("/documents/{document_id}/extracted-data/approve-batch", response_model=MessageResponse)
+async def approve_extracted_records(
+    document_id: int, request: Request, response: Response, record_ids: Optional[List[int]] = None, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    stmt = select(ExtractedData).where(ExtractedData.document_id == document_id)
+    if record_ids:
+        stmt = stmt.where(ExtractedData.id.in_(record_ids))
+    records = (await db.execute(stmt)).scalars().all()
+    for r in records:
+        r.validation_status = "approved"
+        r.is_approved = True
+    await db.commit()
+    return MessageResponse(message=f"Approved {len(records)} extracted record(s).")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 5. Local Excel Automation & Workbook Management
+# 4. Microsoft Excel Desktop & Local Workbook Integration
 # ═══════════════════════════════════════════════════════════════════════════
 
-@router.post("/excel/inspect-local")
-async def inspect_local_excel(req: LocalExcelInspectRequest):
-    """
-    Inspects an actual local Excel workbook on the user's computer.
-    Returns existing sheet names, row counts, and current column headers.
-    """
-    try:
-        return local_excel.inspect_workbook(req.file_path)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        logger.error(f"Inspect error: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@router.post("/excel/create-local")
-async def create_local_excel(req: LocalExcelCreateRequest):
-    """
-    Creates a new, styled local Excel workbook at the specified path on disk.
-    """
-    try:
-        return local_excel.create_new_workbook(
-            target_path_str=req.file_path,
-            sheet_name=req.sheet_name,
-            headers=req.headers
-        )
-    except Exception as e:
-        logger.error(f"Create workbook error: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@router.post("/excel/update-local")
-async def update_local_excel(req: LocalExcelUpdateRequest, db: AsyncSession = Depends(get_db)):
-    """
-    Appends extracted document records into an actual local Excel workbook on disk.
-    Preserves existing data, auto-maps columns, and avoids duplicate records.
-    """
-    # Fetch document records
-    stmt = select(ExtractedData).where(ExtractedData.document_id == req.document_id)
-    res = await db.execute(stmt)
-    records = res.scalars().all()
-
-    if not records:
-        raise HTTPException(status_code=400, detail="No extracted records found for this document.")
-
-    doc_stmt = select(Document.filename).where(Document.id == req.document_id)
-    doc_res = await db.execute(doc_stmt)
-    doc_name = doc_res.scalar_one_or_none() or f"Doc_{req.document_id}"
-
-    records_payload = [
-        {
+def _build_excel_payload(records: List[ExtractedData], doc_name: str) -> List[Dict[str, Any]]:
+    payload = []
+    for r in records:
+        srow = None
+        if r.structured_json:
+            try:
+                srow = json.loads(r.structured_json)
+            except Exception:
+                srow = None
+        item: Dict[str, Any] = {
             "id": r.id,
             "category": r.category,
             "field_name": r.field_name,
             "value": r.value,
             "unit": r.unit,
             "confidence": r.confidence,
-            "page_number": r.page_number,
-            "document_name": doc_name
+            "page_number": r.page_number or 1,
+            "document_name": doc_name,
+            "validation_status": r.validation_status,
         }
-        for r in records
-    ]
+        if srow:
+            item["structured_row"] = srow
+        payload.append(item)
+    return payload
 
-    try:
-        result = local_excel.update_workbook_records(
-            file_path_str=req.file_path,
-            sheet_name=req.sheet_name,
-            records_to_insert=records_payload,
-            column_mapping=req.column_mapping
+
+async def _upsert_workbook_connection(
+    db: AsyncSession, sid: str, info: Dict[str, Any], worksheet_name: Optional[str] = None,
+    operating_mode: Optional[str] = None, separate_worksheet_per_doc: Optional[bool] = None,
+    duplicate_handling: Optional[str] = None, create_missing_columns: Optional[bool] = None,
+) -> ExcelWorkbookConnection:
+    all_conns = (
+        await db.execute(select(ExcelWorkbookConnection).where(ExcelWorkbookConnection.session_id == sid))
+    ).scalars().all()
+    for c in all_conns:
+        c.is_active = False
+
+    def_tab = worksheet_name or (info["sheets"][0]["sheet_name"] if info["sheets"] else "Sheet1")
+    cfg = await _get_or_create_settings(db, sid)
+    mode_val = operating_mode or cfg.operating_mode
+    sep_val = separate_worksheet_per_doc if separate_worksheet_per_doc is not None else cfg.separate_worksheet_per_doc
+    dup_val = duplicate_handling or cfg.duplicate_handling
+    col_val = create_missing_columns if create_missing_columns is not None else cfg.create_missing_columns
+
+    existing = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.file_path == info["file_path"],
+            )
         )
-        return result
+    ).scalar_one_or_none()
+    if existing:
+        existing.workbook_name = info["workbook_name"]
+        existing.default_worksheet = def_tab
+        existing.operating_mode = mode_val
+        existing.separate_worksheet_per_doc = bool(sep_val)
+        existing.duplicate_handling = dup_val
+        existing.create_missing_columns = bool(col_val)
+        existing.sheets_json = json.dumps(info["sheets"], default=str)
+        existing.is_active = True
+        conn = existing
+    else:
+        conn = ExcelWorkbookConnection(
+            session_id=sid,
+            workbook_name=info["workbook_name"],
+            file_path=info["file_path"],
+            default_worksheet=def_tab,
+            operating_mode=mode_val,
+            separate_worksheet_per_doc=bool(sep_val),
+            duplicate_handling=dup_val,
+            create_missing_columns=bool(col_val),
+            sheets_json=json.dumps(info["sheets"], default=str),
+            is_active=True,
+        )
+        db.add(conn)
+
+    cfg.default_workbook_path = info["file_path"]
+    cfg.default_workbook_name = info["workbook_name"]
+    cfg.default_worksheet_name = def_tab
+    cfg.excel_disconnected = False
+    await db.commit()
+    await db.refresh(conn)
+    return conn
+
+
+async def _flush_pending_excel_updates(
+    db: AsyncSession, sid: str, fallback_file_path: Optional[str] = None, fallback_sheet: Optional[str] = None
+) -> Dict[str, Any]:
+    """Replays queued PendingExcelUpdate rows safely with duplicate protection once Excel reconnects."""
+    pending_rows = (
+        await db.execute(
+            select(PendingExcelUpdate)
+            .where(PendingExcelUpdate.session_id == sid, PendingExcelUpdate.status == "pending")
+            .order_by(PendingExcelUpdate.id.asc())
+        )
+    ).scalars().all()
+    if not pending_rows:
+        return {"replayed": 0, "succeeded": 0, "failed": 0}
+
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    approved = await _approved_paths_for_session(db, sid)
+    succeeded = 0
+    failed = 0
+
+    for item in pending_rows:
+        target_path = fallback_file_path or item.target_file_path or (active_wb.file_path if active_wb else None)
+        target_sheet = fallback_sheet or item.worksheet_name or (active_wb.default_worksheet if active_wb else "Sheet1")
+        if not target_path:
+            continue
+
+        item.attempts += 1
+        try:
+            records_payload = json.loads(item.payload_json or "[]")
+            col_map = json.loads(item.column_mapping_json) if item.column_mapping_json else None
+            res = await excel_dispatch(
+                sid,
+                "update_workbook",
+                {
+                    "file_path": target_path,
+                    "worksheet_name": target_sheet,
+                    "records": records_payload,
+                    "column_mapping": col_map,
+                    "duplicate_handling": item.duplicate_handling or "update_existing",
+                    "create_missing_columns": True,
+                    "force_incompatible_columns": False,
+                    "approved_paths": approved,
+                },
+                ExcelAutomationEngine.update_workbook_records,
+                file_path_str=target_path,
+                worksheet_name=target_sheet,
+                records_to_insert=records_payload,
+                column_mapping=col_map,
+                duplicate_handling=item.duplicate_handling or "update_existing",
+                create_missing_columns=True,
+                force_incompatible_columns=False,
+                approved_paths=approved,
+            )
+            if res.get("status") == "awaiting_approval":
+                item.last_error = res.get("error_message")
+                failed += 1
+                continue
+
+            item.status = "completed"
+            item.last_error = None
+            item.target_file_path = res.get("file_path", target_path)
+            item.worksheet_name = res.get("worksheet_name", target_sheet)
+            succeeded += 1
+
+            doc = (await db.execute(select(Document).where(Document.id == item.document_id))).scalar_one_or_none()
+            if doc:
+                doc.sync_status = "synchronized" if res.get("verified") else "failed"
+                doc.sync_error = None if res.get("verified") else res.get("verification_details")
+                doc.last_synced_at = datetime.now() if res.get("verified") else None
+            if active_wb and Path(active_wb.file_path).resolve() == Path(res["file_path"]).resolve():
+                active_wb.last_saved_at = datetime.now()
+                active_wb.total_rows_inserted += int(res.get("rows_added", 0))
+
+            db.add(ExcelSyncAudit(
+                session_id=sid,
+                document_id=item.document_id,
+                workbook_name=res["workbook_name"],
+                file_path=res["file_path"],
+                worksheet_name=res["worksheet_name"],
+                engine_used=res.get("engine_used", "openpyxl"),
+                operating_mode="pending_retry_replay",
+                rows_inserted=res.get("rows_added", 0),
+                rows_updated=res.get("rows_updated", 0),
+                duplicates_skipped=res.get("duplicates_skipped", 0),
+                columns_added=res.get("columns_added", 0),
+                total_rows_after=res.get("total_rows", 0),
+                inserted_row_numbers_json=json.dumps(res.get("inserted_row_numbers", [])),
+                column_mapping_json=json.dumps(res.get("mapping_used", {})),
+                backup_path=res.get("backup_created", ""),
+                live_excel_updated=bool(res.get("live_excel_updated")),
+                verified=bool(res.get("verified")),
+                verification_details=res.get("verification_details", ""),
+                status="Synchronized" if res.get("verified") else "Failed",
+            ))
+        except Exception as exc:
+            item.last_error = str(exc)
+            failed += 1
+
+    await db.commit()
+    return {"replayed": len(pending_rows), "succeeded": succeeded, "failed": failed}
+
+
+@router.get("/excel/environment")
+async def get_excel_environment(request: Request, response: Response, refresh: bool = Query(False)):
+    """Detects paired Windows Excel Agent or local Microsoft Excel installation and open workbooks."""
+    sid = get_session_id(request, response)
+    return await _resolve_excel_env(sid, force_refresh=refresh)
+
+
+@router.get("/excel/browse-fs")
+async def browse_excel_filesystem(
+    request: Request, response: Response, dir_path: Optional[str] = Query(None)
+):
+    """Lists permitted folders and .xlsx/.xlsm workbooks (via paired Windows Agent or locally)."""
+    sid = get_session_id(request, response)
+    try:
+        return await excel_dispatch(
+            sid,
+            "browse_fs",
+            {"dir_path": dir_path},
+            ExcelAutomationEngine.browse_filesystem,
+            dir_path,
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.error(f"Update workbook error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/documents/{document_id}/generate-excel", response_model=ExcelGenerationResponse)
-async def generate_excel_endpoint(
-    document_id: int,
-    req: Optional[ExcelGenerationRequest] = None,
-    db: AsyncSession = Depends(get_db)
-):
-    """Triggers multi-worksheet Excel report generation for download."""
-    cat_filter = req.categories if req else None
+@router.post("/excel/browse-dialog")
+async def open_native_excel_browse_dialog(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    """Opens native Windows file picker dialog, registers explicitly chosen workbook, and inspects it."""
+    sid = get_session_id(request, response)
+    chosen = None
+    if agent_relay.has_online_agent(sid):
+        dlg = await agent_relay.call_agent(sid, "browse_dialog", {})
+        chosen = (dlg or {}).get("chosen") if dlg else None
+    else:
+        chosen = await asyncio.to_thread(ExcelAutomationEngine.open_native_file_dialog)
+
+    if not chosen:
+        return {"cancelled": True}
+
     try:
-        file_path = await excel_generator.generate_excel(
-            document_id=document_id,
-            db_session=db,
-            categories_filter=cat_filter
+        info = await excel_dispatch(
+            sid,
+            "inspect",
+            {"file_path": chosen, "approved_paths": [chosen]},
+            ExcelAutomationEngine.inspect_workbook,
+            chosen,
+            [chosen],
         )
-        count_stmt = select(func.count(ExtractedData.id)).where(ExtractedData.document_id == document_id)
-        count_res = await db.execute(count_stmt)
-        record_count = count_res.scalar_one()
-
-        return ExcelGenerationResponse(
-            document_id=document_id,
-            file_path=file_path,
-            record_count=record_count,
-            message="Excel workbook generated successfully."
-        )
+        conn = await _upsert_workbook_connection(db, sid, info)
+        await capture_workbook_snapshot(db, sid, conn, [chosen], commit=False)
+        replayed = await _flush_pending_excel_updates(db, sid, conn.file_path, conn.default_worksheet)
+        info["cancelled"] = False
+        info["connection_id"] = conn.id
+        info["active_worksheet"] = conn.default_worksheet
+        info["pending_replayed"] = replayed
+        return info
     except Exception as e:
-        logger.error(f"Excel generation failed: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/excel/connect")
+async def connect_excel_workbook(
+    req: ExcelConnectRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    try:
+        info = await excel_dispatch(
+            sid,
+            "inspect",
+            {"file_path": req.file_path, "approved_paths": approved},
+            ExcelAutomationEngine.inspect_workbook,
+            req.file_path,
+            approved,
+        )
+        conn = await _upsert_workbook_connection(
+            db, sid, info,
+            worksheet_name=req.worksheet_name,
+            operating_mode=req.operating_mode,
+            separate_worksheet_per_doc=req.separate_worksheet_per_doc,
+            duplicate_handling=req.duplicate_handling,
+            create_missing_columns=req.create_missing_columns,
+        )
+        approved_now = list(set(approved + [conn.file_path]))
+        await capture_workbook_snapshot(db, sid, conn, approved_now, commit=False)
+        replayed = await _flush_pending_excel_updates(db, sid, conn.file_path, conn.default_worksheet)
+        info["connection_id"] = conn.id
+        info["active_worksheet"] = conn.default_worksheet
+        info["pending_replayed"] = replayed
+        return info
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/excel/create-workbook")
+async def create_excel_workbook(
+    req: ExcelCreateWorkbookRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    try:
+        info = await excel_dispatch(
+            sid,
+            "create_workbook",
+            {
+                "file_path": req.file_path,
+                "worksheet_name": req.worksheet_name,
+                "headers": req.headers,
+                "approved_paths": approved,
+            },
+            ExcelAutomationEngine.create_new_workbook,
+            req.file_path, req.worksheet_name, req.headers, approved,
+        )
+        conn = await _upsert_workbook_connection(
+            db, sid, info, worksheet_name=req.worksheet_name, operating_mode=req.operating_mode
+        )
+        approved_now = list(set(approved + [conn.file_path]))
+        await capture_workbook_snapshot(db, sid, conn, approved_now, commit=False)
+        replayed = await _flush_pending_excel_updates(db, sid, conn.file_path, conn.default_worksheet)
+        info["connection_id"] = conn.id
+        info["active_worksheet"] = conn.default_worksheet
+        info["pending_replayed"] = replayed
+        return info
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/excel/create-worksheet")
+async def create_excel_worksheet(
+    req: ExcelCreateWorksheetRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    try:
+        info = await excel_dispatch(
+            sid,
+            "create_worksheet",
+            {
+                "file_path": req.file_path,
+                "worksheet_name": req.worksheet_name,
+                "headers": req.headers,
+                "approved_paths": approved,
+            },
+            ExcelAutomationEngine.create_worksheet, req.file_path, req.worksheet_name, req.headers, approved,
+        )
+        conn = await _upsert_workbook_connection(db, sid, info, worksheet_name=req.worksheet_name)
+        await capture_workbook_snapshot(db, sid, conn, list(set(approved + [conn.file_path])), commit=True)
+        info["connection_id"] = conn.id
+        info["active_worksheet"] = conn.default_worksheet
+        return info
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        msg = str(e)
+        raise HTTPException(status_code=423 if ("locked" in msg.lower() or "errno 13" in msg.lower()) else 403, detail=msg)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/excel/open-desktop")
+async def open_workbook_in_excel_desktop(
+    req: ExcelConnectRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    try:
+        return await excel_dispatch(
+            sid,
+            "open_desktop",
+            {"file_path": req.file_path, "approved_paths": approved},
+            ExcelAutomationEngine.open_workbook_in_desktop_excel,
+            req.file_path,
+            approved,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/documents/{document_id}/download-excel")
-async def download_excel(document_id: int, db: AsyncSession = Depends(get_db)):
-    """Downloads the generated Excel workbook file."""
-    doc_stmt = select(Document).where(Document.id == document_id)
-    doc_res = await db.execute(doc_stmt)
-    doc = doc_res.scalar_one_or_none()
+@router.get("/excel/workbooks", response_model=List[ExcelWorkbookConnectionItem])
+async def list_connected_workbooks(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    return (
+        await db.execute(
+            select(ExcelWorkbookConnection)
+            .where(ExcelWorkbookConnection.session_id == sid)
+            .order_by(ExcelWorkbookConnection.created_at.desc())
+        )
+    ).scalars().all()
+
+
+@router.delete("/excel/workbooks/{workbook_id}", response_model=MessageResponse)
+async def delete_workbook_connection(
+    workbook_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    wb_conn = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.id == workbook_id,
+                ExcelWorkbookConnection.session_id == sid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not wb_conn:
+        raise HTTPException(status_code=404, detail="Workbook connection not found.")
+    await db.delete(wb_conn)
+    await db.commit()
+    return MessageResponse(message="Disconnected workbook.")
+
+
+@router.post("/excel/suggest-mapping")
+async def suggest_excel_mapping(
+    req: ExcelSuggestMappingRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == req.document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    doc_folder = Path(settings.output_dir) / f"doc_{document_id}"
-    xlsx_filename = f"{Path(doc.filename).stem}_Structured_Data.xlsx"
-    xlsx_path = doc_folder / xlsx_filename
+    records = (
+        await db.execute(
+            select(ExtractedData).where(ExtractedData.document_id == req.document_id, ExtractedData.validation_status != "rejected")
+        )
+    ).scalars().all()
+    if not records:
+        raise HTTPException(status_code=400, detail="No extracted records available.")
 
-    if not xlsx_path.exists():
-        await excel_generator.generate_excel(document_id, db)
+    payload = _build_excel_payload(records, doc.filename)
+    struct_only = [p for p in payload if "structured_row" in p]
+    sample = struct_only if struct_only else payload
 
-    if not xlsx_path.exists():
-        raise HTTPException(status_code=404, detail="Excel file has not been generated for this document.")
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    file_path = req.file_path or (active_wb.file_path if active_wb else None)
+    tab = req.worksheet_name or (active_wb.default_worksheet if active_wb else "Sheet1")
+
+    target_headers: Optional[List[str]] = None
+    wb_name = active_wb.workbook_name if active_wb else "New Excel Schema"
+    if file_path:
+        approved = await _approved_paths_for_session(db, sid)
+        try:
+            wb_info = await excel_dispatch(
+                sid,
+                "inspect",
+                {"file_path": file_path, "approved_paths": approved},
+                ExcelAutomationEngine.inspect_workbook,
+                file_path,
+                approved,
+            )
+            wb_name = wb_info["workbook_name"]
+            s_meta = next((s for s in wb_info["sheets"] if s["sheet_name"] == tab), None)
+            if s_meta and s_meta.get("headers"):
+                target_headers = s_meta["headers"]
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except FileNotFoundError:
+            pass
+
+    suggestion = ExcelAutomationEngine.suggest_column_mapping(sample, target_headers)
+    suggestion.update({
+        "workbook_name": wb_name,
+        "file_path": file_path,
+        "worksheet_name": tab,
+        "total_candidate_records": len(sample),
+    })
+    return suggestion
+
+
+@router.post("/excel/update")
+async def update_excel_workbook(
+    req: ExcelUpdateRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == req.document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    active_wb = (
+        await db.execute(
+            select(ExcelWorkbookConnection).where(
+                ExcelWorkbookConnection.session_id == sid,
+                ExcelWorkbookConnection.is_active.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    cfg = await _get_or_create_settings(db, sid)
+
+    dest_path = req.file_path or (active_wb.file_path if active_wb else cfg.default_workbook_path)
+    if not dest_path:
+        raise HTTPException(status_code=400, detail="No Microsoft Excel workbook selected.")
+
+    sep_mode = req.separate_worksheet_per_doc if req.separate_worksheet_per_doc is not None else cfg.separate_worksheet_per_doc
+    tab = (
+        ExcelAutomationEngine.make_document_worksheet_name(doc.filename, doc.id)
+        if sep_mode
+        else (req.worksheet_name or (active_wb.default_worksheet if active_wb else cfg.default_worksheet_name) or "Sheet1")
+    )
+    dup_mode = req.duplicate_handling or cfg.duplicate_handling or "update_existing"
+
+    stmt = select(ExtractedData).where(ExtractedData.document_id == req.document_id)
+    if req.record_ids:
+        stmt = stmt.where(ExtractedData.id.in_(req.record_ids))
+    records = (await db.execute(stmt)).scalars().all()
+    if not records:
+        raise HTTPException(status_code=400, detail="No extracted records found for this document.")
+
+    if req.include_unapproved or req.record_ids:
+        filtered = [r for r in records if r.validation_status != "rejected"]
+    else:
+        filtered = [r for r in records if r.is_approved and r.validation_status != "rejected"]
+    if not filtered:
+        raise HTTPException(status_code=400, detail="Extracted records are flagged for review; approve them first.")
+
+    payload = _build_excel_payload(filtered, doc.filename)
+    struct_only = [p for p in payload if "structured_row" in p]
+    to_write = struct_only if struct_only else payload
+    approved = await _approved_paths_for_session(db, sid)
+
+    doc.sync_status = "writing_to_excel"
+    doc.sync_error = None
+    await db.commit()
+    await ws_manager.broadcast_stage_event(doc.id, "live_excel_update", "running", f"Updating Excel '{tab}'")
+
+    try:
+        result = await excel_dispatch(
+            sid,
+            "update_workbook",
+            {
+                "file_path": dest_path,
+                "worksheet_name": tab,
+                "records": to_write,
+                "column_mapping": req.column_mapping,
+                "duplicate_handling": dup_mode,
+                "create_missing_columns": req.create_missing_columns,
+                "force_incompatible_columns": req.force_incompatible_columns,
+                "approved_paths": approved,
+            },
+            ExcelAutomationEngine.update_workbook_records,
+            file_path_str=dest_path,
+            worksheet_name=tab,
+            records_to_insert=to_write,
+            column_mapping=req.column_mapping,
+            duplicate_handling=dup_mode,
+            create_missing_columns=req.create_missing_columns,
+            force_incompatible_columns=req.force_incompatible_columns,
+            approved_paths=approved,
+        )
+
+        if result.get("status") == "awaiting_approval":
+            doc.sync_status = "awaiting_approval"
+            doc.sync_error = result.get("error_message")
+            await db.commit()
+            return result
+
+        doc.sync_status = "synchronized" if result.get("verified") else "failed"
+        doc.last_synced_at = datetime.now() if result.get("verified") else None
+        res_fp = str(result.get("file_path") or "").replace("\\", "/").strip().lower()
+        wb_fp = str(active_wb.file_path if active_wb else "").replace("\\", "/").strip().lower()
+        if active_wb and (wb_fp == res_fp or (wb_fp and res_fp and wb_fp.rsplit("/", 1)[-1] == res_fp.rsplit("/", 1)[-1])):
+            active_wb.last_saved_at = datetime.now()
+            active_wb.total_rows_inserted += int(result.get("rows_added", 0))
+            active_wb.column_mappings_json = json.dumps(result.get("mapping_used", {}))
+            await capture_workbook_snapshot(db, sid, active_wb, approved, commit=False)
+
+        db.add(ExcelSyncAudit(
+            session_id=sid,
+            document_id=doc.id,
+            workbook_name=result["workbook_name"],
+            file_path=result["file_path"],
+            worksheet_name=result["worksheet_name"],
+            engine_used=result.get("engine_used", "openpyxl"),
+            operating_mode="manual_sync",
+            rows_inserted=result.get("rows_added", 0),
+            rows_updated=result.get("rows_updated", 0),
+            duplicates_skipped=result.get("duplicates_skipped", 0),
+            columns_added=result.get("columns_added", 0),
+            total_rows_after=result.get("total_rows", 0),
+            inserted_row_numbers_json=json.dumps(result.get("inserted_row_numbers", [])),
+            column_mapping_json=json.dumps(result.get("mapping_used", {})),
+            backup_path=result.get("backup_created", ""),
+            live_excel_updated=bool(result.get("live_excel_updated")),
+            verified=bool(result.get("verified")),
+            verification_details=result.get("verification_details", ""),
+            status=result.get("status", "Synchronized"),
+        ))
+        await db.commit()
+        await ws_manager.broadcast_stage_event(doc.id, "save_and_verify", "completed", result.get("verification_details", "Verified"), result)
+        return result
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        msg = str(e)
+        code = 423 if ("locked" in msg.lower() or "errno 13" in msg.lower() or "permission denied" in msg.lower()) else 403
+        raise HTTPException(status_code=code, detail=msg)
+    except Exception as e:
+        doc.sync_status = "failed"
+        doc.sync_error = str(e)
+        await db.commit()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/excel/disconnect", response_model=MessageResponse)
+async def disconnect_active_excel(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    """Disconnects active workbook target cleanly; preserves history and enables pending queue retries."""
+    sid = get_session_id(request, response)
+    all_conns = (
+        await db.execute(select(ExcelWorkbookConnection).where(ExcelWorkbookConnection.session_id == sid))
+    ).scalars().all()
+    for c in all_conns:
+        c.is_active = False
+    cfg = await _get_or_create_settings(db, sid)
+    cfg.excel_disconnected = True
+    cfg.default_workbook_path = None
+    cfg.default_workbook_name = None
+    await db.commit()
+    ExcelAutomationEngine.invalidate_env_cache()
+    return MessageResponse(message="Disconnected Microsoft Excel target. Pending updates will queue safely until reconnected.")
+
+
+@router.get("/excel/pending")
+async def list_pending_excel_updates(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    rows = (
+        await db.execute(
+            select(PendingExcelUpdate)
+            .where(PendingExcelUpdate.session_id == sid, PendingExcelUpdate.status == "pending")
+            .order_by(PendingExcelUpdate.created_at.desc())
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "document_id": r.document_id,
+            "target_file_path": r.target_file_path,
+            "worksheet_name": r.worksheet_name,
+            "duplicate_handling": r.duplicate_handling,
+            "attempts": r.attempts,
+            "last_error": r.last_error,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/excel/retry-pending")
+async def retry_pending_excel_updates(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    return await _flush_pending_excel_updates(db, sid)
+
+
+@router.get("/excel/audits", response_model=List[ExcelSyncAuditItem])
+async def list_excel_sync_audits(
+    request: Request, response: Response, limit: int = Query(50, le=200), db: AsyncSession = Depends(get_db)
+):
+    sid = get_session_id(request, response)
+    return (
+        await db.execute(
+            select(ExcelSyncAudit).where(ExcelSyncAudit.session_id == sid).order_by(ExcelSyncAudit.created_at.desc()).limit(limit)
+        )
+    ).scalars().all()
+
+
+@router.get("/excel/download")
+async def download_active_excel_workbook(
+    request: Request, response: Response, file_path: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)
+):
+    """Downloads the active (or approved) local Microsoft Excel workbook."""
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    target = file_path
+    if not target:
+        active_wb = (
+            await db.execute(
+                select(ExcelWorkbookConnection).where(
+                    ExcelWorkbookConnection.session_id == sid,
+                    ExcelWorkbookConnection.is_active.is_(True),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if active_wb:
+            target = active_wb.file_path
+    if not target:
+        raise HTTPException(status_code=404, detail="No Excel workbook connected yet.")
+
+    if agent_relay.has_online_agent(sid):
+        try:
+            dl = await agent_relay.call_agent(
+                sid,
+                "download_bytes",
+                {"file_path": target, "approved_paths": approved},
+            )
+            if dl and dl.get("content_b64"):
+                raw_bytes = base64.b64decode(dl["content_b64"])
+                fname = dl.get("filename") or target.replace("\\", "/").rsplit("/", 1)[-1] or "workbook.xlsx"
+                return StreamingResponse(
+                    io.BytesIO(raw_bytes),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Agent download failed: {e}")
+
+    from app.core.config import resolve_local_workbook_path
+    try:
+        resolved = resolve_local_workbook_path(target, explicitly_approved_paths=approved)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    if not resolved.exists():
+        raise HTTPException(status_code=404, detail="Workbook file not found on disk.")
 
     return FileResponse(
-        path=str(xlsx_path),
-        filename=xlsx_filename,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        path=str(resolved),
+        filename=resolved.name,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 6. Interactive RAG Chatbot
-# ═══════════════════════════════════════════════════════════════════════════
-
-@router.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(msg: ChatMessage, db: AsyncSession = Depends(get_db)):
-    """Grounded RAG assistant endpoint."""
-    try:
-        res = await chat_service.answer_question(
-            question=msg.question,
-            document_ids=msg.document_ids,
-            db_session=db
-        )
-        return ChatResponse(
-            answer=res["answer"],
-            sources=res.get("sources", []),
-            confidence=res.get("confidence", 0.8)
-        )
-    except Exception as e:
-        logger.error(f"Chat error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Assistant error: {str(e)}")
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 7. Visual Artifacts & Previews
-# ═══════════════════════════════════════════════════════════════════════════
-
-@router.get("/documents/{document_id}/diagrams")
-async def get_document_diagrams(document_id: int):
-    """Returns detected diagrams and computer vision analyses."""
-    images_dir = Path(settings.output_dir) / f"doc_{document_id}" / "images"
-    if not images_dir.exists():
-        return []
-
-    diagrams = []
-    for img_path in sorted(images_dir.glob("diagram_*.*")):
-        analysis = diagram_analyzer.analyze_image(str(img_path))
-        diagrams.append({
-            "filename": img_path.name,
-            "url": f"/outputs/doc_{document_id}/images/{img_path.name}",
-            "analysis": analysis
-        })
-    return diagrams
-
-
-@router.get("/documents/{document_id}/pages/{page_num}/preview")
-async def get_page_preview(document_id: int, page_num: int):
-    """Serves high-resolution rendered page preview image."""
-    img_dir = Path(settings.output_dir) / f"doc_{document_id}" / "images"
-    preview_file = img_dir / f"page_{page_num}.png"
-    if not preview_file.exists():
-        for ext in [".jpg", ".jpeg", ".webp"]:
-            cand = img_dir / f"page_{page_num}{ext}"
-            if cand.exists():
-                preview_file = cand
-                break
-
-    if not preview_file.exists():
-        raise HTTPException(status_code=404, detail="Page preview not found.")
-
-    return FileResponse(str(preview_file))
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 8. Dashboard & Telemetry
-# ═══════════════════════════════════════════════════════════════════════════
-
-@router.get("/dashboard/stats", response_model=DashboardStats)
-async def get_dashboard_stats(db: AsyncSession = Depends(get_db)):
-    """Computes aggregated platform statistics for dashboard."""
-    tot_docs_stmt = select(func.count(Document.id))
-    tot_docs = (await db.execute(tot_docs_stmt)).scalar_one()
-
-    proc_docs_stmt = select(func.count(Document.id)).where(Document.status == "completed")
-    proc_docs = (await db.execute(proc_docs_stmt)).scalar_one()
-
-    tot_records_stmt = select(func.count(ExtractedData.id))
-    tot_records = (await db.execute(tot_records_stmt)).scalar_one()
-
-    tot_diag_stmt = select(func.count(ExtractedData.id)).where(ExtractedData.source_type == "diagram")
-    tot_diags = (await db.execute(tot_diag_stmt)).scalar_one()
-
-    tot_tbl_stmt = select(func.count(ExtractedData.id)).where(ExtractedData.source_type == "table")
-    tot_tbls = (await db.execute(tot_tbl_stmt)).scalar_one()
-
-    return DashboardStats(
-        total_documents=tot_docs,
-        processed_documents=proc_docs,
-        total_records=tot_records,
-        total_diagrams=tot_diags,
-        total_tables=tot_tbls
-    )
-
-
-@router.get("/processing-history", response_model=List[ProcessingHistory])
-async def get_processing_history(
-    limit: int = Query(50, le=200),
-    db: AsyncSession = Depends(get_db)
-):
-    """Retrieves chronological event history across documents."""
-    stmt = select(ProcessingLog).order_by(ProcessingLog.timestamp.desc()).limit(limit)
-    res = await db.execute(stmt)
-    logs = res.scalars().all()
-    return logs

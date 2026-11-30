@@ -1,0 +1,530 @@
+import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import {
+  CheckCircle2, Save, Send, AlertTriangle, XCircle, ZoomIn, ZoomOut, Eye, Download
+} from 'lucide-react';
+import {
+  listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
+  getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
+  getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
+  updateExcelWorkbook, getDashboardSummary, getPagePreviewUrl, getExcelDownloadUrl, formatApiError
+} from '../services/api';
+
+export default function ExtractionResultsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [documents, setDocuments] = useState([]);
+  const [selectedId, setSelectedId] = useState(searchParams.get('id') || '');
+  const [docDetail, setDocDetail] = useState(null);
+  const [content, setContent] = useState(null);
+  const [tables, setTables] = useState([]);
+  const [structuredJson, setStructuredJson] = useState(null);
+  const [diagrams, setDiagrams] = useState([]);
+  const [ragContext, setRagContext] = useState(null);
+  const [ragQueryText, setRagQueryText] = useState('');
+  const [ragQueryResult, setRagQueryResult] = useState(null);
+  const [ragSearching, setRagSearching] = useState(false);
+  const [records, setRecords] = useState([]);
+  const [editing, setEditing] = useState({});
+  const [mappingInfo, setMappingInfo] = useState(null);
+  const [customMapping, setCustomMapping] = useState({});
+  const [dash, setDash] = useState(null);
+
+  const [tab, setTab] = useState('records'); // records | tables | signals | mapping | json
+  const [showPreview, setShowPreview] = useState(true);
+  const [pageIdx, setPageIdx] = useState(1);
+  const [zoom, setZoom] = useState(1);
+  const [syncing, setSyncing] = useState(false);
+  const [banner, setBanner] = useState(null);
+
+  const loadAll = async (docId) => {
+    if (!docId) return;
+    try {
+      const [det, cont, tbls, sjson, diags, ragCtx, recs, dSummary] = await Promise.all([
+        getDocumentDetails(docId),
+        getDocumentContent(docId),
+        getDocumentTables(docId),
+        getDocumentStructuredJson(docId),
+        getDocumentDiagrams(docId),
+        getDocumentRagContext(docId).catch(() => null),
+        getExtractedData(docId),
+        getDashboardSummary(),
+      ]);
+      setDocDetail(det);
+      setContent(cont);
+      setTables(tbls);
+      setStructuredJson(sjson);
+      setDiagrams(diags);
+      setRagContext(ragCtx);
+      setRagQueryResult(null);
+      setRecords(recs);
+      setDash(dSummary);
+      setEditing({});
+      if (recs.length > 0) {
+        const m = await suggestExcelMapping(docId);
+        setMappingInfo(m);
+        setCustomMapping(m.suggested_mapping || {});
+      } else {
+        setMappingInfo(null);
+      }
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  useEffect(() => {
+    listDocuments().then((docs) => {
+      setDocuments(docs);
+      if (!selectedId && docs.length > 0) setSelectedId(String(docs[0].id));
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    setSearchParams({ id: selectedId });
+    setPageIdx(1);
+    loadAll(selectedId);
+  }, [selectedId]);
+
+  const handleSaveRecord = async (rec) => {
+    const patch = editing[rec.id];
+    if (!patch) return;
+    try {
+      await updateExtractedRecord(selectedId, rec.id, patch, Boolean(dash?.workbook_connected));
+      if (dash?.workbook_connected) {
+        setBanner({
+          type: 'success',
+          text: `Saved edit for "${patch.field_name}" and synchronized to "${dash.workbook_name}".`,
+        });
+      } else {
+        setBanner({ type: 'success', text: `Saved edit for "${patch.field_name}".` });
+      }
+      await loadAll(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const handleRunRagQuery = async (e) => {
+    e.preventDefault();
+    if (!ragQueryText.trim() || !selectedId) return;
+    try {
+      setRagSearching(true);
+      const res = await queryDocumentRag(selectedId, { query: ragQueryText.trim(), top_k: 6 });
+      setRagQueryResult(res);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setRagSearching(false);
+    }
+  };
+
+  const handleSetStatus = async (recId, statusVal) => {
+    await updateExtractedRecord(selectedId, recId, {
+      validation_status: statusVal,
+      is_approved: statusVal === 'approved',
+    });
+    await loadAll(selectedId);
+  };
+
+  const handleApproveAllAndUpdate = async () => {
+    try {
+      setSyncing(true);
+      await approveBatchRecords(selectedId);
+      const latestDash = await getDashboardSummary();
+      if (!latestDash.workbook_connected) {
+        setBanner({ type: 'warning', text: 'All records approved. Connect an Excel workbook on the Excel Connection page to insert rows.' });
+        await loadAll(selectedId);
+        return;
+      }
+      const res = await updateExcelWorkbook({
+        document_id: Number(selectedId),
+        file_path: latestDash.workbook_path,
+        worksheet_name: latestDash.worksheet_name,
+        column_mapping: customMapping,
+        force_incompatible_columns: true,
+      });
+      setBanner({
+        type: 'success',
+        text: `Saved & Verified [${res.engine_used}]: +${res.rows_added} rows inserted, ${res.rows_updated} updated in "${res.worksheet_name}".`,
+      });
+      await loadAll(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleUpdateExcel = async (forceCompat = false) => {
+    if (!dash?.workbook_connected) {
+      setBanner({ type: 'warning', text: 'Connect an Excel workbook first under Excel Connection.' });
+      return;
+    }
+    try {
+      setSyncing(true);
+      setBanner(null);
+      const res = await updateExcelWorkbook({
+        document_id: Number(selectedId),
+        file_path: dash.workbook_path,
+        worksheet_name: dash.worksheet_name,
+        column_mapping: customMapping,
+        force_incompatible_columns: forceCompat,
+      });
+      if (res.status === 'awaiting_approval') {
+        setBanner({ type: 'warning', text: res.error_message });
+        setTab('mapping');
+      } else {
+        setBanner({
+          type: 'success',
+          text: `${res.verification_details || 'Updated workbook cleanly'} (+${res.rows_added} inserted, ${res.duplicates_skipped} duplicates skipped).`,
+        });
+      }
+      await loadAll(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const uncertainCount = records.filter((r) => r.validation_status === 'needs_review').length;
+  const totalPages = content?.page_count || 1;
+  const currentPageObj = (content?.pages || []).find((p) => p.page === pageIdx);
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Extracted Data</h2>
+          <p className="page-desc">Review detected tables, headings, signal values, page references, and insert directly into Microsoft Excel.</p>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <select className="input" value={selectedId} onChange={(e) => setSelectedId(e.target.value)} style={{ width: 250 }}>
+            <option value="">-- Select Document --</option>
+            {documents.map((d) => (
+              <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>
+            ))}
+          </select>
+
+          <button className="btn btn-secondary" onClick={() => setShowPreview((p) => !p)}>
+            <Eye size={14} /> {showPreview ? 'Hide Preview' : 'Show Preview'}
+          </button>
+          <button className="btn btn-secondary" onClick={handleApproveAllAndUpdate} disabled={syncing || records.length === 0}>
+            <CheckCircle2 size={14} /> Approve All & Update Excel
+          </button>
+          <button className="btn btn-primary" onClick={() => handleUpdateExcel(true)} disabled={syncing || records.length === 0}>
+            <Send size={14} /> {syncing ? 'Updating Excel...' : 'Update Excel Now'}
+          </button>
+          {dash?.workbook_connected && (
+            <a
+              href={getExcelDownloadUrl(dash.workbook_path)}
+              download={dash.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+              className="btn btn-secondary"
+              style={{ textDecoration: 'none' }}
+            >
+              <Download size={14} /> Download Excel
+            </a>
+          )}
+        </div>
+      </div>
+
+      {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
+
+      {docDetail?.failed_pages && docDetail.failed_pages.length > 0 && (
+        <div className="alerts alert-warning">
+          <span>
+            <AlertTriangle size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            <strong>{docDetail.failed_pages.length} page(s) could not be fully read:</strong>{' '}
+            {docDetail.failed_pages.map((fp) => `Page ${fp.page}: ${fp.error}`).join(' | ')}
+          </span>
+        </div>
+      )}
+
+      {uncertainCount > 0 && (
+        <div className="alerts alert-warning">
+          <span>
+            <AlertTriangle size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            <strong>{uncertainCount} uncertain extraction(s)</strong> flagged for review. Verify or correct values before updating Excel.
+          </span>
+        </div>
+      )}
+
+      {!docDetail ? (
+        <div className="card empty-state">Upload and select a document to view extracted tables and data.</div>
+      ) : (
+        <div className={showPreview ? 'split-grid' : ''}>
+          {showPreview && (
+            <div className="card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {Array.from({ length: totalPages }, (_, i) => i + 1).map((p) => (
+                    <button key={p} className={`btn btn-sm ${p === pageIdx ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setPageIdx(p)}>
+                      Page {p}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.max(0.5, z - 0.15))}><ZoomOut size={13} /></button>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.min(2.0, z + 0.15))}><ZoomIn size={13} /></button>
+                </div>
+              </div>
+              <div className="viewer-box">
+                <img src={getPagePreviewUrl(selectedId, pageIdx)} alt={`Page ${pageIdx}`} style={{ width: `${Math.round(zoom * 100)}%`, maxWidth: 'none', borderRadius: 4 }} />
+              </div>
+              {currentPageObj && (
+                <div style={{ marginTop: 8, fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Engine: {currentPageObj.ocr_engine} · {currentPageObj.word_count} words
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="card" style={{ minWidth: 0 }}>
+            <div className="tabs">
+              <button className={`tab ${tab === 'records' ? 'active' : ''}`} onClick={() => setTab('records')}>Extracted Records ({records.length})</button>
+              <button className={`tab ${tab === 'tables' ? 'active' : ''}`} onClick={() => setTab('tables')}>Detected Tables ({tables.length})</button>
+              <button className={`tab ${tab === 'signals' ? 'active' : ''}`} onClick={() => setTab('signals')}>Signals & Diagrams ({diagrams.length})</button>
+              <button className={`tab ${tab === 'rag' ? 'active' : ''}`} onClick={() => setTab('rag')}>RAG Context & Vectors ({ragContext?.chunks_count || 0})</button>
+              <button className={`tab ${tab === 'mapping' ? 'active' : ''}`} onClick={() => setTab('mapping')}>Excel Mapping</button>
+              <button className={`tab ${tab === 'json' ? 'active' : ''}`} onClick={() => setTab('json')}>Structured JSON</button>
+            </div>
+
+            {tab === 'records' && (
+              <div className="table-wrap" style={{ maxHeight: 500, overflowY: 'auto' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Field / Label</th>
+                      <th>Value</th>
+                      <th>Page Ref</th>
+                      <th>Confidence</th>
+                      <th>Validation</th>
+                      <th style={{ textAlign: 'right' }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {records.map((r) => {
+                      const ed = editing[r.id];
+                      return (
+                        <tr key={r.id}>
+                          <td>
+                            {ed ? (
+                              <input className="input" value={ed.field_name} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, field_name: e.target.value } }))} />
+                            ) : (
+                              <strong>{r.field_name}</strong>
+                            )}
+                          </td>
+                          <td>
+                            {ed ? (
+                              <input className="input" value={ed.value} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, value: e.target.value } }))} />
+                            ) : (
+                              <span>{r.value}{r.unit ? ` ${r.unit}` : ''}</span>
+                            )}
+                          </td>
+                          <td>Page {r.page_number || 1}</td>
+                          <td>{Math.round((r.confidence || 0) * 100)}%</td>
+                          <td>
+                            <span className={`badge badge-${r.validation_status}`}>{r.validation_status.replace(/_/g, ' ')}</span>
+                            {r.validation_note && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{r.validation_note}</div>}
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+                              {ed ? (
+                                <button className="btn btn-primary btn-sm" onClick={() => handleSaveRecord(r)}><Save size={12} /> Save</button>
+                              ) : (
+                                <button className="btn btn-secondary btn-sm" onClick={() => setEditing((prev) => ({ ...prev, [r.id]: { field_name: r.field_name, value: r.value || '' } }))}>Edit</button>
+                              )}
+                              <button className="btn btn-secondary btn-sm" onClick={() => handleSetStatus(r.id, 'approved')} title="Approve"><CheckCircle2 size={12} /></button>
+                              <button className="btn btn-danger btn-sm" onClick={() => handleSetStatus(r.id, 'rejected')} title="Reject"><XCircle size={12} /></button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {tab === 'tables' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 500, overflowY: 'auto' }}>
+                {tables.length === 0 ? (
+                  <p className="empty-state">No structured tables detected.</p>
+                ) : (
+                  tables.map((t) => (
+                    <div key={t.id} style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+                      <div style={{ padding: '8px 12px', background: 'var(--bg-subtle)', display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem' }}>
+                        <strong>{t.title || `Table #${t.table_index}`}</strong>
+                        <span>Page {t.page_number} · {t.extraction_method} · {Math.round((t.confidence || 0.9) * 100)}%</span>
+                      </div>
+                      <div className="table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+                        <table className="data-table">
+                          <thead><tr>{t.headers.map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
+                          <tbody>{t.rows.map((row, rIdx) => <tr key={rIdx}>{row.map((c, cIdx) => <td key={cIdx}>{c}</td>)}</tr>)}</tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {tab === 'signals' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 500, overflowY: 'auto' }}>
+                {diagrams.length === 0 ? (
+                  <p className="empty-state">No diagrams or visual signal schematics detected.</p>
+                ) : (
+                  diagrams.map((d) => (
+                    <div key={d.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 14 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                        <strong>Page {d.page_number} · {d.analysis?.diagram_type?.replace(/_/g, ' ')}</strong>
+                        <span className="badge badge-neutral">{d.provider} · {Math.round((d.analysis?.confidence || 0) * 100)}%</span>
+                      </div>
+                      <img src={d.url} alt={d.filename} style={{ width: '100%', maxHeight: 200, objectFit: 'contain', background: '#0F172A', borderRadius: 6, marginBottom: 10 }} />
+                      {(d.analysis?.symbols || []).length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                          {d.analysis.symbols.map((s, i) => <span key={i} className="badge badge-success">{s.designator} ({s.symbol_name})</span>)}
+                        </div>
+                      )}
+                      {d.analysis?.description && <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>{d.analysis.description}</p>}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {tab === 'rag' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 540, overflowY: 'auto' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', fontSize: '0.8rem' }}>
+                  <span className="badge badge-success">{ragContext?.vector_store?.vector_db || 'ChromaDB'}</span>
+                  <span className="badge badge-neutral">Model: {ragContext?.vector_store?.embedding_model || 'all-MiniLM-L6-v2'} ({ragContext?.vector_store?.dimension || 384}-d)</span>
+                  <span className="badge badge-neutral">Chunks: {ragContext?.chunks_count || 0}</span>
+                  {ragContext?.content_hash && (
+                    <span className="badge badge-neutral" style={{ fontFamily: 'monospace' }}>SHA256: {ragContext.content_hash.slice(0, 12)}</span>
+                  )}
+                  {ragContext?.duplicate_of_document_id && (
+                    <span className="badge badge-warning">Duplicate of Doc #{ragContext.duplicate_of_document_id}</span>
+                  )}
+                </div>
+
+                <form onSubmit={handleRunRagQuery} style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="input"
+                    value={ragQueryText}
+                    onChange={(e) => setRagQueryText(e.target.value)}
+                    placeholder="Semantic RAG query (e.g. 'operating voltage tolerances' or 'debit transactions')..."
+                  />
+                  <button type="submit" className="btn btn-primary" disabled={ragSearching}>
+                    {ragSearching ? 'Retrieving...' : 'Semantic Retrieve'}
+                  </button>
+                </form>
+
+                {ragQueryResult && (
+                  <div style={{ border: '1px solid var(--primary-border)', borderRadius: 8, padding: 12, background: 'var(--primary-tint)' }}>
+                    <div style={{ fontWeight: 600, fontSize: '0.84rem', marginBottom: 6 }}>
+                      Hybrid Retrieval ({ragQueryResult.retrieval_strategy}) · {ragQueryResult.retrieved_count} hit(s)
+                    </div>
+                    <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.79rem', marginBottom: 10 }}>{ragQueryResult.grounded_answer}</pre>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {(ragQueryResult.results || []).map((hit) => (
+                        <div key={hit.vector_id} style={{ background: '#FFFFFF', padding: 8, borderRadius: 6, border: '1px solid var(--border)', fontSize: '0.78rem' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, flexWrap: 'wrap', gap: 6 }}>
+                            <strong>{hit.source_ref || `Page ${hit.page_number}`}</strong>
+                            <span style={{ fontFamily: 'monospace', color: 'var(--text-muted)' }}>
+                              cos={hit.cosine_score} · bm25={hit.bm25_score} · rrf={hit.rrf_score}
+                            </span>
+                          </div>
+                          <div style={{ color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>{hit.content.slice(0, 320)}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: '0.84rem', marginBottom: 6 }}>
+                    Contextual Retrieval Logs ({ragContext?.retrieval_logs?.length || 0})
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(ragContext?.retrieval_logs || []).map((lg) => (
+                      <div key={lg.id} style={{ padding: 10, borderRadius: 6, border: '1px solid var(--border)', fontSize: '0.78rem' }}>
+                        <div style={{ fontWeight: 600 }}>{lg.query_text}</div>
+                        <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>{lg.context_summary}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: '0.84rem', marginBottom: 6 }}>
+                    Indexed Structure-Aware Chunks ({ragContext?.chunks?.length || 0})
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {(ragContext?.chunks || []).map((chk) => (
+                      <div key={chk.vector_id} style={{ padding: 10, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)', fontSize: '0.78rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="badge badge-neutral">{chk.chunk_type}</span>
+                            <strong>Page {chk.page_number}</strong>
+                            <span>{chk.table_title || chk.section_heading}</span>
+                          </div>
+                          <span style={{ fontFamily: 'monospace', color: 'var(--text-muted)' }}>
+                            {chk.vector_id} · {chk.embedding_dim}d · {chk.token_count} tok
+                          </span>
+                        </div>
+                        <pre style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit', color: 'var(--text-secondary)', margin: 0 }}>
+                          {chk.content.slice(0, 360)}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {tab === 'mapping' && mappingInfo && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                  Workbook: <strong>{mappingInfo.workbook_name}</strong> · Worksheet: <strong>{mappingInfo.worksheet_name}</strong> ({mappingInfo.total_candidate_records} rows staged)
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {(mappingInfo.target_headers || []).map((hdr) => (
+                    <div key={hdr} style={{ display: 'grid', gridTemplateColumns: '180px 24px 1fr', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.83rem' }}>{hdr}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>←</span>
+                      <select
+                        className="input"
+                        value={customMapping[hdr] || ''}
+                        onChange={(e) => setCustomMapping((prev) => ({ ...prev, [hdr]: e.target.value }))}
+                      >
+                        <option value="">(unmapped / leave blank)</option>
+                        {(mappingInfo.source_fields || []).map((sf) => <option key={sf} value={sf}>{sf}</option>)}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead><tr>{(mappingInfo.target_headers || []).map((h) => <th key={h}>{h}</th>)}</tr></thead>
+                    <tbody>
+                      {(mappingInfo.preview_rows || []).map((row, idx) => (
+                        <tr key={idx}>{(mappingInfo.target_headers || []).map((h) => <td key={h}>{String(row[h] ?? '')}</td>)}</tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {tab === 'json' && (
+              <pre style={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace', fontSize: '0.78rem', background: 'var(--bg-canvas)', padding: 14, borderRadius: 8, border: '1px solid var(--border)', maxHeight: 500, overflowY: 'auto' }}>
+                {JSON.stringify(structuredJson, null, 2)}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

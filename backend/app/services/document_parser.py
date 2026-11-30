@@ -1,420 +1,807 @@
 """
-Multi-Format Document Parser Service.
-Extracts high-fidelity text, metadata, tables, and visual pages from:
-- PDF & Scanned PDF (PyMuPDF + pdfplumber)
-- Word Documents (.docx, .doc)
-- PowerPoint Presentations (.pptx)
-- Spreadsheets & Tabular Data (.xlsx, .xls, .csv)
-- High-Resolution Images (PNG, JPG, JPEG, TIFF, WEBP)
+Multi-Format Hybrid Document Parser Service.
+Supports incremental non-blocking page inspection, bordered + borderless text-aligned
+table extraction, cross-page continuation table stitching, scanned OCR fallback,
+image table reconstruction, vector diagram detection, DOCX, PPTX, XLSX/CSV.
 """
 
-import os
-import csv
+import re
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional, Tuple, Callable
 
-import cv2
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+
+from app.services.ocr_service import OCRService
 
 try:
     import fitz  # PyMuPDF
     HAS_PYMUPDF = True
 except ImportError:
+    fitz = None
     HAS_PYMUPDF = False
 
 try:
     import pdfplumber
     HAS_PDFPLUMBER = True
 except ImportError:
+    pdfplumber = None
     HAS_PDFPLUMBER = False
 
 try:
     import docx
     HAS_DOCX = True
 except ImportError:
+    docx = None
     HAS_DOCX = False
 
 try:
     import pptx
     HAS_PPTX = True
 except ImportError:
+    pptx = None
     HAS_PPTX = False
 
 try:
-    import openpyxl
     import pandas as pd
     HAS_EXCEL_PANDAS = True
 except ImportError:
+    pd = None
     HAS_EXCEL_PANDAS = False
-
-try:
-    import pytesseract
-    HAS_PYTESSERACT = True
-except ImportError:
-    HAS_PYTESSERACT = False
 
 logger = logging.getLogger(__name__)
 
 
-class MultiFormatDocumentParser:
-    """
-    Unified extraction parser for all enterprise document formats.
-    """
+class PDFPasswordRequiredError(ValueError):
+    """Raised when an uploaded PDF is encrypted and requires a valid user-supplied password."""
+    pass
 
-    def parse_document(
+
+class MultiFormatDocumentParser:
+    """Unified, format-adaptive extraction parser with per-page callback hooks."""
+
+    HEADER_HINT_WORDS = {
+        "date", "description", "particular", "particulars", "narration", "details", "memo",
+        "debit", "credit", "withdrawal", "deposit", "balance", "amount", "total",
+        "id", "code", "name", "type", "status", "qty", "quantity", "price", "rate",
+        "unit", "value", "parameter", "spec", "tolerance", "signal", "gear", "route",
+        "ref", "reference", "course", "grade", "department", "budget", "item",
+        "location", "indication", "aspect", "station", "remarks", "remark", "equipment",
+        "component", "title", "credits", "score", "notes", "category",
+    }
+
+    def __init__(self, preferred_ocr_engine: str = "auto"):
+        self.ocr = OCRService(preferred_engine=preferred_ocr_engine)
+
+    @staticmethod
+    def verify_pdf_access(file_path: Path, password: Optional[str] = None) -> int:
+        """Opens PDF from memory bytes (avoiding OS file locks), unlocks if encrypted, and returns page count."""
+        if not HAS_PYMUPDF:
+            return 1
+        raw_bytes = file_path.read_bytes()
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        try:
+            if doc.is_encrypted:
+                ok = doc.authenticate(password or "")
+                if not ok:
+                    raise PDFPasswordRequiredError(
+                        "PDF is password-protected. Provide the document password and retry."
+                    )
+            return max(len(doc), 1)
+        finally:
+            doc.close()
+
+    def inspect_pdf_metadata(self, file_path: Path, password: Optional[str] = None) -> Dict[str, Any]:
+        """Quickly inspects page count & encryption state without rendering every page."""
+        if not HAS_PYMUPDF:
+            return {"page_count": 1, "encrypted": False}
+        doc = fitz.open(str(file_path))
+        try:
+            was_enc = bool(doc.is_encrypted)
+            if was_enc and not doc.authenticate(password or ""):
+                raise PDFPasswordRequiredError(
+                    "PDF is password-protected. Provide the document password and retry."
+                )
+            cnt = len(doc)
+            return {"page_count": max(cnt, 1), "encrypted": was_enc}
+        finally:
+            doc.close()
+
+    def parse_pdf_page(
         self,
         file_path: Path,
-        images_dir: Path
+        images_dir: Path,
+        page_index: int,
+        password: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Parses document into pages, extracted text, tables, embedded images, and preview paths.
+        Parses ONE PDF page incrementally (designed to be called via asyncio.to_thread
+        inside large multi-page pipelines so the event loop stays 100% responsive!).
         """
-        ext = file_path.suffix.lower()
+        images_dir.mkdir(parents=True, exist_ok=True)
+        page_no = page_index + 1
+        page_tables: List[Dict[str, Any]] = []
+        page_images: List[Dict[str, Any]] = []
 
-        if ext == ".pdf":
-            return self._parse_pdf(file_path, images_dir)
-        elif ext in [".docx", ".doc"]:
-            return self._parse_docx(file_path, images_dir)
-        elif ext == ".pptx":
-            return self._parse_pptx(file_path, images_dir)
-        elif ext in [".xlsx", ".xls", ".csv"]:
-            return self._parse_tabular(file_path, images_dir)
-        elif ext in [".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"]:
-            return self._parse_image(file_path, images_dir)
-        else:
-            return self._parse_generic_text(file_path, images_dir)
+        # 1. pdfplumber table extraction (bordered first, then validated text-aligned fallback)
+        if HAS_PDFPLUMBER:
+            try:
+                with pdfplumber.open(str(file_path), password=password or "") as plumber_pdf:
+                    if page_index < len(plumber_pdf.pages):
+                        p_page = plumber_pdf.pages[page_index]
+                        bordered = p_page.extract_tables() or []
+                        for ext_tab in bordered:
+                            cleaned = self._clean_table_matrix(ext_tab)
+                            if cleaned and not self._looks_like_kv_box(cleaned):
+                                headers, rows = cleaned
+                                page_tables.append({
+                                    "page": page_no,
+                                    "headers": headers,
+                                    "rows": rows,
+                                    "extraction_method": "pdfplumber_lines",
+                                    "confidence": 0.95,
+                                })
 
-    def _parse_pdf(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Deep multi-page PDF parsing via PyMuPDF and pdfplumber."""
-        text_pages: List[Dict[str, Any]] = []
-        tables: List[Dict[str, Any]] = []
-        extracted_images: List[Dict[str, Any]] = []
-        page_count = 1
+                        # Text/whitespace aligned table fallback for unseen borderless statements/reports
+                        if not page_tables:
+                            text_tabs = p_page.extract_tables({
+                                "vertical_strategy": "text",
+                                "horizontal_strategy": "text",
+                                "snap_y_tolerance": 4,
+                                "intersection_x_tolerance": 5,
+                            }) or []
+                            for ext_tab in text_tabs:
+                                cleaned = self._clean_table_matrix(ext_tab)
+                                if cleaned and self._is_valid_borderless_table(cleaned):
+                                    headers, rows = cleaned
+                                    page_tables.append({
+                                        "page": page_no,
+                                        "headers": headers,
+                                        "rows": rows,
+                                        "extraction_method": "pdfplumber_text",
+                                        "confidence": 0.89,
+                                    })
+            except Exception as e:
+                logger.debug(f"pdfplumber page {page_no} note: {e}")
 
-        # 1. PyMuPDF pass for text, page rendering & embedded images
+        # 2. PyMuPDF digital text, rendering, OCR fallback & diagram extraction
+        raw_text = ""
+        is_scanned = False
+        ocr_engine_used = "native_pdf"
+        ocr_boxes: List[Dict[str, Any]] = []
+        preview_path = images_dir / f"page_{page_no}.png"
+
         if HAS_PYMUPDF:
             doc_pdf = fitz.open(str(file_path))
-            page_count = len(doc_pdf)
+            if doc_pdf.is_encrypted and not doc_pdf.authenticate(password or ""):
+                doc_pdf.close()
+                raise PDFPasswordRequiredError("PDF is password-protected.")
+            page = doc_pdf[page_index]
+            raw_text = (page.get_text("text") or "").strip()
 
-            for p_idx in range(page_count):
-                page = doc_pdf[p_idx]
-                page_no = p_idx + 1
-                raw_text = page.get_text()
+            # Render crisp 140-DPI page preview for faster OCR & thumbnail generation
+            pix = page.get_pixmap(dpi=140)
+            pix.save(str(preview_path))
 
-                # Render high-res preview image for viewer & OCR
-                pix = page.get_pixmap(dpi=150)
-                preview_path = images_dir / f"page_{page_no}.png"
-                pix.save(str(preview_path))
-
-                # Scanned page detection
-                is_scanned = len(raw_text.strip()) < 40
-                ocr_text = ""
-                if is_scanned and HAS_PYTESSERACT:
-                    try:
-                        pil_img = Image.open(str(preview_path))
-                        ocr_text = pytesseract.image_to_string(pil_img)
-                    except Exception as e:
-                        logger.debug(f"OCR failed for page {page_no}: {e}")
-
-                final_text = ocr_text if (is_scanned and ocr_text) else raw_text
-                text_pages.append({
-                    "page": page_no,
-                    "text": final_text,
-                    "is_scanned": is_scanned,
-                    "preview_path": str(preview_path)
-                })
-
-                # Extract embedded diagrams / figures
-                for img_idx, img_info in enumerate(page.get_images(full=True)):
-                    try:
-                        xref = img_info[0]
-                        base_img = doc_pdf.extract_image(xref)
-                        img_bytes = base_img["image"]
-                        img_ext = base_img["ext"]
-                        img_file = images_dir / f"diagram_p{page_no}_{img_idx + 1}.{img_ext}"
-                        with open(img_file, "wb") as f:
-                            f.write(img_bytes)
-
-                        extracted_images.append({
-                            "page_number": page_no,
-                            "image_path": str(img_file),
-                            "index": img_idx + 1
-                        })
-                    except Exception as e:
-                        logger.debug(f"Error extracting image {img_idx} on page {page_no}: {e}")
-
-                # PyMuPDF table extraction
+            # Fallback PyMuPDF table detection if pdfplumber found nothing
+            if not page_tables:
                 try:
                     tabs = page.find_tables()
                     if tabs and tabs.tables:
-                        for t_idx, tab in enumerate(tabs.tables):
-                            df = tab.extract()
-                            if df and len(df) > 1:
-                                headers = [str(c or "").strip() for c in df[0]]
-                                rows = [[str(cell or "").strip() for cell in r] for r in df[1:]]
-                                tables.append({
+                        for tab in tabs.tables:
+                            cleaned = self._clean_table_matrix(tab.extract())
+                            if cleaned and not self._looks_like_kv_box(cleaned):
+                                headers, rows = cleaned
+                                page_tables.append({
                                     "page": page_no,
-                                    "table_index": len(tables) + 1,
                                     "headers": headers,
-                                    "rows": rows
+                                    "rows": rows,
+                                    "extraction_method": "pymupdf",
+                                    "confidence": 0.91,
                                 })
-                except Exception as e:
-                    logger.debug(f"PyMuPDF table extraction on page {page_no}: {e}")
+                except Exception:
+                    pass
+
+            # Scanned page OCR
+            is_scanned = len(raw_text) < 40
+            final_text = raw_text
+            if is_scanned:
+                ocr_res = self.ocr.extract_text_and_boxes(preview_path, preprocess=True, deskew=True)
+                if ocr_res.get("text"):
+                    final_text = ocr_res["text"]
+                    ocr_engine_used = ocr_res.get("engine", "ocr")
+                    ocr_boxes = ocr_res.get("boxes", [])
+                    if not page_tables and ocr_boxes:
+                        rebuilt = self.ocr.reconstruct_table_from_boxes(ocr_boxes)
+                        if rebuilt:
+                            page_tables.append({
+                                "page": page_no,
+                                "headers": rebuilt["headers"],
+                                "rows": rebuilt["rows"],
+                                "extraction_method": f"ocr_{ocr_engine_used}",
+                                "confidence": 0.85,
+                            })
+            else:
+                # Hybrid whitespace table recovery from PyMuPDF words if line-tables still empty
+                if not page_tables:
+                    words = page.get_text("words") or []
+                    ws_table = self._reconstruct_table_from_pdf_words(words)
+                    if ws_table:
+                        page_tables.append({
+                            "page": page_no,
+                            "headers": ws_table["headers"],
+                            "rows": ws_table["rows"],
+                            "extraction_method": "pymupdf_layout_grid",
+                            "confidence": 0.88,
+                        })
+
+            # Extract raster embedded diagrams on page
+            raster_cnt = 0
+            for img_idx, img_info in enumerate(page.get_images(full=True)):
+                try:
+                    xref = img_info[0]
+                    base_img = doc_pdf.extract_image(xref)
+                    w_img, h_img = base_img.get("width", 0), base_img.get("height", 0)
+                    if w_img < 45 or h_img < 45:
+                        continue
+                    # Skip full-page scan background image if page text was already OCR'd and no diagram cue,
+                    # UNLESS it contains graphic regions (analyzed by DiagramAnalyzer cleanly)
+                    img_ext = base_img.get("ext", "png")
+                    img_file = images_dir / f"diagram_p{page_no}_{img_idx + 1}.{img_ext}"
+                    img_file.write_bytes(base_img["image"])
+                    raster_cnt += 1
+                    page_images.append({
+                        "page_number": page_no,
+                        "image_path": str(img_file),
+                        "filename": img_file.name,
+                        "index": img_idx + 1,
+                    })
+                except Exception:
+                    pass
+
+            # Vector drawing diagram detection (CAD/signalling/flowcharts drawn via paths)
+            if raster_cnt == 0:
+                try:
+                    drawings = page.get_drawings() or []
+                    non_trivial = [d for d in drawings if len(d.get("items", [])) >= 1]
+                    if (is_scanned and len(ocr_boxes) >= 3) or (len(non_trivial) >= 16 and not page_tables):
+                        diag_copy = images_dir / f"diagram_p{page_no}_vector.png"
+                        diag_copy.write_bytes(preview_path.read_bytes())
+                        page_images.append({
+                            "page_number": page_no,
+                            "image_path": str(diag_copy),
+                            "filename": diag_copy.name,
+                            "index": 1,
+                        })
+                except Exception:
+                    pass
 
             doc_pdf.close()
-
-        # 2. pdfplumber complementary pass for precision banking / line-drawn tables
-        if HAS_PDFPLUMBER and not tables:
-            try:
-                with pdfplumber.open(str(file_path)) as plumber_pdf:
-                    for p_idx, p_page in enumerate(plumber_pdf.pages):
-                        page_no = p_idx + 1
-                        extracted_tabs = p_page.extract_tables()
-                        for t_idx, ext_tab in enumerate(extracted_tabs):
-                            if ext_tab and len(ext_tab) > 1:
-                                headers = [str(c or "").strip() for c in ext_tab[0]]
-                                rows = [[str(cell or "").strip() for cell in r] for r in ext_tab[1:]]
-                                tables.append({
-                                    "page": page_no,
-                                    "table_index": len(tables) + 1,
-                                    "headers": headers,
-                                    "rows": rows
-                                })
-            except Exception as e:
-                logger.debug(f"pdfplumber table parsing error: {e}")
+        else:
+            final_text = ""
 
         return {
-            "page_count": page_count,
-            "text_pages": text_pages,
-            "tables": tables,
-            "extracted_images": extracted_images
+            "text_page": {
+                "page": page_no,
+                "text": final_text,
+                "is_scanned": is_scanned,
+                "ocr_engine": ocr_engine_used,
+                "word_count": len(final_text.split()),
+                "preview_path": str(preview_path),
+            },
+            "tables": page_tables,
+            "extracted_images": page_images,
         }
 
-    def _parse_docx(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Parses Microsoft Word .docx files."""
-        text_pages = []
-        tables = []
-        extracted_images = []
+    def stitch_multipage_tables(self, tables: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Detects tables spanning consecutive PDF pages:
+        - Strips repeated identical header rows
+        - Detects headerless continuation pages where row 0 is actually a data row,
+          assigning the matching headers from the preceding page's table!
+        """
+        if not tables:
+            return []
 
+        stitched: List[Dict[str, Any]] = []
+        for idx, tbl in enumerate(tables):
+            headers = list(tbl.get("headers", []))
+            rows = list(tbl.get("rows", []))
+
+            if stitched:
+                prev = stitched[-1]
+                prev_headers = prev.get("headers", [])
+                same_width = len(headers) == len(prev_headers) and len(headers) >= 2
+                consecutive_page = tbl.get("page", 1) == prev.get("page", 1) + 1
+
+                if same_width and consecutive_page:
+                    # Case A: identical headers repeated on page N+1 -> merge or keep consistent headers
+                    if [h.lower() for h in headers] == [h.lower() for h in prev_headers]:
+                        tbl = {**tbl, "table_index": idx + 1}
+                        stitched.append(tbl)
+                        continue
+
+                    # Case B: current 'headers' row looks like data (e.g. contains date/currency/ID-codes/numbers)
+                    looks_like_data = any(
+                        re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|-?[$€£₹]\s*\d)", str(c).strip(), re.IGNORECASE)
+                        for c in headers
+                    )
+                    if looks_like_data:
+                        # Treat extracted 'headers' as the first data row and inherit prev_headers!
+                        tbl = {
+                            **tbl,
+                            "headers": prev_headers,
+                            "rows": [headers] + rows,
+                            "table_index": idx + 1,
+                        }
+                        stitched.append(tbl)
+                        continue
+
+            tbl = {**tbl, "table_index": idx + 1}
+            stitched.append(tbl)
+
+        return stitched
+
+    def parse_document(self, file_path: Path, images_dir: Path, password: Optional[str] = None) -> Dict[str, Any]:
+        """Full synchronous parse helper (used by CLI scripts & non-PDF formats)."""
+        ext = file_path.suffix.lower()
+        images_dir.mkdir(parents=True, exist_ok=True)
+
+        if ext == ".pdf":
+            meta = self.inspect_pdf_metadata(file_path, password=password)
+            pcount = meta["page_count"]
+            text_pages, tables, images = [], [], []
+            for p_idx in range(pcount):
+                res = self.parse_pdf_page(file_path, images_dir, p_idx, password=password)
+                text_pages.append(res["text_page"])
+                tables.extend(res["tables"])
+                images.extend(res["extracted_images"])
+            tables = self.stitch_multipage_tables(tables)
+            return {
+                "page_count": pcount,
+                "text_pages": text_pages,
+                "tables": tables,
+                "extracted_images": images,
+            }
+        if ext in [".docx", ".doc"]:
+            return self._parse_docx(file_path, images_dir)
+        if ext == ".pptx":
+            return self._parse_pptx(file_path, images_dir)
+        if ext in [".xlsx", ".xls", ".xlsm", ".csv"]:
+            return self._parse_tabular(file_path, images_dir)
+        if ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"]:
+            return self._parse_image(file_path, images_dir)
+        return self._parse_generic_text(file_path, images_dir)
+
+    @staticmethod
+    def _clean_table_matrix(raw_matrix: List[List[Any]]) -> Optional[Tuple[List[str], List[List[str]]]]:
+        if not raw_matrix or len(raw_matrix) < 2:
+            return None
+        cleaned_rows: List[List[str]] = []
+        for row in raw_matrix:
+            if not row:
+                continue
+            norm_row = [" ".join(str(cell or "").split()) for cell in row]
+            if any(norm_row):
+                cleaned_rows.append(norm_row)
+        if len(cleaned_rows) < 2:
+            return None
+
+        # Drop completely empty columns across the whole table
+        max_cols = max(len(r) for r in cleaned_rows)
+        padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
+        keep_cols = [c for c in range(max_cols) if any(padded[r][c] for r in range(len(padded)))]
+        if len(keep_cols) < 2:
+            return None
+
+        trimmed = [[r[c] for c in keep_cols] for r in padded]
+
+        # Skip any leading document banner/title/metadata lines before the actual table header row
+        best_hdr_idx = 0
+        best_score = -1.0
+        max_scan = min(5, len(trimmed) - 1)
+        for r_idx in range(max_scan):
+            row = trimmed[r_idx]
+            non_empty = sum(1 for c in row if c.strip())
+            if non_empty < 2:
+                continue
+            # Do not promote a data row (e.g. containing IDs/dates/plain numbers) as header over row 0 unless row 0 was a broken banner
+            has_data_val = any(
+                re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2})$", c.strip(), re.IGNORECASE)
+                for c in row if c.strip()
+            )
+            if r_idx > 0 and has_data_val:
+                continue
+            tok_hits = sum(
+                1 for c in row
+                if any(tok in MultiFormatDocumentParser.HEADER_HINT_WORDS for tok in re.findall(r"[a-z]+", c.lower()))
+            )
+            # Detect broken title text split across column boundaries (e.g. "RAILWAY INT" | "ERLOCKING SIGNA")
+            broken_split = any(
+                row[c_i] and row[c_i + 1] and row[c_i][-1].isalpha() and row[c_i + 1][0].isalpha()
+                and len(row[c_i].split()[-1]) <= 4 and len(row[c_i + 1].split()[0]) <= 12
+                and row[c_i].isupper() and row[c_i + 1].isupper()
+                for c_i in range(len(row) - 1)
+            )
+            score = (tok_hits * 3.0) + (non_empty / max(len(keep_cols), 1)) * 2.0 - (4.0 if broken_split else 0.0)
+            if tok_hits >= 2 and score > best_score:
+                best_score = score
+                best_hdr_idx = r_idx
+
+        if best_hdr_idx > 0:
+            trimmed = trimmed[best_hdr_idx:]
+            # Re-prune columns in case skipped banner spanned an unused column
+            k_cols = [c for c in range(len(trimmed[0])) if any(trimmed[r][c] for r in range(len(trimmed)))]
+            if len(k_cols) >= 2:
+                trimmed = [[r[c] for c in k_cols] for r in trimmed]
+
+        if len(trimmed) < 2:
+            return None
+
+        headers = [h if h else f"Col_{i+1}" for i, h in enumerate(trimmed[0])]
+        rows = trimmed[1:]
+        return headers, rows
+
+    @staticmethod
+    def _looks_like_kv_box(cleaned: Tuple[List[str], List[List[str]]]) -> bool:
+        """Filters out small 2-column header key-value metadata boxes so they aren't confused with data tables."""
+        headers, rows = cleaned
+        if len(headers) == 2 and all(":" in str(h) for h in headers):
+            return True
+        return False
+
+    def _is_valid_borderless_table(self, cleaned: Tuple[List[str], List[List[str]]]) -> bool:
+        headers, rows = cleaned
+        if len(headers) < 3 or len(rows) < 2:
+            return False
+        # Require either recognized header terms OR dense numeric/date cells in body rows
+        header_lower = " ".join(headers).lower()
+        has_header_cue = any(kw in header_lower for kw in self.HEADER_HINT_WORDS)
+        numeric_cells = sum(
+            1 for r in rows for cell in r if re.search(r"\d", str(cell))
+        )
+        density = numeric_cells / max(len(rows) * len(headers), 1)
+        return has_header_cue or density >= 0.25
+
+    def _reconstruct_table_from_pdf_words(self, words: List[Any]) -> Optional[Dict[str, Any]]:
+        """Reconstructs whitespace-aligned columns from PyMuPDF word bounding boxes (x0, y0, x1, y1, text)."""
+        if len(words) < 12:
+            return None
+
+        # Convert into OCRService-compatible box dicts so we reuse the exact verified grid aligner!
+        boxes = []
+        for w in words:
+            x0, y0, x1, y1, txt = float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]).strip()
+            if not txt:
+                continue
+            boxes.append({
+                "text": txt,
+                "bbox": [int(x0), int(y0), max(1, int(x1 - x0)), max(1, int(y1 - y0))],
+                "center": [int((x0 + x1) / 2), int((y0 + y1) / 2)],
+                "confidence": 0.95,
+            })
+
+        rebuilt = OCRService.reconstruct_table_from_boxes(boxes, min_rows=4, min_cols=3)
+        if not rebuilt:
+            return None
+        cleaned = (rebuilt["headers"], rebuilt["rows"])
+        if self._is_valid_borderless_table(cleaned):
+            return rebuilt
+        return None
+
+    def _parse_docx(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
         if not HAS_DOCX:
             return self._parse_generic_text(file_path, images_dir)
-
         try:
             doc = docx.Document(str(file_path))
-            full_paras = [p.text for p in doc.paragraphs if p.text.strip()]
+            full_paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
             combined_text = "\n\n".join(full_paras)
 
-            # Extract tables in docx
+            tables = []
             for t_idx, tbl in enumerate(doc.tables):
-                t_rows = []
-                for row in tbl.rows:
-                    t_rows.append([cell.text.strip() for cell in row.cells])
-                if t_rows and len(t_rows) > 1:
-                    headers = t_rows[0]
-                    rows = t_rows[1:]
+                raw_mat = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+                cleaned = self._clean_table_matrix(raw_mat)
+                if cleaned:
+                    headers, rows = cleaned
                     tables.append({
                         "page": 1,
                         "table_index": t_idx + 1,
                         "headers": headers,
-                        "rows": rows
+                        "rows": rows,
+                        "extraction_method": "python-docx",
+                        "confidence": 0.96,
                     })
 
-            # Save a rendered text preview page
-            preview_path = images_dir / "page_1.png"
-            self._render_text_to_image(combined_text[:1200], preview_path)
+            extracted_images = []
+            img_counter = 0
+            for rel in doc.part.rels.values():
+                if "image" in getattr(rel, "target_ref", "").lower():
+                    try:
+                        img_counter += 1
+                        blob = rel.target_part.blob
+                        ext = Path(rel.target_ref).suffix or ".png"
+                        out_img = images_dir / f"diagram_p1_{img_counter}{ext}"
+                        out_img.write_bytes(blob)
+                        extracted_images.append({
+                            "page_number": 1,
+                            "image_path": str(out_img),
+                            "filename": out_img.name,
+                            "index": img_counter,
+                        })
+                    except Exception:
+                        pass
 
-            text_pages.append({
-                "page": 1,
-                "text": combined_text,
-                "is_scanned": False,
-                "preview_path": str(preview_path)
-            })
+            preview_path = images_dir / "page_1.png"
+            self._render_text_to_image(combined_text[:1600], preview_path)
 
             return {
                 "page_count": 1,
-                "text_pages": text_pages,
+                "text_pages": [{
+                    "page": 1,
+                    "text": combined_text,
+                    "is_scanned": False,
+                    "ocr_engine": "python-docx",
+                    "word_count": len(combined_text.split()),
+                    "preview_path": str(preview_path),
+                }],
                 "tables": tables,
-                "extracted_images": extracted_images
+                "extracted_images": extracted_images,
             }
         except Exception as e:
             logger.error(f"Error parsing docx {file_path}: {e}")
             return self._parse_generic_text(file_path, images_dir)
 
     def _parse_pptx(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Parses Microsoft PowerPoint .pptx presentations slide by slide."""
-        text_pages = []
-        tables = []
-        extracted_images = []
-
         if not HAS_PPTX:
             return self._parse_generic_text(file_path, images_dir)
-
         try:
             prs = pptx.Presentation(str(file_path))
-            slide_count = len(prs.slides)
-
+            slide_count = max(len(prs.slides), 1)
+            text_pages, tables, extracted_images = [], [], []
             for s_idx, slide in enumerate(prs.slides):
                 slide_no = s_idx + 1
                 slide_texts = []
+                img_idx = 0
                 for shape in slide.shapes:
-                    if shape.has_text_frame:
+                    if getattr(shape, "has_text_frame", False):
                         for paragraph in shape.text_frame.paragraphs:
                             if paragraph.text.strip():
                                 slide_texts.append(paragraph.text.strip())
-                    if shape.has_table:
+                    if getattr(shape, "has_table", False):
                         tbl = shape.table
-                        t_rows = []
-                        for row in tbl.rows:
-                            t_rows.append([cell.text.strip() for cell in row.cells])
-                        if t_rows and len(t_rows) > 1:
+                        raw_mat = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+                        cleaned = self._clean_table_matrix(raw_mat)
+                        if cleaned:
+                            headers, rows = cleaned
                             tables.append({
                                 "page": slide_no,
                                 "table_index": len(tables) + 1,
-                                "headers": t_rows[0],
-                                "rows": t_rows[1:]
+                                "headers": headers,
+                                "rows": rows,
+                                "extraction_method": "python-pptx",
+                                "confidence": 0.95,
                             })
+                    if getattr(shape, "shape_type", None) == 13:
+                        try:
+                            img_idx += 1
+                            ext = shape.image.ext or "png"
+                            img_file = images_dir / f"diagram_p{slide_no}_{img_idx}.{ext}"
+                            img_file.write_bytes(shape.image.blob)
+                            extracted_images.append({
+                                "page_number": slide_no,
+                                "image_path": str(img_file),
+                                "filename": img_file.name,
+                                "index": img_idx,
+                            })
+                        except Exception:
+                            pass
 
                 combined = "\n".join(slide_texts)
                 preview_path = images_dir / f"page_{slide_no}.png"
-                self._render_text_to_image(f"Slide {slide_no}\n\n" + combined[:800], preview_path)
-
+                self._render_text_to_image(f"Slide {slide_no}\n\n" + combined[:1400], preview_path)
                 text_pages.append({
                     "page": slide_no,
                     "text": combined,
                     "is_scanned": False,
-                    "preview_path": str(preview_path)
+                    "ocr_engine": "python-pptx",
+                    "word_count": len(combined.split()),
+                    "preview_path": str(preview_path),
                 })
 
             return {
-                "page_count": max(slide_count, 1),
+                "page_count": slide_count,
                 "text_pages": text_pages,
                 "tables": tables,
-                "extracted_images": extracted_images
+                "extracted_images": extracted_images,
             }
         except Exception as e:
             logger.error(f"Error parsing pptx {file_path}: {e}")
             return self._parse_generic_text(file_path, images_dir)
 
     def _parse_tabular(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Parses Excel (.xlsx, .xls) and CSV spreadsheets directly into structured tables and text."""
+        if not HAS_EXCEL_PANDAS:
+            return self._parse_generic_text(file_path, images_dir)
         ext = file_path.suffix.lower()
-        tables = []
-        all_text = []
-
+        tables, text_pages = [], []
         try:
             if ext == ".csv":
-                df = pd.read_csv(str(file_path))
-                headers = list(df.columns.astype(str))
-                rows = df.astype(str).values.tolist()
+                df = pd.read_csv(str(file_path)).fillna("")
+                headers = [str(c) for c in df.columns]
+                rows = [[str(v) for v in r] for r in df.values.tolist()]
                 tables.append({
                     "page": 1,
                     "table_index": 1,
+                    "sheet_name": file_path.stem,
                     "headers": headers,
-                    "rows": rows
+                    "rows": rows,
+                    "extraction_method": "pandas_csv",
+                    "confidence": 0.99,
                 })
-                all_text.append(f"CSV Sheet: {file_path.name}\n" + df.to_string())
+                txt = f"CSV Sheet: {file_path.name}\n" + df.to_string(index=False)
+                prev = images_dir / "page_1.png"
+                self._render_text_to_image(txt[:1600], prev)
+                text_pages.append({
+                    "page": 1,
+                    "text": txt,
+                    "is_scanned": False,
+                    "ocr_engine": "pandas_csv",
+                    "word_count": len(txt.split()),
+                    "preview_path": str(prev),
+                })
             else:
                 excel_file = pd.ExcelFile(str(file_path))
                 for s_idx, sheet_name in enumerate(excel_file.sheet_names):
-                    df = pd.read_excel(excel_file, sheet_name=sheet_name)
-                    headers = list(df.columns.astype(str))
-                    rows = df.astype(str).values.tolist()
+                    df = pd.read_excel(excel_file, sheet_name=sheet_name).fillna("")
+                    headers = [str(c) for c in df.columns]
+                    rows = [[str(v) for v in r] for r in df.values.tolist()]
+                    page_no = s_idx + 1
                     tables.append({
-                        "page": s_idx + 1,
-                        "table_index": s_idx + 1,
+                        "page": page_no,
+                        "table_index": page_no,
                         "sheet_name": sheet_name,
                         "headers": headers,
-                        "rows": rows
+                        "rows": rows,
+                        "extraction_method": "pandas_excel",
+                        "confidence": 0.99,
                     })
-                    all_text.append(f"Sheet: {sheet_name}\n" + df.to_string())
-
-            combined = "\n\n".join(all_text)
-            preview_path = images_dir / "page_1.png"
-            self._render_text_to_image(combined[:1200], preview_path)
-
+                    txt = f"Worksheet: {sheet_name}\n" + df.to_string(index=False)
+                    prev = images_dir / f"page_{page_no}.png"
+                    self._render_text_to_image(txt[:1600], prev)
+                    text_pages.append({
+                        "page": page_no,
+                        "text": txt,
+                        "is_scanned": False,
+                        "ocr_engine": "pandas_excel",
+                        "word_count": len(txt.split()),
+                        "preview_path": str(prev),
+                    })
             return {
-                "page_count": len(tables),
-                "text_pages": [{
-                    "page": 1,
-                    "text": combined,
-                    "is_scanned": False,
-                    "preview_path": str(preview_path)
-                }],
+                "page_count": max(len(text_pages), 1),
+                "text_pages": text_pages,
                 "tables": tables,
-                "extracted_images": []
+                "extracted_images": [],
             }
         except Exception as e:
             logger.error(f"Error parsing tabular file {file_path}: {e}")
             return self._parse_generic_text(file_path, images_dir)
 
     def _parse_image(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Parses standalone image files (diagrams, photos, scanned pages)."""
-        preview_path = images_dir / f"page_1{file_path.suffix}"
-        with open(file_path, "rb") as rf, open(preview_path, "wb") as wf:
-            wf.write(rf.read())
+        import cv2
+        import numpy as np
+        from PIL import ImageSequence
 
-        ocr_text = ""
-        if HAS_PYTESSERACT:
-            try:
-                pil_img = Image.open(str(file_path))
-                ocr_text = pytesseract.image_to_string(pil_img)
-            except Exception as e:
-                logger.debug(f"OCR error on image {file_path}: {e}")
+        text_pages: List[Dict[str, Any]] = []
+        tables: List[Dict[str, Any]] = []
+        extracted_images: List[Dict[str, Any]] = []
+        failed_pages: List[Dict[str, Any]] = []
 
-        return {
-            "page_count": 1,
-            "text_pages": [{
-                "page": 1,
+        # Supports single images (PNG/JPG/BMP/WEBP) AND multi-frame TIFFs cleanly
+        frames_rgb: List[Image.Image] = []
+        try:
+            with Image.open(str(file_path)) as pil_im:
+                for idx, frame in enumerate(ImageSequence.Iterator(pil_im)):
+                    if idx >= 50:
+                        break
+                    frames_rgb.append(frame.convert("RGB"))
+        except Exception as img_exc:
+            failed_pages.append({"page": 1, "error": f"Image unreadable or corrupted: {img_exc}"})
+            return {
+                "page_count": 1,
+                "text_pages": [{
+                    "page": 1,
+                    "text": "",
+                    "is_scanned": True,
+                    "ocr_engine": "failed",
+                    "word_count": 0,
+                    "preview_path": "",
+                    "error": str(img_exc),
+                }],
+                "tables": [],
+                "extracted_images": [],
+                "failed_pages": failed_pages,
+            }
+
+        for page_no, pil_frame in enumerate(frames_rgb or [], start=1):
+            preview_path = images_dir / f"page_{page_no}.png"
+            diag_path = images_dir / f"diagram_p{page_no}_1.png"
+            pil_frame.save(str(preview_path), format="PNG")
+
+            img_cv = cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR)
+            proc_img = self.ocr.preprocess_image(img_cv, deskew=True)
+            ocr_res = self.ocr.extract_text_and_boxes(proc_img, preprocess=True, deskew=False)
+            cv2.imwrite(str(diag_path), proc_img)
+
+            ocr_text = ocr_res.get("text", "")
+            boxes = ocr_res.get("boxes", [])
+            if not ocr_text.strip():
+                failed_pages.append({"page": page_no, "error": "No readable text detected in image frame"})
+
+            if boxes:
+                rebuilt_tbl = self.ocr.reconstruct_table_from_boxes(boxes, min_rows=2, min_cols=2)
+                if rebuilt_tbl:
+                    tables.append({
+                        "page": page_no,
+                        "table_index": len(tables) + 1,
+                        "headers": rebuilt_tbl["headers"],
+                        "rows": rebuilt_tbl["rows"],
+                        "extraction_method": f"ocr_{ocr_res.get('engine', 'rapidocr')}",
+                        "confidence": 0.87,
+                    })
+
+            text_pages.append({
+                "page": page_no,
                 "text": ocr_text,
                 "is_scanned": True,
-                "preview_path": str(preview_path)
-            }],
-            "tables": [],
-            "extracted_images": [{
-                "page_number": 1,
-                "image_path": str(file_path),
-                "index": 1
-            }]
+                "ocr_engine": ocr_res.get("engine", "ocr"),
+                "word_count": len(ocr_text.split()),
+                "preview_path": str(preview_path),
+                "avg_confidence": ocr_res.get("avg_confidence", 0.0),
+                "rotation_applied": ocr_res.get("rotation_applied", 0),
+            })
+            extracted_images.append({
+                "page_number": page_no,
+                "image_path": str(diag_path),
+                "filename": diag_path.name,
+                "index": 1,
+            })
+
+        return {
+            "page_count": max(len(text_pages), 1),
+            "text_pages": text_pages,
+            "tables": tables,
+            "extracted_images": extracted_images,
+            "failed_pages": failed_pages,
         }
 
     def _parse_generic_text(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        """Fallback text parser."""
         try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+            content = file_path.read_text(encoding="utf-8", errors="replace")
         except Exception:
-            content = f"Binary file: {file_path.name}"
-
+            content = f"Binary document: {file_path.name}"
         preview_path = images_dir / "page_1.png"
-        self._render_text_to_image(content[:1000], preview_path)
-
+        self._render_text_to_image(content[:1500], preview_path)
         return {
             "page_count": 1,
             "text_pages": [{
                 "page": 1,
                 "text": content,
                 "is_scanned": False,
-                "preview_path": str(preview_path)
+                "ocr_engine": "text",
+                "word_count": len(content.split()),
+                "preview_path": str(preview_path),
             }],
             "tables": [],
-            "extracted_images": []
+            "extracted_images": [],
         }
 
-    def _render_text_to_image(self, text: str, output_path: Path):
-        """Creates a readable thumbnail canvas of text content."""
-        from PIL import ImageDraw
-        img = Image.new("RGB", (800, 1000), color="#F8FAFC")
+    @staticmethod
+    def _render_text_to_image(text: str, output_path: Path):
+        img = Image.new("RGB", (850, 1100), color="#F8FAFC")
         draw = ImageDraw.Draw(img)
-
-        draw.rectangle([20, 20, 780, 980], outline="#E2E8F0", fill="#FFFFFF")
-        lines = text.split("\n")
-        y = 50
-        for l in lines[:35]:
-            clean_l = l[:85]
-            draw.text((40, y), clean_l, fill="#1E293B")
+        draw.rectangle([20, 20, 830, 1080], outline="#CBD5E1", fill="#FFFFFF")
+        y = 45
+        for line in text.split("\n")[:40]:
+            draw.text((40, y), line[:96], fill="#0F172A")
             y += 24
-
         output_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(str(output_path))

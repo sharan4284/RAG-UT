@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: excelflow-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/ready
+    disk:
+      name: excelflow-storage
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite+aiosqlite:////data/app.db
+      - key: UPLOAD_DIR
+        value: /data/uploads
+      - key: OUTPUT_DIR
+        value: /data/outputs
+      - key: CHROMA_DIR
+        value: /data/chroma_db
+      - key: EXCELFLOW_SECRET_KEY
+        generateValue: true
+      - key: ALLOWED_ORIGIN_REGEX
+        value: ^https://[a-zA-Z0-9-]+\.vercel\.app$
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
