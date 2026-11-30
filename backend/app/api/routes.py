@@ -73,6 +73,7 @@ from app.models.schemas import (
     MessageResponse,
     RagQueryRequest,
     ExcelConnectRequest,
+    ExcelAutoConnectRequest,
     ExcelCreateWorkbookRequest,
     ExcelCreateWorksheetRequest,
     ExcelSuggestMappingRequest,
@@ -317,11 +318,14 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
         )
     ).scalar_one()
 
+    open_wbs = excel_env.get("open_workbooks", []) or []
     return {
         "excel_installed": excel_env["excel_installed"],
+        "execution_mode": excel_env.get("execution_mode", "local_interactive_session"),
         "agent_online": bool(excel_env.get("agent_online")),
         "agent_device": excel_env.get("device_name"),
         "excel_open_count": excel_env["open_workbooks_count"],
+        "detected_open_workbook": (open_wbs[0] if (open_wbs and not user_cfg.excel_disconnected) else None),
         "workbook_connected": wb_exists,
         "excel_disconnected": bool(user_cfg.excel_disconnected),
         "pending_updates_count": pending_count,
@@ -1524,6 +1528,94 @@ async def connect_excel_workbook(
         return info
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/excel/auto-connect")
+async def auto_connect_excel_workbook(
+    req: Optional[ExcelAutoConnectRequest] = None,
+    request: Request = None,
+    response: Response = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Auto-connects any open Microsoft Excel workbook or provisions ExcelFlow_Auto_Output.xlsx."""
+    sid = get_session_id(request, response)
+    open_in_desktop = bool(req.open_in_desktop) if req else False
+    approved = await _approved_paths_for_session(db, sid)
+
+    env = await excel_dispatch(
+        sid,
+        "detect_excel",
+        {"refresh": True},
+        ExcelAutomationEngine.detect_excel_installation,
+        True,
+    )
+    open_books = env.get("open_workbooks") or []
+    target_sheet = None
+    if open_books and open_books[0].get("file_path"):
+        target_path = open_books[0]["file_path"]
+        target_sheet = open_books[0].get("active_sheet")
+    else:
+        target_path = str((settings.output_path / "ExcelFlow_Auto_Output.xlsx").resolve())
+
+    approved_all = list(set(approved + [target_path]))
+    try:
+        try:
+            info = await excel_dispatch(
+                sid,
+                "inspect",
+                {"file_path": target_path, "approved_paths": approved_all},
+                ExcelAutomationEngine.inspect_workbook,
+                target_path,
+                approved_all,
+            )
+        except FileNotFoundError:
+            info = await excel_dispatch(
+                sid,
+                "create_workbook",
+                {
+                    "file_path": target_path,
+                    "worksheet_name": target_sheet or "Extracted_Data",
+                    "headers": None,
+                    "approved_paths": approved_all,
+                },
+                ExcelAutomationEngine.create_new_workbook,
+                target_path,
+                target_sheet or "Extracted_Data",
+                None,
+                approved_all,
+            )
+
+        conn = await _upsert_workbook_connection(
+            db, sid, info, worksheet_name=target_sheet, operating_mode="auto"
+        )
+        await capture_workbook_snapshot(db, sid, conn, approved_all, commit=False)
+        replayed = await _flush_pending_excel_updates(db, sid, conn.file_path, conn.default_worksheet)
+
+        opened_in_desktop = False
+        if open_in_desktop:
+            try:
+                await excel_dispatch(
+                    sid,
+                    "open_desktop",
+                    {"file_path": conn.file_path, "approved_paths": approved_all},
+                    ExcelAutomationEngine.open_workbook_in_desktop_excel,
+                    conn.file_path,
+                    approved_all,
+                )
+                opened_in_desktop = True
+            except Exception as exc:
+                logger.debug(f"Auto-connect open desktop note: {exc}")
+
+        info["connection_id"] = conn.id
+        info["active_worksheet"] = conn.default_worksheet
+        info["pending_replayed"] = replayed
+        info["opened_in_desktop"] = opened_in_desktop
+        info["auto_connected"] = True
+        return info
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:

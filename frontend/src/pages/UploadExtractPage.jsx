@@ -5,8 +5,9 @@ import {
   Clock, Trash2, RefreshCw
 } from 'lucide-react';
 import {
-  uploadFiles, listDocuments, deleteDocument, processDocument, openWorkbookInDesktop,
-  getDashboardSummary, getProcessingStatus, getWebSocketProcessingUrl, getExcelDownloadUrl, formatApiError
+  uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
+  openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
+  getProcessingStatus, getWebSocketProcessingUrl, getExcelDownloadUrl, formatApiError
 } from '../services/api';
 
 export default function UploadExtractPage() {
@@ -15,22 +16,73 @@ export default function UploadExtractPage() {
   const [dash, setDash] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [syncingDocId, setSyncingDocId] = useState(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [pdfPassword, setPdfPassword] = useState('');
   const [showPwdPrompt, setShowPwdPrompt] = useState(false);
   const [activeDocId, setActiveDocId] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
   const [error, setError] = useState(null);
+  const [successNote, setSuccessNote] = useState(null);
   const fileInputRef = useRef(null);
   const wsRef = useRef(null);
+  const autoTriedRef = useRef(false);
 
   const loadWorkspace = async () => {
     try {
-      const [docs, d] = await Promise.all([listDocuments(), getDashboardSummary()]);
+      const [docs, d0] = await Promise.all([listDocuments(), getDashboardSummary()]);
+      let d = d0;
+      if (
+        !d.workbook_connected &&
+        !d.excel_disconnected &&
+        (d.detected_open_workbook || d.excel_installed || d.agent_online) &&
+        !autoTriedRef.current
+      ) {
+        autoTriedRef.current = true;
+        try {
+          await autoConnectExcel(false);
+          d = await getDashboardSummary();
+        } catch {
+          // Allow manual auto-connect fallback
+        }
+      }
       setDocuments(docs);
       setDash(d);
     } catch (err) {
       setError(formatApiError(err));
+    }
+  };
+
+  const handleAutoConnectAndLaunch = async () => {
+    try {
+      setConnecting(true);
+      setError(null);
+      const res = await autoConnectExcel(true);
+      setSuccessNote(`Connected "${res.workbook_name}" (sheet "${res.active_worksheet}") and ready for automatic Excel sync.`);
+      await loadWorkspace();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleSyncDocNow = async (docId) => {
+    try {
+      setSyncingDocId(docId);
+      setError(null);
+      setSuccessNote(null);
+      if (!dash?.workbook_connected) {
+        await autoConnectExcel(false);
+      }
+      const res = await updateExcelWorkbook({ document_id: docId, include_unapproved: true });
+      setSuccessNote(`Synced Doc #${docId} -> "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated, ${res.verification_details || 'Verified'}).`);
+      await loadWorkspace();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setSyncingDocId(null);
     }
   };
 
@@ -187,7 +239,7 @@ export default function UploadExtractPage() {
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {dash?.workbook_connected && (
+          {dash?.workbook_connected ? (
             <>
               <button
                 className="btn btn-secondary btn-sm"
@@ -204,6 +256,14 @@ export default function UploadExtractPage() {
                 Download Excel
               </a>
             </>
+          ) : (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={handleAutoConnectAndLaunch}
+              disabled={connecting}
+            >
+              {connecting ? 'Connecting...' : 'Auto-Connect & Launch Excel'}
+            </button>
           )}
           <Link to="/excel" className="btn btn-secondary btn-sm">
             {dash?.workbook_connected ? 'Change Workbook' : 'Select Workbook'}
@@ -211,7 +271,18 @@ export default function UploadExtractPage() {
         </div>
       </div>
 
+      {successNote && <div className="alerts alert-success">{successNote}</div>}
       {error && <div className="alerts alert-danger">{error}</div>}
+
+      {/* Compact How-To-Use Automation Guide */}
+      <div className="card" style={{ marginBottom: 14, padding: '12px 16px' }}>
+        <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+          <strong style={{ color: 'var(--text-primary)' }}>How Automation Works:</strong>{' '}
+          1. Keep an Excel workbook open (auto-detected) or click <strong>Auto-Connect & Launch Excel</strong> above.{' '}
+          2. Drop PDFs or images below and click <strong>EXTRACT AND UPDATE EXCEL</strong> — ExcelFlow runs OCR, table/vision extraction, and ChromaDB RAG indexing, then automatically inserts & verifies rows inside Microsoft Excel.{' '}
+          3. Running locally on Windows uses direct COM automatically (no Paired Agent required).
+        </div>
+      </div>
 
       {/* Drag & Drop Upload Box */}
       <div className="card" style={{ marginBottom: 18 }}>
@@ -395,7 +466,15 @@ export default function UploadExtractPage() {
                     <td><span className={`badge badge-${d.status}`}>{d.status}</span></td>
                     <td><span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span></td>
                     <td>
-                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-primary btn-sm"
+                          onClick={() => handleSyncDocNow(d.id)}
+                          disabled={syncingDocId === d.id}
+                          title="Sync extracted rows straight into Microsoft Excel"
+                        >
+                          {syncingDocId === d.id ? 'Syncing...' : 'Sync Excel'}
+                        </button>
                         <button className="btn btn-secondary btn-sm" onClick={() => setActiveDocId(d.id)}>Track</button>
                         <Link to={`/extracted-data?id=${d.id}`} className="btn btn-secondary btn-sm">Data</Link>
                         <button className="btn btn-secondary btn-sm" onClick={() => handleReprocess(d.id)} title="Re-run Extract & Update Excel">

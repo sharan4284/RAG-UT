@@ -1,20 +1,41 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  CheckCircle2, AlertCircle, UploadCloud, FileSpreadsheet, ArrowRight, RefreshCw
+  CheckCircle2, AlertCircle, UploadCloud, FileSpreadsheet, ArrowRight, RefreshCw,
+  Play, Laptop, BookOpen
 } from 'lucide-react';
-import { getDashboardSummary, openWorkbookInDesktop, getExcelDownloadUrl, formatApiError } from '../services/api';
+import {
+  getDashboardSummary, autoConnectExcel, openWorkbookInDesktop,
+  getExcelDownloadUrl, formatApiError
+} from '../services/api';
 
 export default function DashboardPage() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(null);
+  const autoTriedRef = useRef(false);
 
   const loadDashboard = async () => {
     try {
       setLoading(true);
       setError(null);
-      setData(await getDashboardSummary());
+      let d = await getDashboardSummary();
+      if (
+        !d.workbook_connected &&
+        !d.excel_disconnected &&
+        (d.detected_open_workbook || d.excel_installed || d.agent_online) &&
+        !autoTriedRef.current
+      ) {
+        autoTriedRef.current = true;
+        try {
+          await autoConnectExcel(false);
+          d = await getDashboardSummary();
+        } catch {
+          // Leave user able to trigger manual connect if auto-attach fails
+        }
+      }
+      setData(d);
     } catch (err) {
       setError(formatApiError(err));
     } finally {
@@ -28,10 +49,24 @@ export default function DashboardPage() {
     return () => clearInterval(timer);
   }, []);
 
+  const handleAutoConnectAndLaunch = async () => {
+    try {
+      setConnecting(true);
+      setError(null);
+      await autoConnectExcel(true);
+      await loadDashboard();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
   const handleOpenExcel = async () => {
     if (!data?.workbook_path) return;
     try {
       await openWorkbookInDesktop(data.workbook_path);
+      await loadDashboard();
     } catch (err) {
       setError(formatApiError(err));
     }
@@ -86,7 +121,7 @@ export default function DashboardPage() {
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {data?.workbook_connected && (
+            {data?.workbook_connected ? (
               <>
                 <button className="btn btn-primary btn-sm" onClick={handleOpenExcel}>
                   Open Workbook in Excel
@@ -100,6 +135,10 @@ export default function DashboardPage() {
                   Download Excel
                 </a>
               </>
+            ) : (
+              <button className="btn btn-primary btn-sm" onClick={handleAutoConnectAndLaunch} disabled={connecting}>
+                <Play size={14} /> {connecting ? 'Connecting Excel...' : 'Auto-Connect & Open Excel'}
+              </button>
             )}
             <Link to="/excel" className="btn btn-secondary btn-sm">
               Manage Workbook <ArrowRight size={14} />
@@ -112,6 +151,53 @@ export default function DashboardPage() {
             <Link to="/excel" className="btn btn-secondary btn-sm">Reconnect & Flush Queue</Link>
           </div>
         )}
+      </div>
+
+      {/* How to Use ExcelFlow & Paired Windows Excel Agent Guide */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+          <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
+            <BookOpen size={17} color="var(--primary)" /> How to Use ExcelFlow & Automated Sync
+          </div>
+          <span className={`badge ${data?.agent_online || data?.excel_installed ? 'badge-success' : 'badge-neutral'}`}>
+            <Laptop size={12} />{' '}
+            {data?.agent_online
+              ? `Paired Windows Agent Online (${data.agent_device || 'Remote PC'})`
+              : data?.excel_installed
+              ? 'Local Windows COM Active — Agent Pairing Not Required Locally'
+              : 'Cloud Server — Pair Windows Excel Agent in Excel Connection'}
+          </span>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginBottom: 12 }}>
+          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>1. Connect Microsoft Excel</div>
+            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+              Open any workbook in Excel Desktop (ExcelFlow auto-connects it) or click <strong>Auto-Connect & Open Excel</strong> above to create and launch <code>ExcelFlow_Auto_Output.xlsx</code>.
+            </p>
+          </div>
+          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>2. Upload PDF or Image</div>
+            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+              Drop PDFs (digital, scanned, or password-protected) or JPG/PNG/TIFF files on <strong>Upload & Extract</strong> and click <strong>EXTRACT AND UPDATE EXCEL</strong>.
+            </p>
+          </div>
+          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>3. Automatic Excel & RAG Sync</div>
+            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+              ExcelFlow indexes chunks into ChromaDB, maps columns automatically, inserts & saves rows in Microsoft Excel, verifies cells, and lets you <strong>Download</strong> or pull manual Excel edits anytime.
+            </p>
+          </div>
+        </div>
+
+        <div style={{ padding: '10px 14px', borderRadius: 10, background: 'rgba(37, 99, 235, 0.06)', border: '1px solid rgba(37, 99, 235, 0.2)', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+          <strong>What is the Paired Windows Excel Agent?</strong>{' '}
+          {data?.excel_installed && !data?.agent_online ? (
+            <>Because you are running ExcelFlow directly on Windows, your local backend controls Microsoft Excel Desktop directly via COM — <strong>you do NOT need to pair the agent here</strong>. The Paired Windows Agent (<code>ExcelFlow_Windows_Agent.zip</code> in <em>Excel Connection</em>) is only needed when opening a cloud-hosted Vercel link so the cloud app can talk back to Microsoft Excel on your PC over encrypted WebSocket.</>
+          ) : (
+            <>Cloud hosts cannot reach Microsoft Excel installed on your computer. Download <code>ExcelFlow_Windows_Agent.zip</code> on <em>Excel Connection</em>, generate a 10-minute pairing code, and run it on your Windows PC so it bridges your local Microsoft Excel Desktop to the cloud over outbound WebSocket (<code>/api/agent/ws</code>).</>
+          )}
+        </div>
       </div>
 
       {/* Real Persistent KPIs */}

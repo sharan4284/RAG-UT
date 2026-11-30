@@ -30,6 +30,21 @@ export function clearAuthTokens() {
   } catch {}
 }
 
+const WORKSPACE_SID_KEY = 'excelflow_ws_sid';
+
+export function getWorkspaceSessionHeader() {
+  try {
+    let sid = window.localStorage.getItem(WORKSPACE_SID_KEY);
+    if (!sid || sid.length < 8) {
+      sid = `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+      window.localStorage.setItem(WORKSPACE_SID_KEY, sid);
+    }
+    return sid;
+  } catch {
+    return '';
+  }
+}
+
 const api = axios.create({
   baseURL: API_BASE,
   timeout: 120000,
@@ -40,6 +55,9 @@ api.interceptors.request.use((config) => {
   const tok = getStoredToken();
   if (tok && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${tok}`;
+  } else if (!config.headers['X-Workspace-Session']) {
+    const wsid = getWorkspaceSessionHeader();
+    if (wsid) config.headers['X-Workspace-Session'] = wsid;
   }
   return config;
 });
@@ -181,6 +199,8 @@ export const browseExcelFilesystem = async (dirPath = null) =>
 export const browseExcelDialog = async () => (await api.post('/excel/browse-dialog')).data;
 
 export const connectExcelWorkbook = async (payload) => (await api.post('/excel/connect', payload)).data;
+export const autoConnectExcel = async (openInDesktop = false) =>
+  (await api.post('/excel/auto-connect', { open_in_desktop: openInDesktop })).data;
 export const createExcelWorkbook = async (payload) => (await api.post('/excel/create-workbook', payload)).data;
 export const createExcelWorksheet = async (payload) => (await api.post('/excel/create-worksheet', payload)).data;
 export const openWorkbookInDesktop = async (filePath) => (await api.post('/excel/open-desktop', { file_path: filePath })).data;

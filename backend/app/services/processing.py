@@ -609,7 +609,22 @@ class DocumentProcessor:
             # Zero-config automation when user has NOT explicitly disconnected and NO workbook is set yet
             auto_provisioned = False
             if eff_mode == "auto" and not dest_path and not excel_explicit_disconnected:
+                target_auto_sheet = "Extracted_Data"
                 auto_wb = (get_settings().output_path / "ExcelFlow_Auto_Output.xlsx").resolve()
+                try:
+                    live_env = await excel_dispatch(
+                        sid_scope,
+                        "detect_excel",
+                        {"refresh": True},
+                        ExcelAutomationEngine.detect_excel_installation,
+                        True,
+                    )
+                    open_wbs = live_env.get("open_workbooks") or []
+                    if open_wbs and open_wbs[0].get("file_path"):
+                        auto_wb = Path(open_wbs[0]["file_path"])
+                        target_auto_sheet = open_wbs[0].get("active_sheet") or target_auto_sheet
+                except Exception:
+                    pass
                 try:
                     info = await excel_dispatch(
                         sid_scope,
@@ -625,13 +640,13 @@ class DocumentProcessor:
                         "create_workbook",
                         {
                             "file_path": str(auto_wb),
-                            "worksheet_name": "Extracted_Data",
+                            "worksheet_name": target_auto_sheet,
                             "headers": None,
                             "approved_paths": [str(auto_wb)],
                         },
                         ExcelAutomationEngine.create_new_workbook,
                         str(auto_wb),
-                        "Extracted_Data",
+                        target_auto_sheet,
                         None,
                         [str(auto_wb)],
                     )
@@ -639,11 +654,16 @@ class DocumentProcessor:
                 all_approved_paths.append(dest_path)
                 auto_provisioned = True
                 if active_conn is None:
+                    chosen_auto_tab = (
+                        target_auto_sheet
+                        if (target_auto_sheet and any(s.get("sheet_name") == target_auto_sheet for s in info.get("sheets", [])))
+                        else (info["sheets"][0]["sheet_name"] if info.get("sheets") else "Extracted_Data")
+                    )
                     active_conn = ExcelWorkbookConnection(
                         session_id=sid_scope,
                         workbook_name=info["workbook_name"],
                         file_path=dest_path,
-                        default_worksheet=info["sheets"][0]["sheet_name"] if info.get("sheets") else "Extracted_Data",
+                        default_worksheet=chosen_auto_tab,
                         operating_mode="auto",
                         separate_worksheet_per_doc=False,
                         duplicate_handling=dup_mode,

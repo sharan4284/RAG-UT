@@ -184,6 +184,10 @@ class ExcelConnectRequest(BaseModel):
     create_missing_columns: bool = True
 
 
+class ExcelAutoConnectRequest(BaseModel):
+    open_in_desktop: bool = False
+
+
 class ExcelCreateWorkbookRequest(BaseModel):
     file_path: str
     worksheet_name: str = "Extracted_Data"
