@@ -13,14 +13,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+WORKDIR /app/backend
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/requirements.txt
+COPY backend/requirements.txt /app/backend/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/backend/requirements.txt
 
-COPY . /app
+COPY backend /app/backend
+COPY windows_excel_agent /app/windows_excel_agent
 
-RUN mkdir -p /app/uploads /app/outputs /app/chroma_db
+RUN mkdir -p /app/backend/uploads /app/backend/outputs /app/backend/chroma_db
 
 EXPOSE 8000
 

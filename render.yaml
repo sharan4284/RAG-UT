@@ -3,7 +3,7 @@ services:
     name: excelflow-backend
     runtime: docker
     dockerfilePath: ./backend/Dockerfile
-    dockerContext: ./backend
+    dockerContext: .
     healthCheckPath: /api/ready
     disk:
       name: excelflow-storage
