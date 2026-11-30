@@ -49,3 +49,4 @@ windows_excel_agent/build/
 windows_excel_agent/*.spec
 .excel_backups/
 *.xlsx.bak
+.vercel/
