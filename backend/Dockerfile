@@ -16,12 +16,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app/backend
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir -r /app/backend/requirements.txt
 
 COPY backend /app/backend
 COPY windows_excel_agent /app/windows_excel_agent
 
-RUN mkdir -p /app/backend/uploads /app/backend/outputs /app/backend/chroma_db
+RUN mkdir -p /app/backend/uploads /app/backend/outputs /app/backend/chroma_db \
+    /tmp/excelflow_data/uploads /tmp/excelflow_data/outputs /tmp/excelflow_data/chroma_db
 
 EXPOSE 8000
 

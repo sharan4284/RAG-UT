@@ -2,22 +2,19 @@ services:
   - type: web
     name: excelflow-backend
     runtime: docker
+    plan: free
     dockerfilePath: ./backend/Dockerfile
     dockerContext: .
     healthCheckPath: /api/ready
-    disk:
-      name: excelflow-storage
-      mountPath: /data
-      sizeGB: 10
     envVars:
       - key: DATABASE_URL
-        value: sqlite+aiosqlite:////data/app.db
+        value: sqlite+aiosqlite:////tmp/excelflow_data/app.db
       - key: UPLOAD_DIR
-        value: /data/uploads
+        value: /tmp/excelflow_data/uploads
       - key: OUTPUT_DIR
-        value: /data/outputs
+        value: /tmp/excelflow_data/outputs
       - key: CHROMA_DIR
-        value: /data/chroma_db
+        value: /tmp/excelflow_data/chroma_db
       - key: EXCELFLOW_SECRET_KEY
         generateValue: true
       - key: ALLOWED_ORIGIN_REGEX
