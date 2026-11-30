@@ -45,7 +45,18 @@ api.interceptors.request.use((config) => {
 });
 
 api.interceptors.response.use(
-  (resp) => resp,
+  (resp) => {
+    if (
+      typeof resp.data === 'string' &&
+      resp.config?.responseType !== 'blob' &&
+      resp.data.trim().startsWith('<')
+    ) {
+      return Promise.reject(
+        new Error('Backend API URL is not connected. Set VITE_API_URL in Vercel Environment Variables or run locally.')
+      );
+    }
+    return resp;
+  },
   async (err) => {
     const orig = err.config;
     if (err.response?.status === 401 && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
