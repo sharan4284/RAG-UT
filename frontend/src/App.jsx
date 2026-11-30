@@ -7,6 +7,8 @@ import {
   Table2,
   Cpu,
   FileSpreadsheet,
+  Sheet,
+  Download,
   History,
   Settings,
   Menu,
@@ -22,17 +24,21 @@ import UploadExtractPage from './pages/UploadExtractPage';
 import LiveProcessingPage from './pages/LiveProcessingPage';
 import ExtractionResultsPage from './pages/ExtractionResultsPage';
 import RagProcessingPage from './pages/RagProcessingPage';
+import ExcelPreviewPage from './pages/ExcelPreviewPage';
 import ExcelConnectionPage from './pages/ExcelConnectionPage';
+import DownloadCenterPage from './pages/DownloadCenterPage';
 import HistoryPage from './pages/HistoryPage';
 import SettingsPage from './pages/SettingsPage';
 
 const NAV_ITEMS = [
   { path: '/', label: 'Overview', icon: LayoutDashboard },
-  { path: '/upload', label: 'Upload & Extract', icon: UploadCloud },
-  { path: '/processing', label: 'Live Processing', icon: Activity },
-  { path: '/extracted-data', label: 'Extracted Data', icon: Table2 },
-  { path: '/rag', label: 'RAG Intelligence', icon: Cpu },
-  { path: '/excel', label: 'Excel Connection', icon: FileSpreadsheet },
+  { path: '/upload', label: 'Document Upload', icon: UploadCloud },
+  { path: '/processing', label: 'Document Processing', icon: Activity },
+  { path: '/rag', label: 'RAG Search', icon: Cpu },
+  { path: '/extracted-data', label: 'Extracted Information', icon: Table2 },
+  { path: '/excel-preview', label: 'Excel Preview', icon: Sheet },
+  { path: '/excel', label: 'Excel Automation', icon: FileSpreadsheet },
+  { path: '/downloads', label: 'Download Center', icon: Download },
   { path: '/history', label: 'Processing History', icon: History },
   { path: '/settings', label: 'Settings', icon: Settings },
 ];
@@ -233,7 +239,9 @@ export default function App() {
             <Route path="/processing" element={<LiveProcessingPage />} />
             <Route path="/extracted-data" element={<ExtractionResultsPage />} />
             <Route path="/rag" element={<RagProcessingPage />} />
+            <Route path="/excel-preview" element={<ExcelPreviewPage />} />
             <Route path="/excel" element={<ExcelConnectionPage />} />
+            <Route path="/downloads" element={<DownloadCenterPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>

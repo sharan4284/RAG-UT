@@ -1088,6 +1088,202 @@ class ExcelFlowE2ETests(unittest.TestCase):
             self.assertEqual(insp.status_code, 200)
             self.assertEqual(insp.json()["workbook_name"], "Signal_Master.xlsx")
 
+    def test_09_multiformat_docx_doc_xlsx_csv_txt_preview_export_and_health(self):
+        """
+        Tests root /health, multi-format ingestion (DOCX, DOC, XLSX, CSV, TXT) + special characters,
+        custom target_fields extraction, /api/excel/preview, /api/excel/export-csv, selected-record
+        exports, complete multi-document dataset export, and /api/excel/update-bytes preservation.
+        """
+        import docx as python_docx
+
+        headers = {"X-Workspace-Session": "sess-multiformat-09"}
+
+        # 1. Build DOCX with paragraph + table + special chars
+        docx_path = self.tmp_path / "engineering_spec.docx"
+        d_obj = python_docx.Document()
+        d_obj.add_heading("Substation Transformer BOM", level=1)
+        d_obj.add_paragraph("Vendor: Müller Power GmbH\nOrder Reference: ORD-9042\nTotal Budget: €14,500.75")
+        t_obj = d_obj.add_table(rows=3, cols=4)
+        docx_rows = [
+            ["Component ID", "Description", "Quantity", "Unit Price"],
+            ["TR-100", "25kVA Step-Down Coil (€)", "2", "4500.25"],
+            ["CB-205", "Vacuum Breaker Relay", "4", "1375.00"],
+        ]
+        for r_i, row_vals in enumerate(docx_rows):
+            for c_i, val in enumerate(row_vals):
+                t_obj.cell(r_i, c_i).text = val
+        d_obj.save(str(docx_path))
+
+        # 2. Build RTF-wrapped legacy .doc
+        doc_legacy_path = self.tmp_path / "legacy_memo.doc"
+        doc_legacy_path.write_text(
+            r"{\rtf1\ansi {\pard Equipment Code: EQ-778\par Station: North Depot\par Status: Active\par}}",
+            encoding="utf-8",
+        )
+
+        # 3. Build XLSX upload source with multiple sheets
+        xlsx_src_path = self.tmp_path / "vendor_rates.xlsx"
+        src_wb = openpyxl.Workbook()
+        ws1 = src_wb.active
+        ws1.title = "Parts"
+        ws1.append(["Part SKU", "Item Name", "Cost"])
+        ws1.append(["SKU-410", "Insulator Ceramic — Type A", 85.5])
+        ws2 = src_wb.create_sheet("Metadata")
+        ws2.append(["Key", "Value"])
+        ws2.append(["Region", "Zürich Grid"])
+        src_wb.save(str(xlsx_src_path))
+        src_wb.close()
+
+        # 4. Build CSV with UTF-8 BOM & special currency characters
+        csv_path = self.tmp_path / "payments.csv"
+        csv_path.write_text(
+            "Transaction ID,Description,Amount,Currency\n"
+            "TXN-301,Cable Harness — Sürich,1299.95,€\n"
+            "TXN-302,Relay Bracket \"Heavy\",450.00,£\n",
+            encoding="utf-8-sig",
+        )
+
+        # 5. Build TXT with pipe table
+        txt_path = self.tmp_path / "field_notes.txt"
+        txt_path.write_text(
+            "Site Inspection Notes\n"
+            "| Asset ID | Reading | Unit |\n"
+            "| SENS-01 | 23.4 | kV |\n"
+            "| SENS-02 | 60.0 | Hz |\n",
+            encoding="utf-8",
+        )
+
+        # 6. Pre-create existing user workbook for update-bytes local FS preservation test
+        existing_user_wb = self.tmp_path / "Existing_User_Template.xlsx"
+        ewb = openpyxl.Workbook()
+        ews = ewb.active
+        ews.title = "Keep_Original"
+        ews.append(["KeepCol", "KeepVal"])
+        ews.append(["FormulaCheck", "=10+20"])
+        ewb.save(str(existing_user_wb))
+        ewb.close()
+
+        with TestClient(self.app) as client:
+            # Root /health check
+            h_r = client.get("/health")
+            self.assertEqual(h_r.status_code, 200)
+            self.assertEqual(h_r.json()["status"], "ok")
+            self.assertTrue(h_r.json()["ready"])
+
+            # Invalid extension check
+            with open(docx_path, "rb") as _f:
+                bad_r = client.post(
+                    "/api/upload",
+                    files=[("files", ("malware.exe", b"MZ-bad", "application/octet-stream"))],
+                    headers=headers,
+                )
+            self.assertEqual(bad_r.status_code, 400)
+
+            # Concurrent multi-format batch upload (DOCX + DOC + XLSX + CSV + TXT)
+            up_files = [
+                ("files", ("engineering_spec.docx", docx_path.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+                ("files", ("legacy_memo.doc", doc_legacy_path.read_bytes(), "application/msword")),
+                ("files", ("vendor_rates.xlsx", xlsx_src_path.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                ("files", ("payments.csv", csv_path.read_bytes(), "text/csv")),
+                ("files", ("field_notes.txt", txt_path.read_bytes(), "text/plain")),
+            ]
+            batch_r = client.post(
+                "/api/upload",
+                files=up_files,
+                params={"auto_process": True, "operating_mode": "auto", "target_fields": "Order Reference, Total Budget"},
+                headers=headers,
+            )
+            self.assertEqual(batch_r.status_code, 200, batch_r.text)
+            created_docs = batch_r.json()
+            self.assertEqual(len(created_docs), 5)
+
+            import time
+            deadline = time.time() + 45
+            final_docs = {}
+            while time.time() < deadline:
+                all_done = True
+                for d in created_docs:
+                    det = client.get(f"/api/documents/{d['id']}", headers=headers).json()
+                    final_docs[d["id"]] = det
+                    if det["status"] in ("uploaded", "queued", "processing"):
+                        all_done = False
+                if all_done:
+                    break
+                time.sleep(0.25)
+
+            for doc_id, det in final_docs.items():
+                self.assertEqual(det["status"], "completed", det)
+                self.assertGreater(det["extracted_records_count"], 0, det)
+
+            docx_id = created_docs[0]["id"]
+            docx_recs = client.get(f"/api/documents/{docx_id}/extracted-data", headers=headers).json()
+            rec_flat = " ".join(f"{r['field_name']}:{r['value']}" for r in docx_recs)
+            self.assertIn("ORD-9042", rec_flat)
+            self.assertIn("TR-100", rec_flat)
+
+            # Selected-records export (.xlsx & .csv)
+            pick_ids = ",".join(str(r["id"]) for r in docx_recs[:2])
+            sel_xlsx = client.get(f"/api/documents/{docx_id}/export-excel", params={"record_ids": pick_ids}, headers=headers)
+            self.assertEqual(sel_xlsx.status_code, 200)
+            swb = openpyxl.load_workbook(io.BytesIO(sel_xlsx.content), read_only=True)
+            try:
+                srows = list(swb["Extracted_Data"].iter_rows(values_only=True))
+                self.assertEqual(len(srows), 3)  # Header + 2 selected rows
+            finally:
+                swb.close()
+
+            sel_csv = client.get(f"/api/documents/{docx_id}/export-csv", headers=headers)
+            self.assertEqual(sel_csv.status_code, 200)
+            csv_txt = sel_csv.content.decode("utf-8-sig")
+            self.assertIn("TR-100", csv_txt)
+
+            # Complete multi-document dataset export (.xlsx & .csv)
+            ds_xlsx = client.get("/api/documents/export-dataset", params={"format": "xlsx"}, headers=headers)
+            self.assertEqual(ds_xlsx.status_code, 200)
+            dwb = openpyxl.load_workbook(io.BytesIO(ds_xlsx.content), read_only=True)
+            try:
+                ds_flat = " ".join(
+                    str(c) for s in dwb.sheetnames for r in dwb[s].iter_rows(values_only=True) for c in r if c is not None
+                )
+                self.assertIn("TR-100", ds_flat)
+                self.assertIn("TXN-301", ds_flat)
+                self.assertIn("SENS-01", ds_flat)
+                self.assertIn("SKU-410", ds_flat)
+            finally:
+                dwb.close()
+
+            ds_csv = client.get("/api/documents/export-dataset", params={"format": "csv"}, headers=headers)
+            self.assertEqual(ds_csv.status_code, 200)
+            ds_csv_txt = ds_csv.content.decode("utf-8-sig")
+            self.assertIn("TXN-301", ds_csv_txt)
+
+            # /api/excel/preview and /api/excel/export-csv
+            prev_r = client.get("/api/excel/preview", headers=headers)
+            self.assertEqual(prev_r.status_code, 200, prev_r.text)
+            prev_json = prev_r.json()
+            self.assertGreater(len(prev_json["headers"]), 0)
+            self.assertGreater(prev_json["total_rows"], 0)
+
+            wb_csv = client.get("/api/excel/export-csv", headers=headers)
+            self.assertEqual(wb_csv.status_code, 200)
+            self.assertIn("text/csv", wb_csv.headers["content-type"])
+
+            # /api/excel/update-bytes preserving existing worksheet + formulas
+            upd_bytes_r = client.post(
+                "/api/excel/update-bytes",
+                files={"workbook_file": ("Existing_User_Template.xlsx", existing_user_wb.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"document_id": str(docx_id), "worksheet_name": "Imported_Spec"},
+                headers=headers,
+            )
+            self.assertEqual(upd_bytes_r.status_code, 200, upd_bytes_r.text)
+            mwb = openpyxl.load_workbook(io.BytesIO(upd_bytes_r.content), data_only=False)
+            try:
+                self.assertIn("Keep_Original", mwb.sheetnames)
+                self.assertIn("Imported_Spec", mwb.sheetnames)
+                self.assertEqual(mwb["Keep_Original"]["B2"].value, "=10+20")
+            finally:
+                mwb.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -7,11 +7,15 @@ import {
 import {
   getExcelEnvironment, browseExcelFilesystem, browseExcelDialog, connectExcelWorkbook,
   autoConnectExcel, createExcelWorkbook, createExcelWorksheet, openWorkbookInDesktop,
-  downloadActiveExcel, listConnectedWorkbooks, disconnectWorkbook, disconnectActiveExcel,
-  listPendingExcelUpdates, retryPendingExcelUpdates, listExcelAudits,
-  syncFromWorkbook, listSyncConflicts, resolveSyncConflict,
-  getUserSettings, formatApiError
+  downloadActiveExcel, downloadActiveCsv, listConnectedWorkbooks, disconnectWorkbook,
+  disconnectActiveExcel, listPendingExcelUpdates, retryPendingExcelUpdates, listExcelAudits,
+  syncFromWorkbook, listSyncConflicts, resolveSyncConflict, listDocuments,
+  updateAuthorizedWorkbookBytes, getUserSettings, formatApiError
 } from '../services/api';
+import {
+  isFileSystemAccessSupported, pickAndAuthorizeLocalWorkbook,
+  getSavedWorkbookHandle, clearSavedWorkbookHandle, readFileFromHandle, writeBlobToAuthorizedHandle
+} from '../services/browserExcelHandle';
 
 function parseSheets(sheetsJson) {
   if (!sheetsJson) return [];
@@ -31,6 +35,7 @@ export default function ExcelConnectionPage() {
   const [conflicts, setConflicts] = useState([]);
   const [settings, setSettings] = useState(null);
   const [livePreview, setLivePreview] = useState(null);
+  const [browserHandle, setBrowserHandle] = useState(null);
 
   const [modeTab, setModeTab] = useState('connect'); // connect | new_book | new_sheet
   const [connectPath, setConnectPath] = useState('');
@@ -112,7 +117,56 @@ export default function ExcelConnectionPage() {
 
   useEffect(() => {
     loadAll();
+    getSavedWorkbookHandle().then((h) => h && setBrowserHandle(h)).catch(() => {});
   }, []);
+
+  const handleAuthorizeBrowserFile = async () => {
+    try {
+      setBusy(true);
+      setBanner(null);
+      const handle = await pickAndAuthorizeLocalWorkbook();
+      setBrowserHandle(handle);
+      setBanner({
+        type: 'success',
+        text: `Authorized local Excel file "${handle.name}". Permission is stored in this browser without re-prompting.`,
+      });
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        setBanner({ type: 'danger', text: formatApiError(err) });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncToBrowserHandle = async () => {
+    if (!browserHandle) return;
+    try {
+      setBusy(true);
+      setBanner(null);
+      const docs = await listDocuments();
+      const docIds = docs.filter((d) => d.status === 'completed').map((d) => d.id);
+      if (docIds.length === 0) {
+        setBanner({ type: 'warning', text: 'Upload and process a document first before writing rows.' });
+        return;
+      }
+      const fileObj = await readFileFromHandle(browserHandle);
+      const { blob, stats } = await updateAuthorizedWorkbookBytes(fileObj, {
+        documentIds: docIds,
+        worksheetName: connectSheet || activeWb?.default_worksheet || 'Extracted_Data',
+        duplicateHandling,
+      });
+      await writeBlobToAuthorizedHandle(browserHandle, blob);
+      setBanner({
+        type: 'success',
+        text: `Updated "${browserHandle.name}" cleanly (${stats?.rows_added ?? 0} added, ${stats?.rows_updated ?? 0} updated).`,
+      });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSyncFromWorkbook = async () => {
     try {
@@ -842,6 +896,60 @@ export default function ExcelConnectionPage() {
           </div>
         </div>
       )}
+
+      {/* Browser Local File Access API (Works on Cloud + Localhost Without Repeated Prompts) */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 8 }}>
+          <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
+            <FolderOpen size={17} color="var(--primary)" /> Browser Persistent Local Excel File
+          </div>
+          <span className={`badge ${browserHandle ? 'badge-success' : 'badge-neutral'}`}>
+            {browserHandle
+              ? `Authorized: ${browserHandle.name}`
+              : isFileSystemAccessSupported()
+              ? 'Persistent File Handle Supported'
+              : 'Fallback: Download XLSX / Desktop COM'}
+          </span>
+        </div>
+        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
+          Select an `.xlsx` / `.xlsm` file directly in your browser once. Your authorization handle is remembered in IndexedDB across reloads so you are never asked repeatedly, preserving existing worksheets and formatting.
+        </p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {isFileSystemAccessSupported() && (
+            <>
+              <button className="btn btn-primary btn-sm" onClick={handleAuthorizeBrowserFile} disabled={busy}>
+                <FolderOpen size={14} /> {browserHandle ? 'Switch Authorized Workbook' : 'Select & Authorize Local Excel'}
+              </button>
+              {browserHandle && (
+                <>
+                  <button className="btn btn-secondary btn-sm" onClick={handleSyncToBrowserHandle} disabled={busy}>
+                    <CheckCircle2 size={14} /> Write Extracted Data to "{browserHandle.name}"
+                  </button>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      await clearSavedWorkbookHandle();
+                      setBrowserHandle(null);
+                      setBanner({ type: 'info', text: 'Cleared remembered browser file handle.' });
+                    }}
+                    disabled={busy}
+                  >
+                    Forget File
+                  </button>
+                </>
+              )}
+            </>
+          )}
+          {activeWb && (
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={() => downloadActiveCsv(activeWb.file_path, activeWb.default_worksheet, `${activeWb.workbook_name}.csv`).catch((e) => setBanner({ type: 'danger', text: formatApiError(e) }))}
+            >
+              <Download size={14} /> Download Sheet (.csv)
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* How Excel Automation Works */}
       <div className="card" style={{ marginBottom: 18 }}>

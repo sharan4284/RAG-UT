@@ -76,7 +76,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-ExcelFlow-Sync-Stats"],
 )
 
 output_dir = settings.output_path
@@ -89,6 +89,16 @@ app.mount("/uploads", StaticFiles(directory=str(upload_dir)), name="uploads")
 
 app.include_router(api_router)
 app.include_router(cloud_router)
+
+
+@app.get("/health", tags=["System"])
+async def root_health_check():
+    """Production root health endpoint verifying database and RAG engine readiness."""
+    status_info = await readiness_check()
+    return {
+        **status_info,
+        "status": "ok" if status_info.get("ready") else "degraded",
+    }
 
 
 @app.get("/api/health", response_model=HealthCheck, tags=["System"])

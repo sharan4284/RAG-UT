@@ -695,6 +695,7 @@ class RagDocumentEngine:
         domain: str,
         indexed_chunks: List[Dict[str, Any]],
         existing_records: List[Dict[str, Any]],
+        target_fields: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Executes multi-faceted semantic & metadata retrieval over ChromaDB + BM25,
@@ -710,6 +711,12 @@ class RagDocumentEngine:
             ("technical_signals_and_specs", "signal identifiers equipment specifications ratings tolerances voltage current frequency parameters units", None),
             ("references_and_relationships", "reference numbers invoice numbers account numbers document relationships diagram connections components", None),
         ]
+        cleaned_targets = [f.strip() for f in (target_fields or []) if f and f.strip()]
+        if cleaned_targets:
+            retrieval_queries.insert(
+                0,
+                ("user_selected_fields", " ".join(cleaned_targets), None),
+            )
 
         all_retrieved: List[Dict[str, Any]] = []
         seen_vids = set()
@@ -776,11 +783,19 @@ class RagDocumentEngine:
             filename=filename,
             domain=domain,
             retrieved_chunks=all_retrieved,
+            target_fields=cleaned_targets,
         )
 
         if llm_records:
             verified_llm = cls._verify_records_against_chunks(llm_records, indexed_chunks)
             enriched_records.extend(verified_llm)
+
+        if cleaned_targets:
+            target_hits = cls._extract_requested_fields(
+                cleaned_targets, indexed_chunks, enriched_records, session_id, document_id
+            )
+            if target_hits:
+                enriched_records = target_hits + enriched_records
 
         # Grounded local contextual synthesis (always summarizes retrieved evidence without hallucination)
         local_summary = cls._build_grounded_context_summary(filename, domain, all_retrieved, enriched_records)
@@ -888,11 +903,78 @@ class RagDocumentEngine:
         return verified
 
     @classmethod
+    def _extract_requested_fields(
+        cls,
+        target_fields: List[str],
+        indexed_chunks: List[Dict[str, Any]],
+        existing_records: List[Dict[str, Any]],
+        session_id: str,
+        document_id: int,
+    ) -> List[Dict[str, Any]]:
+        """Extracts or corroborates user-selected fields from existing records & RAG vector chunks."""
+        results: List[Dict[str, Any]] = []
+        existing_by_name = {
+            str(r.get("field_name") or "").strip().lower(): r
+            for r in existing_records
+        }
+        for field in target_fields:
+            f_low = field.lower()
+            matched = existing_by_name.get(f_low)
+            if matched and str(matched.get("value") or "").strip():
+                continue
+
+            hits = cls.hybrid_retrieve(
+                query=field,
+                session_id=session_id,
+                document_id=document_id,
+                top_k=3,
+            )
+            found_val = ""
+            found_page = 1
+            found_conf = 0.0
+            pat = re.compile(rf"(?:^|\n|\|)\s*{re.escape(field)}\s*[:=\-]\s*([^\n|;]+)", re.IGNORECASE)
+            for h in hits:
+                m = pat.search(h.get("content") or "")
+                if m and m.group(1).strip():
+                    found_val = m.group(1).strip()
+                    found_page = int(h.get("page_number", 1))
+                    found_conf = 0.9
+                    break
+            if not found_val:
+                # Check structured rows across existing records
+                for rec in existing_records:
+                    srow = rec.get("structured_row")
+                    if isinstance(srow, dict):
+                        for k, v in srow.items():
+                            if k.lower() == f_low or f_low in k.lower() or k.lower() in f_low:
+                                if str(v or "").strip():
+                                    found_val = str(v).strip()
+                                    found_page = int(rec.get("page_number", 1))
+                                    found_conf = 0.88
+                                    break
+                    if found_val:
+                        break
+
+            results.append({
+                "category": "Selected Field",
+                "field_name": field,
+                "value": found_val or "",
+                "confidence": found_conf if found_val else 0.35,
+                "page_number": found_page,
+                "source_type": "rag_target",
+                "validation_status": "valid" if found_val else "needs_review",
+                "validation_note": None if found_val else f"Requested field '{field}' not found in document",
+                "structured_row": {field: found_val} if found_val else None,
+            })
+        return results
+
+    @classmethod
     async def _optional_llm_rag_synthesis(
         cls,
         filename: str,
         domain: str,
         retrieved_chunks: List[Dict[str, Any]],
+        target_fields: Optional[List[str]] = None,
     ) -> Tuple[str, Optional[str], List[Dict[str, Any]]]:
         settings = get_settings()
         if not retrieved_chunks:
@@ -907,8 +989,13 @@ class RagDocumentEngine:
             f"[{h['vector_id']} | Page {h['page_number']} | {h['chunk_type']} | {h.get('section_heading') or ''}]\n{h['content'][:1000]}"
             for h in retrieved_chunks[:8]
         )
+        target_clause = (
+            f"Prioritize extracting these requested fields if supported verbatim in evidence: {', '.join(target_fields)}.\n"
+            if target_fields else ""
+        )
         prompt = (
             f"You are performing strict Retrieval-Augmented Contextual Analysis for '{filename}' (domain: {domain}).\n"
+            f"{target_clause}"
             "Rules:\n"
             "1. Rely ONLY on the retrieved evidence chunks below. NEVER invent values, numbers, or signal IDs.\n"
             "2. Return JSON: {\"context_summary\": str, \"additional_findings\": [{\"category\": str, \"field_name\": str, \"value\": str, \"unit\": str|null, \"page_number\": int, \"evidence_chunk_id\": str}]}\n"

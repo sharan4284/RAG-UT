@@ -1680,3 +1680,142 @@ class ExcelAutomationEngine:
         wb.save(buf)
         wb.close()
         return buf.getvalue()
+
+    @classmethod
+    def export_records_to_csv_bytes(
+        cls,
+        records: List[Dict[str, Any]],
+        headers: Optional[List[str]] = None,
+    ) -> bytes:
+        """Generates a UTF-8 with BOM CSV file from extracted records cleanly preserving special characters."""
+        import csv
+        import io
+
+        source_headers = headers or (cls._collect_source_fields(records) if records else ["Field Name", "Extracted Value", "Page", "Source Document"])
+        buf = io.StringIO()
+        writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL)
+        writer.writerow(source_headers)
+        for rec in records:
+            flat = cls._record_to_flat_dict(rec)
+            row = []
+            for h in source_headers:
+                val = flat.get(h, "")
+                if isinstance(val, (date, datetime)):
+                    val = val.isoformat()
+                row.append("" if val is None else str(val))
+            writer.writerow(row)
+        return buf.getvalue().encode("utf-8-sig")
+
+    @classmethod
+    def read_worksheet_grid(
+        cls,
+        file_path_str: str,
+        worksheet_name: Optional[str] = None,
+        limit: int = 500,
+        approved_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Reads worksheet headers and rows (live Excel COM if open, otherwise openpyxl) for grid preview & CSV export."""
+        p = resolve_local_workbook_path(file_path_str, explicitly_approved_paths=approved_paths)
+        if not p.exists():
+            raise FileNotFoundError(f"Workbook not found: {p}")
+
+        max_rows = max(1, min(int(limit or 500), 5000))
+        with cls._com_context():
+            try:
+                open_bk = cls._find_open_xlwings_book(p)
+                if open_bk is not None:
+                    sheet_names = [s.name for s in open_bk.sheets]
+                    chosen = worksheet_name if worksheet_name in sheet_names else (sheet_names[0] if sheet_names else "Sheet1")
+                    ws = open_bk.sheets[chosen]
+                    vals = ws.used_range.value if ws.used_range else []
+                    if vals is None:
+                        vals = []
+                    elif vals and not isinstance(vals[0], list):
+                        vals = [vals]
+                    headers = [str(c).strip() if c is not None else f"Col_{i + 1}" for i, c in enumerate(vals[0])] if vals else []
+                    rows_out = []
+                    for r in vals[1: 1 + max_rows]:
+                        if any(c is not None and str(c).strip() != "" for c in r):
+                            rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+                    return {
+                        "workbook_name": p.name,
+                        "file_path": str(p),
+                        "sheet_names": sheet_names,
+                        "active_sheet": chosen,
+                        "headers": headers,
+                        "rows": rows_out,
+                        "total_rows": max(0, len(vals) - (1 if headers else 0)),
+                        "is_open_in_excel": True,
+                    }
+            except Exception as exc:
+                logger.debug(f"Live grid read fallback to openpyxl: {exc}")
+
+        wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+        try:
+            sheet_names = list(wb.sheetnames)
+            chosen = worksheet_name if worksheet_name in sheet_names else (sheet_names[0] if sheet_names else "Sheet1")
+            ws = wb[chosen]
+            headers: List[str] = []
+            rows_out: List[List[str]] = []
+            total_data = 0
+            for idx, r in enumerate(ws.iter_rows(values_only=True)):
+                if idx == 0:
+                    headers = [str(c).strip() if c is not None and str(c).strip() else f"Col_{i + 1}" for i, c in enumerate(r)]
+                    continue
+                if any(c is not None and str(c).strip() != "" for c in r):
+                    total_data += 1
+                    if len(rows_out) < max_rows:
+                        rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+            return {
+                "workbook_name": p.name,
+                "file_path": str(p),
+                "sheet_names": sheet_names,
+                "active_sheet": chosen,
+                "headers": headers,
+                "rows": rows_out,
+                "total_rows": total_data,
+                "is_open_in_excel": False,
+            }
+        finally:
+            wb.close()
+
+    @classmethod
+    def update_workbook_bytes(
+        cls,
+        raw_bytes: bytes,
+        filename: str,
+        worksheet_name: str,
+        records_to_insert: List[Dict[str, Any]],
+        duplicate_handling: str = "update_existing",
+        create_missing_columns: bool = True,
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """Updates an arbitrary workbook binary buffer safely in a temp workspace (for Browser File System Access)."""
+        import tempfile
+
+        suffix = Path(filename or "workbook.xlsx").suffix.lower()
+        if suffix not in (".xlsx", ".xlsm"):
+            suffix = ".xlsx"
+        tmp_dir = Path(tempfile.mkdtemp(prefix="excelflow_fsapi_"))
+        tmp_path = tmp_dir / f"target{suffix}"
+        try:
+            tmp_path.write_bytes(raw_bytes)
+            clean_tab = cls.sanitize_sheet_name(worksheet_name or "Extracted_Data")
+            keep_vba = suffix == ".xlsm"
+            wb_check = openpyxl.load_workbook(str(tmp_path), keep_vba=keep_vba)
+            if clean_tab not in wb_check.sheetnames:
+                wb_check.create_sheet(title=clean_tab)
+                wb_check.save(str(tmp_path))
+            wb_check.close()
+
+            res = cls._update_via_openpyxl_closed(
+                path=tmp_path,
+                sheet_name=clean_tab,
+                records=records_to_insert,
+                column_mapping=None,
+                duplicate_handling=duplicate_handling,
+                create_missing_columns=create_missing_columns,
+                force_incompatible_columns=True,
+            )
+            return tmp_path.read_bytes(), res
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

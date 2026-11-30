@@ -1,14 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  CheckCircle2, Save, Send, AlertTriangle, XCircle, ZoomIn, ZoomOut, Eye, Download
+  CheckCircle2, Save, Send, AlertTriangle, XCircle, ZoomIn, ZoomOut, Eye, Download, Search
 } from 'lucide-react';
 import {
   listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
   updateExcelWorkbook, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
-  downloadDocumentExcel, formatApiError
+  downloadDocumentExcel, downloadDocumentCsv, formatApiError
 } from '../services/api';
 
 export default function ExtractionResultsPage() {
@@ -36,6 +36,9 @@ export default function ExtractionResultsPage() {
   const [zoom, setZoom] = useState(1);
   const [syncing, setSyncing] = useState(false);
   const [banner, setBanner] = useState(null);
+  const [recordSearch, setRecordSearch] = useState('');
+  const [recordStatusFilter, setRecordStatusFilter] = useState('all');
+  const [selectedRecordIds, setSelectedRecordIds] = useState([]);
 
   const loadAll = async (docId) => {
     if (!docId) return;
@@ -58,6 +61,7 @@ export default function ExtractionResultsPage() {
       setRagContext(ragCtx);
       setRagQueryResult(null);
       setRecords(recs);
+      setSelectedRecordIds([]);
       setDash(dSummary);
       setEditing({});
       if (recs.length > 0) {
@@ -188,6 +192,22 @@ export default function ExtractionResultsPage() {
     }
   };
 
+  const filteredRecords = useMemo(() => {
+    const q = recordSearch.trim().toLowerCase();
+    return records.filter((r) => {
+      if (recordStatusFilter !== 'all' && r.validation_status !== recordStatusFilter) return false;
+      if (q) {
+        const hay = `${r.field_name || ''} ${r.value || ''} ${r.category || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [records, recordSearch, recordStatusFilter]);
+
+  const toggleRecordSelection = (recId) => {
+    setSelectedRecordIds((prev) => (prev.includes(recId) ? prev.filter((id) => id !== recId) : [...prev, recId]));
+  };
+
   const uncertainCount = records.filter((r) => r.validation_status === 'needs_review').length;
   const totalPages = content?.page_count || 1;
   const currentPageObj = (content?.pages || []).find((p) => p.page === pageIdx);
@@ -231,17 +251,34 @@ export default function ExtractionResultsPage() {
             </button>
           )}
           {selectedId && records.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() =>
-                downloadDocumentExcel(selectedId, docDetail?.filename || 'Extracted_Data').catch((err) =>
-                  setBanner({ type: 'danger', text: formatApiError(err) })
-                )
-              }
-            >
-              <Download size={14} /> Download Document (.xlsx)
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() =>
+                  downloadDocumentExcel(
+                    selectedId,
+                    docDetail?.filename || 'Extracted_Data',
+                    selectedRecordIds.length ? selectedRecordIds : null
+                  ).catch((err) => setBanner({ type: 'danger', text: formatApiError(err) }))
+                }
+              >
+                <Download size={14} /> {selectedRecordIds.length ? `Export ${selectedRecordIds.length} (.xlsx)` : 'Download XLSX'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() =>
+                  downloadDocumentCsv(
+                    selectedId,
+                    docDetail?.filename || 'Extracted_Data',
+                    selectedRecordIds.length ? selectedRecordIds : null
+                  ).catch((err) => setBanner({ type: 'danger', text: formatApiError(err) }))
+                }
+              >
+                <Download size={14} /> {selectedRecordIds.length ? `Export ${selectedRecordIds.length} (.csv)` : 'Download CSV'}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -308,60 +345,102 @@ export default function ExtractionResultsPage() {
             </div>
 
             {tab === 'records' && (
-              <div className="table-wrap" style={{ maxHeight: 500, overflowY: 'auto' }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Field / Label</th>
-                      <th>Value</th>
-                      <th>Page Ref</th>
-                      <th>Confidence</th>
-                      <th>Validation</th>
-                      <th style={{ textAlign: 'right' }}>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {records.map((r) => {
-                      const ed = editing[r.id];
-                      return (
-                        <tr key={r.id}>
-                          <td>
-                            {ed ? (
-                              <input className="input" value={ed.field_name} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, field_name: e.target.value } }))} />
-                            ) : (
-                              <strong>{r.field_name}</strong>
-                            )}
-                          </td>
-                          <td>
-                            {ed ? (
-                              <input className="input" value={ed.value} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, value: e.target.value } }))} />
-                            ) : (
-                              <span>{r.value}{r.unit ? ` ${r.unit}` : ''}</span>
-                            )}
-                          </td>
-                          <td>Page {r.page_number || 1}</td>
-                          <td>{Math.round((r.confidence || 0) * 100)}%</td>
-                          <td>
-                            <span className={`badge badge-${r.validation_status}`}>{r.validation_status.replace(/_/g, ' ')}</span>
-                            {r.validation_note && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{r.validation_note}</div>}
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+              <>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <div style={{ position: 'relative', flex: 1, minWidth: 180 }}>
+                    <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
+                    <input
+                      className="input"
+                      style={{ paddingLeft: 30 }}
+                      value={recordSearch}
+                      onChange={(e) => setRecordSearch(e.target.value)}
+                      placeholder="Search fields or values..."
+                    />
+                  </div>
+                  <select className="input" style={{ width: 'auto' }} value={recordStatusFilter} onChange={(e) => setRecordStatusFilter(e.target.value)}>
+                    <option value="all">All Statuses</option>
+                    <option value="valid">Valid</option>
+                    <option value="approved">Approved</option>
+                    <option value="needs_review">Needs Review</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      setSelectedRecordIds(
+                        selectedRecordIds.length === filteredRecords.length ? [] : filteredRecords.map((r) => r.id)
+                      )
+                    }
+                  >
+                    {selectedRecordIds.length === filteredRecords.length && filteredRecords.length > 0 ? 'Unselect All' : 'Select All'}
+                  </button>
+                </div>
+                <div className="table-wrap" style={{ maxHeight: 500, overflowY: 'auto' }}>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 34 }}></th>
+                        <th>Field / Label</th>
+                        <th>Value</th>
+                        <th>Page Ref</th>
+                        <th>Confidence</th>
+                        <th>Validation</th>
+                        <th style={{ textAlign: 'right' }}>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredRecords.map((r) => {
+                        const ed = editing[r.id];
+                        return (
+                          <tr key={r.id}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={selectedRecordIds.includes(r.id)}
+                                onChange={() => toggleRecordSelection(r.id)}
+                              />
+                            </td>
+                            <td>
                               {ed ? (
-                                <button className="btn btn-primary btn-sm" onClick={() => handleSaveRecord(r)}><Save size={12} /> Save</button>
+                                <input className="input" value={ed.field_name} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, field_name: e.target.value } }))} />
                               ) : (
-                                <button className="btn btn-secondary btn-sm" onClick={() => setEditing((prev) => ({ ...prev, [r.id]: { field_name: r.field_name, value: r.value || '' } }))}>Edit</button>
+                                <strong>{r.field_name}</strong>
                               )}
-                              <button className="btn btn-secondary btn-sm" onClick={() => handleSetStatus(r.id, 'approved')} title="Approve"><CheckCircle2 size={12} /></button>
-                              <button className="btn btn-danger btn-sm" onClick={() => handleSetStatus(r.id, 'rejected')} title="Reject"><XCircle size={12} /></button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            </td>
+                            <td>
+                              {ed ? (
+                                <input className="input" value={ed.value} onChange={(e) => setEditing((prev) => ({ ...prev, [r.id]: { ...ed, value: e.target.value } }))} />
+                              ) : (
+                                <span style={!String(r.value || '').trim() ? { color: 'var(--warning-text)', fontStyle: 'italic' } : undefined}>
+                                  {String(r.value || '').trim() ? `${r.value}${r.unit ? ` ${r.unit}` : ''}` : 'Missing value'}
+                                </span>
+                              )}
+                            </td>
+                            <td>Page {r.page_number || 1}</td>
+                            <td>{Math.round((r.confidence || 0) * 100)}%</td>
+                            <td>
+                              <span className={`badge badge-${r.validation_status}`}>{r.validation_status.replace(/_/g, ' ')}</span>
+                              {r.validation_note && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{r.validation_note}</div>}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+                                {ed ? (
+                                  <button className="btn btn-primary btn-sm" onClick={() => handleSaveRecord(r)}><Save size={12} /> Save</button>
+                                ) : (
+                                  <button className="btn btn-secondary btn-sm" onClick={() => setEditing((prev) => ({ ...prev, [r.id]: { field_name: r.field_name, value: r.value || '' } }))}>Edit</button>
+                                )}
+                                <button className="btn btn-secondary btn-sm" onClick={() => handleSetStatus(r.id, 'approved')} title="Approve"><CheckCircle2 size={12} /></button>
+                                <button className="btn btn-danger btn-sm" onClick={() => handleSetStatus(r.id, 'rejected')} title="Reject"><XCircle size={12} /></button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
 
             {tab === 'tables' && (

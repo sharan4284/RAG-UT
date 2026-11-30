@@ -179,6 +179,14 @@ def execute_local_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]
             approved_paths=payload.get("approved_paths"),
         )
 
+    if action == "read_grid":
+        return ExcelAutomationEngine.read_worksheet_grid(
+            payload["file_path"],
+            worksheet_name=payload.get("worksheet_name"),
+            limit=payload.get("limit", 500),
+            approved_paths=payload.get("approved_paths"),
+        )
+
     if action == "download_bytes":
         p = resolve_local_workbook_path(payload["file_path"], explicitly_approved_paths=payload.get("approved_paths"))
         if not p.exists():

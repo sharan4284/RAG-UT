@@ -8,7 +8,7 @@ import {
   uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
   openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
   getProcessingStatus, getWebSocketProcessingUrl, downloadActiveExcel,
-  downloadDocumentExcel, formatApiError
+  downloadDocumentExcel, downloadDocumentCsv, formatApiError
 } from '../services/api';
 
 export default function UploadExtractPage() {
@@ -21,6 +21,7 @@ export default function UploadExtractPage() {
   const [syncingDocId, setSyncingDocId] = useState(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [pdfPassword, setPdfPassword] = useState('');
+  const [targetFields, setTargetFields] = useState('');
   const [showPwdPrompt, setShowPwdPrompt] = useState(false);
   const [activeDocId, setActiveDocId] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
@@ -131,20 +132,21 @@ export default function UploadExtractPage() {
   }, [activeDocId]);
 
   const handleFilesSelected = (fileList) => {
-    const allowed = ['.pdf', '.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.webp'];
+    const allowed = ['.pdf', '.docx', '.doc', '.xlsx', '.xls', '.xlsm', '.csv', '.txt', '.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.webp'];
     const valid = [];
     const rejected = [];
     for (const f of fileList) {
       const ext = '.' + f.name.split('.').pop().toLowerCase();
       if (allowed.includes(ext)) {
-        const preview = ext === '.pdf' ? null : URL.createObjectURL(f);
+        const isImg = ['.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.webp'].includes(ext);
+        const preview = isImg ? URL.createObjectURL(f) : null;
         valid.push({ file: f, preview });
       } else {
         rejected.push(f.name);
       }
     }
     if (rejected.length > 0) {
-      setError(`Unsupported file(s): ${rejected.join(', ')}. Supported formats: PDF, JPG, JPEG, PNG, TIFF.`);
+      setError(`Unsupported file(s): ${rejected.join(', ')}. Supported: PDF, DOCX, DOC, XLSX, XLS, CSV, TXT, JPG, PNG, TIFF.`);
     } else {
       setError(null);
     }
@@ -171,6 +173,7 @@ export default function UploadExtractPage() {
           workbookPath: dash?.workbook_path || null,
           worksheetName: dash?.worksheet_name || null,
           pdfPassword: pdfPassword.trim() || null,
+          targetFields: targetFields.trim() || null,
         }
       );
       queuedFiles.forEach((q) => q.preview && URL.revokeObjectURL(q.preview));
@@ -301,14 +304,14 @@ export default function UploadExtractPage() {
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.jpg,.jpeg,.png,.tiff,.tif,.bmp,.webp"
+            accept=".pdf,.docx,.doc,.xlsx,.xls,.xlsm,.csv,.txt,.jpg,.jpeg,.png,.tiff,.tif,.bmp,.webp"
             style={{ display: 'none' }}
             onChange={(e) => handleFilesSelected(e.target.files)}
           />
           <UploadCloud size={36} color="var(--primary)" style={{ marginBottom: 10 }} />
-          <div style={{ fontSize: '1rem', fontWeight: 600 }}>Drag & drop PDFs or images here</div>
+          <div style={{ fontSize: '1rem', fontWeight: 600 }}>Drag &amp; drop documents or images here</div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 4, marginBottom: 14 }}>
-            Supports digital & scanned PDFs, multi-page PDFs, JPG, JPEG, PNG, and TIFF
+            Supports PDF (digital &amp; scanned), DOCX, DOC, XLSX, XLS, CSV, TXT, JPG, PNG, and TIFF
           </p>
           <button
             type="button"
@@ -377,7 +380,14 @@ export default function UploadExtractPage() {
             )}
 
             <div style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 1 }}>
+                <input
+                  className="input"
+                  style={{ minWidth: 240, maxWidth: 360 }}
+                  value={targetFields}
+                  onChange={(e) => setTargetFields(e.target.value)}
+                  placeholder="Optional target fields (e.g. Invoice No, Date, Total)"
+                />
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -389,7 +399,7 @@ export default function UploadExtractPage() {
                   <input
                     className="input"
                     type="password"
-                    style={{ width: 220 }}
+                    style={{ width: 200 }}
                     value={pdfPassword}
                     onChange={(e) => setPdfPassword(e.target.value)}
                     placeholder="Enter PDF password..."
@@ -482,14 +492,24 @@ export default function UploadExtractPage() {
                         <button className="btn btn-secondary btn-sm" onClick={() => setActiveDocId(d.id)}>Track</button>
                         <Link to={`/extracted-data?id=${d.id}`} className="btn btn-secondary btn-sm">Data</Link>
                         {d.status === 'completed' && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => downloadDocumentExcel(d.id, d.filename).catch((e) => setError(formatApiError(e)))}
-                            title="Download extracted Excel (.xlsx)"
-                          >
-                            <Download size={13} /> .xlsx
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => downloadDocumentExcel(d.id, d.filename).catch((e) => setError(formatApiError(e)))}
+                              title="Download extracted Excel (.xlsx)"
+                            >
+                              <Download size={13} /> XLSX
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => downloadDocumentCsv(d.id, d.filename).catch((e) => setError(formatApiError(e)))}
+                              title="Download extracted CSV (.csv)"
+                            >
+                              <Download size={13} /> CSV
+                            </button>
+                          </>
                         )}
                         <button className="btn btn-secondary btn-sm" onClick={() => handleReprocess(d.id)} title="Re-run Extract & Update Excel">
                           <Play size={13} />

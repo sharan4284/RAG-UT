@@ -21,7 +21,7 @@ from typing import List, Optional, Dict, Any
 from pathlib import Path
 
 from fastapi import (
-    APIRouter, Depends, HTTPException, UploadFile, File,
+    APIRouter, Depends, HTTPException, UploadFile, File, Form,
     BackgroundTasks, Query, Request, Response, WebSocket, WebSocketDisconnect
 )
 from fastapi.responses import FileResponse, StreamingResponse
@@ -109,7 +109,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["API"])
 settings = get_settings()
 
-ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"}
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".xlsm", ".csv", ".txt",
+    ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp",
+}
 
 vision_service = VisionService(
     gemini_api_key=settings.gemini_api_key,
@@ -132,6 +135,7 @@ async def _background_process_document(
     worksheet_name: Optional[str] = None,
     operating_mode: Optional[str] = None,
     pdf_password: Optional[str] = None,
+    target_fields: Optional[List[str]] = None,
 ):
     async with async_session_factory() as session:
         try:
@@ -143,6 +147,7 @@ async def _background_process_document(
                 worksheet_name=worksheet_name,
                 operating_mode=operating_mode,
                 pdf_password=pdf_password,
+                target_fields=target_fields,
             )
         except Exception as e:
             logger.error(f"Background job {job_id} for doc {doc_id} failed: {e}", exc_info=True)
@@ -573,12 +578,14 @@ async def upload_documents(
     workbook_path: Optional[str] = Query(None),
     worksheet_name: Optional[str] = Query(None),
     pdf_password: Optional[str] = Query(None),
+    target_fields: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     sid = get_session_id(request, response)
     rate_limiter.check(f"upload:{sid}", settings.rate_limit_upload_per_min, 60)
     cfg = await _get_or_create_settings(db, sid)
     eff_mode = operating_mode or cfg.operating_mode
+    parsed_target_fields = [f.strip() for f in (target_fields or "").split(",") if f.strip()] or None
     upload_path = ensure_directory(settings.upload_path)
     uploaded_docs: List[Document] = []
 
@@ -587,7 +594,7 @@ async def upload_documents(
         if ext not in ALLOWED_UPLOAD_EXTENSIONS:
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported format '{ext}' for {f.filename}. Supported: PDF, JPG, JPEG, PNG, TIFF, BMP, WEBP.",
+                detail=f"Unsupported format '{ext}' for {f.filename}. Supported: PDF, DOCX, DOC, XLSX, XLS, CSV, TXT, JPG, JPEG, PNG, TIFF, BMP, WEBP.",
             )
 
         content = await f.read()
@@ -658,7 +665,7 @@ async def upload_documents(
             ))
             await db.flush()
             background_tasks.add_task(
-                _background_process_document, doc.id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password
+                _background_process_document, doc.id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password, parsed_target_fields
             )
 
     await db.commit()
@@ -677,11 +684,13 @@ async def process_document_endpoint(
     workbook_path: Optional[str] = Query(None),
     worksheet_name: Optional[str] = Query(None),
     pdf_password: Optional[str] = Query(None),
+    target_fields: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     sid = get_session_id(request, response)
     cfg = await _get_or_create_settings(db, sid)
     eff_mode = operating_mode or cfg.operating_mode
+    parsed_target_fields = [f.strip() for f in (target_fields or "").split(",") if f.strip()] or None
     doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -707,7 +716,7 @@ async def process_document_endpoint(
     doc.status = "queued"
     await db.commit()
     background_tasks.add_task(
-        _background_process_document, document_id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password
+        _background_process_document, document_id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password, parsed_target_fields
     )
     return MessageResponse(message="Processing job started.", detail=job_id)
 
@@ -739,12 +748,88 @@ async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
     return MessageResponse(message="Cancellation requested.", detail=job_id)
 
 
+def _parse_id_csv(raw_ids: Optional[str]) -> Optional[List[int]]:
+    if not raw_ids:
+        return None
+    out: List[int] = []
+    for seg in raw_ids.split(","):
+        seg = seg.strip()
+        if seg.isdigit():
+            out.append(int(seg))
+    return out or None
+
+
 @router.get("/documents", response_model=List[DocumentListItem])
 async def list_documents(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     sid = get_session_id(request, response)
     return (
         await db.execute(select(Document).where(Document.session_id == sid).order_by(Document.upload_time.desc()))
     ).scalars().all()
+
+
+@router.get("/documents/export-dataset")
+async def export_multi_document_dataset(
+    request: Request,
+    response: Response,
+    format: str = Query("xlsx"),
+    document_ids: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exports complete multi-document extracted dataset across the current user workspace as .xlsx or .csv."""
+    sid = get_session_id(request, response)
+    doc_id_list = _parse_id_csv(document_ids)
+    doc_stmt = select(Document).where(Document.session_id == sid)
+    if doc_id_list:
+        doc_stmt = doc_stmt.where(Document.id.in_(doc_id_list))
+    docs = (await db.execute(doc_stmt.order_by(Document.id.asc()))).scalars().all()
+    if not docs:
+        raise HTTPException(status_code=404, detail="No documents found to export.")
+
+    d_ids = [d.id for d in docs]
+    doc_names = {d.id: d.filename for d in docs}
+    records = (
+        await db.execute(
+            select(ExtractedData)
+            .where(ExtractedData.document_id.in_(d_ids), ExtractedData.validation_status != "rejected")
+            .order_by(ExtractedData.document_id, ExtractedData.page_number, ExtractedData.id)
+        )
+    ).scalars().all()
+    tables = (
+        await db.execute(
+            select(ExtractedTable)
+            .where(ExtractedTable.document_id.in_(d_ids))
+            .order_by(ExtractedTable.document_id, ExtractedTable.page_number, ExtractedTable.table_index)
+        )
+    ).scalars().all()
+
+    payload: List[Dict[str, Any]] = []
+    for rec in records:
+        payload.extend(_build_excel_payload([rec], doc_names.get(rec.document_id, f"Doc_{rec.document_id}")))
+
+    if (format or "").lower() == "csv":
+        csv_bytes = await asyncio.to_thread(ExcelAutomationEngine.export_records_to_csv_bytes, payload)
+        return StreamingResponse(
+            io.BytesIO(csv_bytes),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="ExcelFlow_Dataset.csv"'},
+        )
+
+    table_dicts = [
+        {
+            "page_number": t.page_number,
+            "headers": json.loads(t.headers_json or "[]"),
+            "rows": json.loads(t.rows_json or "[]"),
+        }
+        for t in tables
+    ]
+    xlsx_bytes = await asyncio.to_thread(
+        ExcelAutomationEngine.export_records_to_xlsx_bytes, "ExcelFlow_Dataset", table_dicts, payload
+    )
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="ExcelFlow_Dataset.xlsx"'},
+    )
 
 
 @router.get("/documents/{document_id}", response_model=DocumentDetail)
@@ -2061,25 +2146,20 @@ async def download_active_excel_workbook(
     )
 
 
-@router.get("/documents/{document_id}/export-excel")
-async def export_document_to_excel(
-    document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+async def _load_document_export_bundle(
+    db: AsyncSession, sid: str, document_id: int, record_ids: Optional[List[int]] = None
 ):
-    """Exports any processed document's extracted tables and records directly as a formatted .xlsx file."""
-    sid = get_session_id(request, response)
     doc = (
         await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))
     ).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-
-    records = (
-        await db.execute(
-            select(ExtractedData)
-            .where(ExtractedData.document_id == document_id, ExtractedData.validation_status != "rejected")
-            .order_by(ExtractedData.page_number, ExtractedData.id)
-        )
-    ).scalars().all()
+    stmt = select(ExtractedData).where(
+        ExtractedData.document_id == document_id, ExtractedData.validation_status != "rejected"
+    )
+    if record_ids:
+        stmt = stmt.where(ExtractedData.id.in_(record_ids))
+    records = (await db.execute(stmt.order_by(ExtractedData.page_number, ExtractedData.id))).scalars().all()
     tables = (
         await db.execute(
             select(ExtractedTable)
@@ -2087,7 +2167,6 @@ async def export_document_to_excel(
             .order_by(ExtractedTable.page_number, ExtractedTable.table_index)
         )
     ).scalars().all()
-
     payload = _build_excel_payload(records, doc.filename)
     table_dicts = [
         {
@@ -2097,12 +2176,191 @@ async def export_document_to_excel(
         }
         for t in tables
     ]
-    xlsx_bytes = await asyncio.to_thread(
-        ExcelAutomationEngine.export_records_to_xlsx_bytes, doc.filename, table_dicts, payload
+    return doc, table_dicts, payload
+
+
+@router.get("/excel/preview")
+async def preview_connected_excel(
+    request: Request,
+    response: Response,
+    file_path: Optional[str] = Query(None),
+    worksheet_name: Optional[str] = Query(None),
+    limit: int = Query(500, le=5000),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns full worksheet grid rows, columns, and sheet list for interactive Excel Preview."""
+    sid = get_session_id(request, response)
+    approved = await _approved_paths_for_session(db, sid)
+    target = file_path
+    tab = worksheet_name
+    if not target:
+        active_wb = (
+            await db.execute(
+                select(ExcelWorkbookConnection).where(
+                    ExcelWorkbookConnection.session_id == sid,
+                    ExcelWorkbookConnection.is_active.is_(True),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if active_wb:
+            target = active_wb.file_path
+            tab = tab or active_wb.default_worksheet
+    if not target:
+        raise HTTPException(status_code=404, detail="No Excel workbook connected yet.")
+
+    try:
+        return await excel_dispatch(
+            sid,
+            "read_grid",
+            {"file_path": target, "worksheet_name": tab, "limit": limit, "approved_paths": approved},
+            ExcelAutomationEngine.read_worksheet_grid,
+            target,
+            tab,
+            limit,
+            approved,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/excel/export-csv")
+async def export_connected_excel_to_csv(
+    request: Request,
+    response: Response,
+    file_path: Optional[str] = Query(None),
+    worksheet_name: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exports the active Excel worksheet as UTF-8 CSV."""
+    grid = await preview_connected_excel(request, response, file_path=file_path, worksheet_name=worksheet_name, limit=5000, db=db)
+    headers = grid.get("headers") or []
+    rows = grid.get("rows") or []
+    import csv
+    buf = io.StringIO()
+    writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL)
+    if headers:
+        writer.writerow(headers)
+    writer.writerows(rows)
+    csv_bytes = buf.getvalue().encode("utf-8-sig")
+    stem = Path(grid.get("workbook_name") or "ExcelFlow_Workbook").stem
+    tab_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", grid.get("active_sheet") or "Sheet1")
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{stem}_{tab_slug}.csv"'},
     )
-    out_name = f"{Path(doc.filename).stem}_extracted.xlsx"
+
+
+@router.post("/excel/update-bytes")
+async def update_uploaded_workbook_bytes(
+    request: Request,
+    response: Response,
+    workbook_file: UploadFile = File(...),
+    document_id: Optional[int] = Form(None),
+    document_ids: Optional[str] = Form(None),
+    record_ids: Optional[str] = Form(None),
+    worksheet_name: str = Form("Extracted_Data"),
+    duplicate_handling: str = Form("update_existing"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Updates user-selected browser File System Access workbook bytes preserving sheets & formatting."""
+    sid = get_session_id(request, response)
+    doc_id_list = _parse_id_csv(document_ids) or ([document_id] if document_id else [])
+    rec_id_list = _parse_id_csv(record_ids)
+
+    stmt = (
+        select(ExtractedData, Document.filename)
+        .join(Document, ExtractedData.document_id == Document.id)
+        .where(Document.session_id == sid, ExtractedData.validation_status != "rejected")
+    )
+    if doc_id_list:
+        stmt = stmt.where(Document.id.in_(doc_id_list))
+    if rec_id_list:
+        stmt = stmt.where(ExtractedData.id.in_(rec_id_list))
+    rows = (await db.execute(stmt.order_by(Document.id, ExtractedData.page_number, ExtractedData.id))).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="No extracted records available to write into workbook.")
+
+    payload: List[Dict[str, Any]] = []
+    for rec, fname in rows:
+        payload.extend(_build_excel_payload([rec], fname))
+    struct_only = [p for p in payload if "structured_row" in p]
+    to_write = struct_only if struct_only else payload
+
+    raw_bytes = await workbook_file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded workbook buffer is empty.")
+    updated_bytes, stats = await asyncio.to_thread(
+        ExcelAutomationEngine.update_workbook_bytes,
+        raw_bytes,
+        workbook_file.filename or "Workbook.xlsx",
+        worksheet_name,
+        to_write,
+        duplicate_handling,
+        True,
+    )
+    summary_header = json.dumps({
+        "rows_added": stats.get("rows_added", 0),
+        "rows_updated": stats.get("rows_updated", 0),
+        "duplicates_skipped": stats.get("duplicates_skipped", 0),
+        "worksheet": stats.get("worksheet_name", worksheet_name),
+    })
+    return StreamingResponse(
+        io.BytesIO(updated_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{workbook_file.filename or "Workbook.xlsx"}"',
+            "X-ExcelFlow-Sync-Stats": summary_header,
+        },
+    )
+
+
+@router.get("/documents/{document_id}/export-excel")
+async def export_document_to_excel(
+    document_id: int,
+    request: Request,
+    response: Response,
+    record_ids: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exports any processed document (or selected record IDs) directly as a formatted .xlsx file."""
+    sid = get_session_id(request, response)
+    sel_ids = _parse_id_csv(record_ids)
+    doc, table_dicts, payload = await _load_document_export_bundle(db, sid, document_id, sel_ids)
+    xlsx_bytes = await asyncio.to_thread(
+        ExcelAutomationEngine.export_records_to_xlsx_bytes,
+        doc.filename,
+        [] if sel_ids else table_dicts,
+        payload,
+    )
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(doc.filename).stem).strip("_") or "document"
     return StreamingResponse(
         io.BytesIO(xlsx_bytes),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_stem}_extracted.xlsx"'},
+    )
+
+
+@router.get("/documents/{document_id}/export-csv")
+async def export_document_to_csv(
+    document_id: int,
+    request: Request,
+    response: Response,
+    record_ids: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exports any processed document (or selected record IDs) as a UTF-8 CSV file."""
+    sid = get_session_id(request, response)
+    sel_ids = _parse_id_csv(record_ids)
+    doc, _, payload = await _load_document_export_bundle(db, sid, document_id, sel_ids)
+    csv_bytes = await asyncio.to_thread(ExcelAutomationEngine.export_records_to_csv_bytes, payload)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(doc.filename).stem).strip("_") or "document"
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_stem}_extracted.csv"'},
     )

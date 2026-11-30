@@ -34,8 +34,10 @@ def get_file_type(filename: str) -> str:
         return "word"
     if ext == ".pptx":
         return "presentation"
-    if ext in {".xlsx", ".xls", ".csv"}:
+    if ext in {".xlsx", ".xls", ".xlsm", ".csv"}:
         return "tabular"
+    if ext in {".txt", ".md", ".log", ".tsv"}:
+        return "text"
     return "document"
 
 

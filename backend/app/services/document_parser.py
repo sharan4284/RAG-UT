@@ -363,8 +363,10 @@ class MultiFormatDocumentParser:
                 "tables": tables,
                 "extracted_images": images,
             }
-        if ext in [".docx", ".doc"]:
+        if ext == ".docx":
             return self._parse_docx(file_path, images_dir)
+        if ext == ".doc":
+            return self._parse_doc_legacy(file_path, images_dir)
         if ext == ".pptx":
             return self._parse_pptx(file_path, images_dir)
         if ext in [".xlsx", ".xls", ".xlsm", ".csv"]:
@@ -618,26 +620,83 @@ class MultiFormatDocumentParser:
             logger.error(f"Error parsing pptx {file_path}: {e}")
             return self._parse_generic_text(file_path, images_dir)
 
+    def _parse_doc_legacy(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
+        """Extracts clean readable text and tables from legacy .doc (RTF, UTF-16LE Word stream, or ASCII)."""
+        raw = file_path.read_bytes()
+        text = ""
+        # Some .doc files are RTF or DOCX with .doc extension
+        if raw.startswith(b"PK\x03\x04") and HAS_DOCX:
+            return self._parse_docx(file_path, images_dir)
+        head_str = raw[:32].decode("ascii", errors="ignore")
+        if head_str.lstrip().startswith("{\\rtf"):
+            s = raw.decode("cp1252", errors="replace")
+            s = re.sub(r"\\par\b", "\n", s)
+            s = re.sub(r"\\tab\b", "\t", s)
+            s = re.sub(r"\\[a-zA-Z]+-?\d* ?|[{}]", "", s)
+            text = s.strip()
+        else:
+            # Extract clean printable ASCII / UTF-16LE segments from OLE2 binary .doc
+            ascii_runs = re.findall(r"[A-Za-z0-9][A-Za-z0-9\s.,;:\-/()$%&#+@=\t]{12,}", raw.decode("latin-1", errors="ignore"))
+            u16_text = raw.decode("utf-16-le", errors="ignore")
+            u16_runs = re.findall(r"[A-Za-z0-9][A-Za-z0-9\s.,;:\-/()$%&#+@=\t]{12,}", u16_text)
+            best_runs = u16_runs if sum(len(x) for x in u16_runs) > sum(len(x) for x in ascii_runs) else ascii_runs
+            filtered = [
+                r.strip() for r in best_runs
+                if not any(noise in r for noise in ("Microsoft Word", "Root Entry", "WordDocument", "SummaryInformation"))
+            ]
+            text = "\n".join(filtered) if filtered else raw.decode("utf-8", errors="replace")
+
+        tables = self._extract_delimited_tables_from_text(text)
+        preview_path = images_dir / "page_1.png"
+        self._render_text_to_image(text[:1600], preview_path)
+        return {
+            "page_count": 1,
+            "text_pages": [{
+                "page": 1,
+                "text": text,
+                "is_scanned": False,
+                "ocr_engine": "legacy_doc",
+                "word_count": len(text.split()),
+                "preview_path": str(preview_path),
+            }],
+            "tables": tables,
+            "extracted_images": [],
+        }
+
     def _parse_tabular(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        if not HAS_EXCEL_PANDAS:
-            return self._parse_generic_text(file_path, images_dir)
         ext = file_path.suffix.lower()
         tables, text_pages = [], []
         try:
             if ext == ".csv":
-                df = pd.read_csv(str(file_path)).fillna("")
-                headers = [str(c) for c in df.columns]
-                rows = [[str(v) for v in r] for r in df.values.tolist()]
-                tables.append({
-                    "page": 1,
-                    "table_index": 1,
-                    "sheet_name": file_path.stem,
-                    "headers": headers,
-                    "rows": rows,
-                    "extraction_method": "pandas_csv",
-                    "confidence": 0.99,
-                })
-                txt = f"CSV Sheet: {file_path.name}\n" + df.to_string(index=False)
+                df = None
+                if HAS_EXCEL_PANDAS:
+                    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+                        try:
+                            df = pd.read_csv(str(file_path), encoding=enc, sep=None, engine="python").fillna("")
+                            break
+                        except Exception:
+                            df = None
+                if df is not None:
+                    headers = [str(c) for c in df.columns]
+                    rows = [[str(v) for v in r] for r in df.values.tolist()]
+                    txt = f"CSV Sheet: {file_path.name}\n" + df.to_string(index=False)
+                else:
+                    import csv
+                    raw_txt = file_path.read_text(encoding="utf-8-sig", errors="replace")
+                    parsed_rows = list(csv.reader(raw_txt.splitlines()))
+                    headers = parsed_rows[0] if parsed_rows else []
+                    rows = parsed_rows[1:] if len(parsed_rows) > 1 else []
+                    txt = f"CSV Sheet: {file_path.name}\n" + raw_txt
+                if headers or rows:
+                    tables.append({
+                        "page": 1,
+                        "table_index": 1,
+                        "sheet_name": file_path.stem,
+                        "headers": headers,
+                        "rows": rows,
+                        "extraction_method": "pandas_csv",
+                        "confidence": 0.99,
+                    })
                 prev = images_dir / "page_1.png"
                 self._render_text_to_image(txt[:1600], prev)
                 text_pages.append({
@@ -648,33 +707,80 @@ class MultiFormatDocumentParser:
                     "word_count": len(txt.split()),
                     "preview_path": str(prev),
                 })
+            elif ext in (".xlsx", ".xlsm"):
+                import openpyxl
+                wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
+                try:
+                    for s_idx, sheet_name in enumerate(wb.sheetnames):
+                        ws = wb[sheet_name]
+                        all_rows = [
+                            ["" if c is None else str(c).strip() for c in r]
+                            for r in ws.iter_rows(values_only=True)
+                        ]
+                        all_rows = [r for r in all_rows if any(r)]
+                        headers = all_rows[0] if all_rows else []
+                        rows = all_rows[1:] if len(all_rows) > 1 else []
+                        page_no = s_idx + 1
+                        if headers:
+                            tables.append({
+                                "page": page_no,
+                                "table_index": page_no,
+                                "sheet_name": sheet_name,
+                                "headers": headers,
+                                "rows": rows,
+                                "extraction_method": "openpyxl_excel",
+                                "confidence": 0.99,
+                            })
+                        lines = [" | ".join(headers)] + [" | ".join(r) for r in rows[:200]] if headers else []
+                        txt = f"Worksheet: {sheet_name}\n" + "\n".join(lines)
+                        prev = images_dir / f"page_{page_no}.png"
+                        self._render_text_to_image(txt[:1600], prev)
+                        text_pages.append({
+                            "page": page_no,
+                            "text": txt,
+                            "is_scanned": False,
+                            "ocr_engine": "openpyxl_excel",
+                            "word_count": len(txt.split()),
+                            "preview_path": str(prev),
+                        })
+                finally:
+                    wb.close()
             else:
-                excel_file = pd.ExcelFile(str(file_path))
-                for s_idx, sheet_name in enumerate(excel_file.sheet_names):
-                    df = pd.read_excel(excel_file, sheet_name=sheet_name).fillna("")
-                    headers = [str(c) for c in df.columns]
-                    rows = [[str(v) for v in r] for r in df.values.tolist()]
-                    page_no = s_idx + 1
-                    tables.append({
-                        "page": page_no,
-                        "table_index": page_no,
-                        "sheet_name": sheet_name,
-                        "headers": headers,
-                        "rows": rows,
-                        "extraction_method": "pandas_excel",
-                        "confidence": 0.99,
-                    })
-                    txt = f"Worksheet: {sheet_name}\n" + df.to_string(index=False)
-                    prev = images_dir / f"page_{page_no}.png"
-                    self._render_text_to_image(txt[:1600], prev)
-                    text_pages.append({
-                        "page": page_no,
-                        "text": txt,
-                        "is_scanned": False,
-                        "ocr_engine": "pandas_excel",
-                        "word_count": len(txt.split()),
-                        "preview_path": str(prev),
-                    })
+                # Legacy .xls via xlrd/pandas or HTML/tab fallback
+                loaded = False
+                if HAS_EXCEL_PANDAS:
+                    try:
+                        excel_file = pd.ExcelFile(str(file_path))
+                        for s_idx, sheet_name in enumerate(excel_file.sheet_names):
+                            df = pd.read_excel(excel_file, sheet_name=sheet_name).fillna("")
+                            headers = [str(c) for c in df.columns]
+                            rows = [[str(v) for v in r] for r in df.values.tolist()]
+                            page_no = s_idx + 1
+                            tables.append({
+                                "page": page_no,
+                                "table_index": page_no,
+                                "sheet_name": sheet_name,
+                                "headers": headers,
+                                "rows": rows,
+                                "extraction_method": "pandas_excel",
+                                "confidence": 0.99,
+                            })
+                            txt = f"Worksheet: {sheet_name}\n" + df.to_string(index=False)
+                            prev = images_dir / f"page_{page_no}.png"
+                            self._render_text_to_image(txt[:1600], prev)
+                            text_pages.append({
+                                "page": page_no,
+                                "text": txt,
+                                "is_scanned": False,
+                                "ocr_engine": "pandas_excel",
+                                "word_count": len(txt.split()),
+                                "preview_path": str(prev),
+                            })
+                        loaded = True
+                    except Exception:
+                        loaded = False
+                if not loaded:
+                    return self._parse_generic_text(file_path, images_dir)
             return {
                 "page_count": max(len(text_pages), 1),
                 "text_pages": text_pages,
@@ -773,13 +879,64 @@ class MultiFormatDocumentParser:
             "failed_pages": failed_pages,
         }
 
+    @classmethod
+    def _extract_delimited_tables_from_text(cls, content: str) -> List[Dict[str, Any]]:
+        """Detects pipe-separated, tab-separated, or multi-row CSV tables inside plain text files."""
+        tables: List[Dict[str, Any]] = []
+        lines = [ln.strip() for ln in (content or "").splitlines() if ln.strip()]
+        for delim in ("|", "\t", ","):
+            block: List[List[str]] = []
+            for ln in lines:
+                if delim == "|" and ln.startswith("|") and ln.endswith("|") and set(ln.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+                    continue
+                if ln.count(delim) >= 1:
+                    cells = [c.strip() for c in ln.strip("|").split(delim)]
+                    if len(cells) >= 2:
+                        block.append(cells)
+                elif len(block) >= 2:
+                    cleaned = cls._clean_table_matrix(block)
+                    if cleaned:
+                        headers, rows = cleaned
+                        tables.append({
+                            "page": 1,
+                            "table_index": len(tables) + 1,
+                            "headers": headers,
+                            "rows": rows,
+                            "extraction_method": f"text_delimited_{repr(delim)}",
+                            "confidence": 0.9,
+                        })
+                    block = []
+                else:
+                    block = []
+            if len(block) >= 2:
+                cleaned = cls._clean_table_matrix(block)
+                if cleaned:
+                    headers, rows = cleaned
+                    tables.append({
+                        "page": 1,
+                        "table_index": len(tables) + 1,
+                        "headers": headers,
+                        "rows": rows,
+                        "extraction_method": f"text_delimited_{repr(delim)}",
+                        "confidence": 0.9,
+                    })
+            if tables:
+                break
+        return tables
+
     def _parse_generic_text(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
-        try:
+        content = ""
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                content = file_path.read_text(encoding=enc)
+                break
+            except Exception:
+                continue
+        if not content:
             content = file_path.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            content = f"Binary document: {file_path.name}"
+        tables = self._extract_delimited_tables_from_text(content)
         preview_path = images_dir / "page_1.png"
-        self._render_text_to_image(content[:1500], preview_path)
+        self._render_text_to_image(content[:1600], preview_path)
         return {
             "page_count": 1,
             "text_pages": [{
@@ -790,7 +947,7 @@ class MultiFormatDocumentParser:
                 "word_count": len(content.split()),
                 "preview_path": str(preview_path),
             }],
-            "tables": [],
+            "tables": tables,
             "extracted_images": [],
         }
 

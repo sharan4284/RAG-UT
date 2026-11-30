@@ -94,6 +94,7 @@ class DocumentProcessor:
         worksheet_name: Optional[str] = None,
         operating_mode: Optional[str] = None,
         pdf_password: Optional[str] = None,
+        target_fields: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         start_time = time.time()
         document = (await db_session.execute(select(Document).where(Document.id == document_id))).scalar_one_or_none()
@@ -557,6 +558,7 @@ class DocumentProcessor:
                 domain=domain,
                 indexed_chunks=indexed_chunks,
                 existing_records=deduped,
+                target_fields=target_fields,
             )
             await self._step(
                 db_session, job, document_id, "retrieval", "completed", 82,

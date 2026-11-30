@@ -117,11 +117,17 @@ api.interceptors.response.use(
   },
   async (err) => {
     const orig = err.config;
-    if (err.response?.status === 401 && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
+    const ref = (() => {
+      try {
+        return window.localStorage.getItem(REFRESH_STORAGE_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+    if (err.response?.status === 401 && ref && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
       orig._retried = true;
       try {
-        const ref = window.localStorage.getItem(REFRESH_STORAGE_KEY) || '';
-        const headers = ref ? { Authorization: `Bearer ${ref}` } : {};
+        const headers = { Authorization: `Bearer ${ref}` };
         const r = await axios.post(`${getApiBase()}/auth/refresh`, null, { withCredentials: true, headers });
         if (r.data?.access_token) {
           setAuthTokens(r.data.access_token, r.data.refresh_token);
@@ -184,6 +190,7 @@ export const uploadFiles = async (files, onUploadProgress, options = {}) => {
   if (options.workbookPath) params.workbook_path = options.workbookPath;
   if (options.worksheetName) params.worksheet_name = options.worksheetName;
   if (options.pdfPassword) params.pdf_password = options.pdfPassword;
+  if (options.targetFields) params.target_fields = options.targetFields;
 
   return (
     await api.post('/upload', formData, {
@@ -204,6 +211,7 @@ export const processDocument = async (docId, options = {}) => {
   if (options.workbookPath) params.workbook_path = options.workbookPath;
   if (options.worksheetName) params.worksheet_name = options.worksheetName;
   if (options.pdfPassword) params.pdf_password = options.pdfPassword;
+  if (options.targetFields) params.target_fields = options.targetFields;
   return (await api.post(`/process/${docId}`, null, { params })).data;
 };
 
@@ -264,13 +272,45 @@ export const listExcelAudits = async (limit = 50) => (await api.get('/excel/audi
 export const getExcelDownloadUrl = (filePath = null) =>
   filePath ? `${getApiBase()}/excel/download?file_path=${encodeURIComponent(filePath)}` : `${getApiBase()}/excel/download`;
 
-function triggerBlobDownload(blobData, fallbackName, contentDisposition = '') {
+export const previewExcelWorkbook = async (filePath = null, worksheetName = null, limit = 500) =>
+  (await api.get('/excel/preview', {
+    params: {
+      ...(filePath ? { file_path: filePath } : {}),
+      ...(worksheetName ? { worksheet_name: worksheetName } : {}),
+      limit,
+    },
+  })).data;
+
+export const updateAuthorizedWorkbookBytes = async (fileObj, options = {}) => {
+  const fd = new FormData();
+  fd.append('workbook_file', fileObj);
+  if (options.documentId) fd.append('document_id', String(options.documentId));
+  if (options.documentIds?.length) fd.append('document_ids', options.documentIds.join(','));
+  if (options.recordIds?.length) fd.append('record_ids', options.recordIds.join(','));
+  if (options.worksheetName) fd.append('worksheet_name', options.worksheetName);
+  if (options.duplicateHandling) fd.append('duplicate_handling', options.duplicateHandling);
+  const resp = await api.post('/excel/update-bytes', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    responseType: 'blob',
+  });
+  let stats = null;
+  try {
+    const raw = resp.headers?.['x-excelflow-sync-stats'];
+    if (raw) stats = JSON.parse(raw);
+  } catch {}
+  return { blob: resp.data, stats };
+};
+
+function triggerBlobDownload(blobData, fallbackName, contentDisposition = '', mimeType = null) {
   let filename = fallbackName || 'ExcelFlow_Workbook.xlsx';
   const match = /filename="?([^";\n]+)"?/i.exec(contentDisposition || '');
   if (match && match[1]) filename = match[1].trim();
-  const url = window.URL.createObjectURL(new Blob([blobData], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  }));
+  const type =
+    mimeType ||
+    (filename.toLowerCase().endsWith('.csv')
+      ? 'text/csv; charset=utf-8'
+      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  const url = window.URL.createObjectURL(new Blob([blobData], { type }));
   const link = document.createElement('a');
   link.href = url;
   link.setAttribute('download', filename);
@@ -288,10 +328,50 @@ export const downloadActiveExcel = async (filePath = null, filename = 'ExcelFlow
   triggerBlobDownload(resp.data, filename, resp.headers?.['content-disposition']);
 };
 
-export const downloadDocumentExcel = async (docId, sourceFilename = 'Extracted_Data') => {
+export const downloadActiveCsv = async (filePath = null, worksheetName = null, filename = 'ExcelFlow_Workbook.csv') => {
+  const resp = await api.get('/excel/export-csv', {
+    params: {
+      ...(filePath ? { file_path: filePath } : {}),
+      ...(worksheetName ? { worksheet_name: worksheetName } : {}),
+    },
+    responseType: 'blob',
+  });
+  triggerBlobDownload(resp.data, filename, resp.headers?.['content-disposition'], 'text/csv; charset=utf-8');
+};
+
+export const downloadDocumentExcel = async (docId, sourceFilename = 'Extracted_Data', recordIds = null) => {
   const stem = String(sourceFilename || 'Extracted_Data').replace(/\.[^.]+$/, '');
-  const resp = await api.get(`/documents/${docId}/export-excel`, { responseType: 'blob' });
+  const resp = await api.get(`/documents/${docId}/export-excel`, {
+    params: recordIds?.length ? { record_ids: recordIds.join(',') } : {},
+    responseType: 'blob',
+  });
   triggerBlobDownload(resp.data, `${stem}_extracted.xlsx`, resp.headers?.['content-disposition']);
+};
+
+export const downloadDocumentCsv = async (docId, sourceFilename = 'Extracted_Data', recordIds = null) => {
+  const stem = String(sourceFilename || 'Extracted_Data').replace(/\.[^.]+$/, '');
+  const resp = await api.get(`/documents/${docId}/export-csv`, {
+    params: recordIds?.length ? { record_ids: recordIds.join(',') } : {},
+    responseType: 'blob',
+  });
+  triggerBlobDownload(resp.data, `${stem}_extracted.csv`, resp.headers?.['content-disposition'], 'text/csv; charset=utf-8');
+};
+
+export const downloadDataset = async (format = 'xlsx', documentIds = null) => {
+  const ext = format === 'csv' ? 'csv' : 'xlsx';
+  const resp = await api.get('/documents/export-dataset', {
+    params: {
+      format: ext,
+      ...(documentIds?.length ? { document_ids: documentIds.join(',') } : {}),
+    },
+    responseType: 'blob',
+  });
+  triggerBlobDownload(
+    resp.data,
+    `ExcelFlow_Dataset.${ext}`,
+    resp.headers?.['content-disposition'],
+    ext === 'csv' ? 'text/csv; charset=utf-8' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  );
 };
 
 // ── Bidirectional Excel Sync & Conflicts ───────────────────────────────────
