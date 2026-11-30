@@ -945,6 +945,18 @@ class ExcelFlowE2ETests(unittest.TestCase):
             self.assertEqual(dl_r.status_code, 200)
             self.assertGreater(len(dl_r.content), 1000)
 
+            # Verify direct per-document .xlsx export endpoint works independently of workbook connection
+            exp_r = client.get(f"/api/documents/{auto_det['id']}/export-excel", headers=fresh_headers)
+            self.assertEqual(exp_r.status_code, 200)
+            exp_wb = openpyxl.load_workbook(io.BytesIO(exp_r.content), read_only=True)
+            try:
+                self.assertIn("Extracted_Data", exp_wb.sheetnames)
+                exp_rows = [[c for c in r] for r in exp_wb["Extracted_Data"].iter_rows(values_only=True)]
+                exp_flat = " ".join(str(c) for r in exp_rows for c in r if c is not None)
+                self.assertIn("WB-8801", exp_flat)
+            finally:
+                exp_wb.close()
+
     def test_08_disconnect_pending_queue_retry_synonyms_and_excel_agent(self):
         """
         Tests explicit Excel Disconnect -> Persistent Pending Queue -> Automatic Replay on Reconnect

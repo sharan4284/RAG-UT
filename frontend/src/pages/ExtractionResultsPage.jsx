@@ -7,7 +7,8 @@ import {
   listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
-  updateExcelWorkbook, getDashboardSummary, getPagePreviewUrl, getExcelDownloadUrl, formatApiError
+  updateExcelWorkbook, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
+  downloadDocumentExcel, formatApiError
 } from '../services/api';
 
 export default function ExtractionResultsPage() {
@@ -217,14 +218,30 @@ export default function ExtractionResultsPage() {
             <Send size={14} /> {syncing ? 'Updating Excel...' : 'Update Excel Now'}
           </button>
           {dash?.workbook_connected && (
-            <a
-              href={getExcelDownloadUrl(dash.workbook_path)}
-              download={dash.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+            <button
+              type="button"
               className="btn btn-secondary"
-              style={{ textDecoration: 'none' }}
+              onClick={() =>
+                downloadActiveExcel(dash.workbook_path, dash.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((err) =>
+                  setBanner({ type: 'danger', text: formatApiError(err) })
+                )
+              }
             >
-              <Download size={14} /> Download Excel
-            </a>
+              <Download size={14} /> Download Connected Excel
+            </button>
+          )}
+          {selectedId && records.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() =>
+                downloadDocumentExcel(selectedId, docDetail?.filename || 'Extracted_Data').catch((err) =>
+                  setBanner({ type: 'danger', text: formatApiError(err) })
+                )
+              }
+            >
+              <Download size={14} /> Download Document (.xlsx)
+            </button>
           )}
         </div>
       </div>

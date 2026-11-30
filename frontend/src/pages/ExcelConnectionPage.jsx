@@ -7,7 +7,7 @@ import {
 import {
   getExcelEnvironment, browseExcelFilesystem, browseExcelDialog, connectExcelWorkbook,
   autoConnectExcel, createExcelWorkbook, createExcelWorksheet, openWorkbookInDesktop,
-  getExcelDownloadUrl, listConnectedWorkbooks, disconnectWorkbook, disconnectActiveExcel,
+  downloadActiveExcel, listConnectedWorkbooks, disconnectWorkbook, disconnectActiveExcel,
   listPendingExcelUpdates, retryPendingExcelUpdates, listExcelAudits,
   syncFromWorkbook, listSyncConflicts, resolveSyncConflict,
   getUserSettings, formatApiError
@@ -437,14 +437,17 @@ export default function ExcelConnectionPage() {
             <ExternalLink size={14} /> Open Workbook
           </button>
           {activeWb && (
-            <a
-              href={getExcelDownloadUrl(activeWb.file_path)}
-              download={activeWb.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+            <button
+              type="button"
               className="btn btn-secondary"
-              style={{ textDecoration: 'none' }}
+              onClick={() =>
+                downloadActiveExcel(activeWb.file_path, activeWb.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((err) =>
+                  setBanner({ type: 'danger', text: formatApiError(err) })
+                )
+              }
             >
               <Download size={14} /> Download Excel
-            </a>
+            </button>
           )}
           <button className="btn btn-danger" onClick={handleDisconnectActive} disabled={busy || !activeWb}>
             <Unplug size={14} /> Disconnect
@@ -756,14 +759,17 @@ export default function ExcelConnectionPage() {
                       <button className="btn btn-secondary btn-sm" onClick={() => handleOpenDesktop(wb.file_path)}>
                         <ExternalLink size={13} /> Open Workbook
                       </button>
-                      <a
-                        href={getExcelDownloadUrl(wb.file_path)}
-                        download={wb.workbook_name}
+                      <button
+                        type="button"
                         className="btn btn-secondary btn-sm"
-                        style={{ textDecoration: 'none' }}
+                        onClick={() =>
+                          downloadActiveExcel(wb.file_path, wb.workbook_name).catch((err) =>
+                            setBanner({ type: 'danger', text: formatApiError(err) })
+                          )
+                        }
                       >
                         <Download size={13} /> Download
-                      </a>
+                      </button>
                       <button className="btn btn-danger btn-sm" onClick={() => handleDeleteWorkbook(wb.id)} title="Remove workbook">
                         <Trash2 size={13} />
                       </button>

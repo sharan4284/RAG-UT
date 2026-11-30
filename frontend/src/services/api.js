@@ -264,6 +264,36 @@ export const listExcelAudits = async (limit = 50) => (await api.get('/excel/audi
 export const getExcelDownloadUrl = (filePath = null) =>
   filePath ? `${getApiBase()}/excel/download?file_path=${encodeURIComponent(filePath)}` : `${getApiBase()}/excel/download`;
 
+function triggerBlobDownload(blobData, fallbackName, contentDisposition = '') {
+  let filename = fallbackName || 'ExcelFlow_Workbook.xlsx';
+  const match = /filename="?([^";\n]+)"?/i.exec(contentDisposition || '');
+  if (match && match[1]) filename = match[1].trim();
+  const url = window.URL.createObjectURL(new Blob([blobData], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+}
+
+export const downloadActiveExcel = async (filePath = null, filename = 'ExcelFlow_Workbook.xlsx') => {
+  const resp = await api.get('/excel/download', {
+    params: filePath ? { file_path: filePath } : {},
+    responseType: 'blob',
+  });
+  triggerBlobDownload(resp.data, filename, resp.headers?.['content-disposition']);
+};
+
+export const downloadDocumentExcel = async (docId, sourceFilename = 'Extracted_Data') => {
+  const stem = String(sourceFilename || 'Extracted_Data').replace(/\.[^.]+$/, '');
+  const resp = await api.get(`/documents/${docId}/export-excel`, { responseType: 'blob' });
+  triggerBlobDownload(resp.data, `${stem}_extracted.xlsx`, resp.headers?.['content-disposition']);
+};
+
 // ── Bidirectional Excel Sync & Conflicts ───────────────────────────────────
 export const syncFromWorkbook = async () => (await api.post('/excel/sync-from-workbook')).data;
 export const listSyncConflicts = async (status = 'open') =>

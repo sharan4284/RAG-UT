@@ -2059,3 +2059,50 @@ async def download_active_excel_workbook(
         filename=resolved.name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@router.get("/documents/{document_id}/export-excel")
+async def export_document_to_excel(
+    document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)
+):
+    """Exports any processed document's extracted tables and records directly as a formatted .xlsx file."""
+    sid = get_session_id(request, response)
+    doc = (
+        await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))
+    ).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    records = (
+        await db.execute(
+            select(ExtractedData)
+            .where(ExtractedData.document_id == document_id, ExtractedData.validation_status != "rejected")
+            .order_by(ExtractedData.page_number, ExtractedData.id)
+        )
+    ).scalars().all()
+    tables = (
+        await db.execute(
+            select(ExtractedTable)
+            .where(ExtractedTable.document_id == document_id)
+            .order_by(ExtractedTable.page_number, ExtractedTable.table_index)
+        )
+    ).scalars().all()
+
+    payload = _build_excel_payload(records, doc.filename)
+    table_dicts = [
+        {
+            "page_number": t.page_number,
+            "headers": json.loads(t.headers_json or "[]"),
+            "rows": json.loads(t.rows_json or "[]"),
+        }
+        for t in tables
+    ]
+    xlsx_bytes = await asyncio.to_thread(
+        ExcelAutomationEngine.export_records_to_xlsx_bytes, doc.filename, table_dicts, payload
+    )
+    out_name = f"{Path(doc.filename).stem}_extracted.xlsx"
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+    )

@@ -1620,3 +1620,63 @@ class ExcelAutomationEngine:
             else:
                 types[h] = "Text"
         return types
+
+    @classmethod
+    def export_records_to_xlsx_bytes(
+        cls,
+        doc_name: str,
+        tables: List[Dict[str, Any]],
+        records: List[Dict[str, Any]],
+    ) -> bytes:
+        """Generates an in-memory styled .xlsx workbook from extracted document tables and records."""
+        import io
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Extracted_Data"
+        ws.views.sheetView[0].showGridLines = True
+
+        source_headers = cls._collect_source_fields(records) if records else ["Field Name", "Extracted Value", "Page", "Source Document"]
+        cls._write_styled_headers_openpyxl(ws, source_headers)
+        for idx, rec in enumerate(records, start=2):
+            flat = cls._record_to_flat_dict(rec)
+            vals = [cls._parse_typed_cell(h, flat.get(h, "")) for h in source_headers]
+            cls._write_row_openpyxl(ws, idx, source_headers, vals, rec)
+        ws.freeze_panes = "A2"
+        if source_headers:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(source_headers))}{max(1, len(records) + 1)}"
+        cls._autofit_columns(ws)
+
+        used_names = {ws.title.lower()}
+        for t_idx, tbl in enumerate(tables or [], start=1):
+            headers = [str(h) for h in (tbl.get("headers") or []) if str(h).strip()]
+            rows = tbl.get("rows") or []
+            if not headers and not rows:
+                continue
+            if not headers and rows:
+                headers = [f"Col_{i + 1}" for i in range(len(rows[0]))]
+            base_name = cls.sanitize_sheet_name(f"Table_{t_idx}_p{tbl.get('page_number', 1)}")
+            sname = base_name
+            suffix = 1
+            while sname.lower() in used_names:
+                sname = cls.sanitize_sheet_name(f"{base_name[:26]}_{suffix}")
+                suffix += 1
+            used_names.add(sname.lower())
+            tws = wb.create_sheet(title=sname)
+            tws.views.sheetView[0].showGridLines = True
+            cls._write_styled_headers_openpyxl(tws, headers)
+            for r_off, row_vals in enumerate(rows, start=2):
+                padded = [
+                    cls._parse_typed_cell(headers[c_i], row_vals[c_i] if c_i < len(row_vals) else "")
+                    for c_i in range(len(headers))
+                ]
+                cls._write_row_openpyxl(tws, r_off, headers, padded, {"validation_status": "valid"})
+            tws.freeze_panes = "A2"
+            if headers:
+                tws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(rows) + 1)}"
+            cls._autofit_columns(tws)
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        wb.close()
+        return buf.getvalue()

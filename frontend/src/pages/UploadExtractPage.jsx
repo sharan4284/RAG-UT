@@ -2,12 +2,13 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   UploadCloud, FileText, Image, X, Play, CheckCircle2, AlertCircle,
-  Clock, Trash2, RefreshCw
+  Clock, Trash2, RefreshCw, Download
 } from 'lucide-react';
 import {
   uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
   openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
-  getProcessingStatus, getWebSocketProcessingUrl, getExcelDownloadUrl, formatApiError
+  getProcessingStatus, getWebSocketProcessingUrl, downloadActiveExcel,
+  downloadDocumentExcel, formatApiError
 } from '../services/api';
 
 export default function UploadExtractPage() {
@@ -247,14 +248,17 @@ export default function UploadExtractPage() {
               >
                 Open in Excel
               </button>
-              <a
-                href={getExcelDownloadUrl(dash.workbook_path)}
-                download={dash.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+              <button
+                type="button"
                 className="btn btn-primary btn-sm"
-                style={{ textDecoration: 'none' }}
+                onClick={() =>
+                  downloadActiveExcel(dash.workbook_path, dash.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((e) =>
+                    setError(formatApiError(e))
+                  )
+                }
               >
-                Download Excel
-              </a>
+                <Download size={14} /> Download Excel
+              </button>
             </>
           ) : (
             <button
@@ -477,6 +481,16 @@ export default function UploadExtractPage() {
                         </button>
                         <button className="btn btn-secondary btn-sm" onClick={() => setActiveDocId(d.id)}>Track</button>
                         <Link to={`/extracted-data?id=${d.id}`} className="btn btn-secondary btn-sm">Data</Link>
+                        {d.status === 'completed' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => downloadDocumentExcel(d.id, d.filename).catch((e) => setError(formatApiError(e)))}
+                            title="Download extracted Excel (.xlsx)"
+                          >
+                            <Download size={13} /> .xlsx
+                          </button>
+                        )}
                         <button className="btn btn-secondary btn-sm" onClick={() => handleReprocess(d.id)} title="Re-run Extract & Update Excel">
                           <Play size={13} />
                         </button>

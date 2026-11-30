@@ -2,11 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2, AlertCircle, UploadCloud, FileSpreadsheet, ArrowRight, RefreshCw,
-  Play, Laptop, BookOpen
+  Play, Laptop, BookOpen, Download
 } from 'lucide-react';
 import {
   getDashboardSummary, autoConnectExcel, openWorkbookInDesktop,
-  getExcelDownloadUrl, formatApiError
+  downloadActiveExcel, formatApiError
 } from '../services/api';
 
 export default function DashboardPage() {
@@ -126,14 +126,17 @@ export default function DashboardPage() {
                 <button className="btn btn-primary btn-sm" onClick={handleOpenExcel}>
                   Open Workbook in Excel
                 </button>
-                <a
-                  href={getExcelDownloadUrl(data.workbook_path)}
-                  download={data.workbook_name || 'ExcelFlow_Workbook.xlsx'}
+                <button
+                  type="button"
                   className="btn btn-secondary btn-sm"
-                  style={{ textDecoration: 'none' }}
+                  onClick={() =>
+                    downloadActiveExcel(data.workbook_path, data.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((err) =>
+                      setError(formatApiError(err))
+                    )
+                  }
                 >
-                  Download Excel
-                </a>
+                  <Download size={14} /> Download Excel
+                </button>
               </>
             ) : (
               <button className="btn btn-primary btn-sm" onClick={handleAutoConnectAndLaunch} disabled={connecting}>

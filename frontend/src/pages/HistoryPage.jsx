@@ -2,9 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import {
   RefreshCw, Search, ChevronDown, ChevronRight, ExternalLink,
-  CheckCircle2, AlertCircle, Clock, Eye
+  CheckCircle2, AlertCircle, Clock, Eye, Download
 } from 'lucide-react';
-import { getProcessingHistory, openWorkbookInDesktop, formatApiError } from '../services/api';
+import {
+  getProcessingHistory, openWorkbookInDesktop, downloadActiveExcel,
+  downloadDocumentExcel, formatApiError
+} from '../services/api';
 
 function statusBadgeClass(val) {
   if (val === 'completed' || val === 'synchronized' || val === 'Synchronized') return 'badge-success';
@@ -195,10 +198,25 @@ export default function HistoryPage() {
                           {item.error || 'None'}
                         </td>
                         <td>
-                          <div style={{ display: 'flex', gap: 6 }}>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                             <Link to={`/extracted-data?id=${item.document_id}`} className="btn btn-secondary btn-sm">
                               <Eye size={13} /> Inspect
                             </Link>
+                            {item.extraction_status === 'completed' && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() => {
+                                  const fn = item.destination_path
+                                    ? downloadActiveExcel(item.destination_path, item.destination_workbook || 'ExcelFlow_Workbook.xlsx')
+                                    : downloadDocumentExcel(item.document_id, item.filename);
+                                  fn.catch((err) => setError(formatApiError(err)));
+                                }}
+                                title="Download Excel (.xlsx)"
+                              >
+                                <Download size={13} /> Excel
+                              </button>
+                            )}
                             {item.destination_path && (
                               <button
                                 className="btn btn-secondary btn-sm"
