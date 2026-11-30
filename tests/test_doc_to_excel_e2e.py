@@ -699,7 +699,7 @@ class ExcelFlowE2ETests(unittest.TestCase):
             self.skipTest(f"Live Excel COM automation unavailable in this environment: {exc}")
 
         try:
-            env = ExcelAutomationEngine.detect_excel_installation()
+            env = ExcelAutomationEngine.detect_excel_installation(force_refresh=True)
             self.assertGreaterEqual(env["open_workbooks_count"], 1)
 
             info = ExcelAutomationEngine.inspect_workbook(str(live_wb_path))

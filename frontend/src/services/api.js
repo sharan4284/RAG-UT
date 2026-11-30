@@ -1,9 +1,49 @@
 import axios from 'axios';
 
-const RAW_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const RAW_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
 const RAW_WS_URL = (import.meta.env.VITE_WS_URL || '').trim().replace(/\/+$/, '');
-export const API_ORIGIN = RAW_API_URL;
-const API_BASE = RAW_API_URL ? `${RAW_API_URL}/api` : '/api';
+const RUNTIME_API_KEY = 'excelflow_runtime_api_url';
+
+function normalizeApiOrigin(raw) {
+  const val = (raw || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (!val) return '';
+  if (/^https?:\/\//i.test(val)) return val;
+  return `https://${val}`;
+}
+
+export function getEffectiveApiOrigin() {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const qApi = params.get('api');
+    if (qApi) {
+      const norm = normalizeApiOrigin(qApi);
+      if (norm) window.localStorage.setItem(RUNTIME_API_KEY, norm);
+      return norm;
+    }
+    const stored = normalizeApiOrigin(window.localStorage.getItem(RUNTIME_API_KEY) || '');
+    if (stored) return stored;
+  } catch {}
+  return RAW_API_URL;
+}
+
+export function setRuntimeApiUrl(rawUrl) {
+  const norm = normalizeApiOrigin(rawUrl);
+  try {
+    if (norm) {
+      window.localStorage.setItem(RUNTIME_API_KEY, norm);
+    } else {
+      window.localStorage.removeItem(RUNTIME_API_KEY);
+    }
+  } catch {}
+  return norm;
+}
+
+export function getApiBase() {
+  const origin = getEffectiveApiOrigin();
+  return origin ? `${origin}/api` : '/api';
+}
+
+export const API_ORIGIN = getEffectiveApiOrigin();
 
 const TOKEN_STORAGE_KEY = 'excelflow_access_token';
 const REFRESH_STORAGE_KEY = 'excelflow_refresh_token';
@@ -46,12 +86,12 @@ export function getWorkspaceSessionHeader() {
 }
 
 const api = axios.create({
-  baseURL: API_BASE,
   timeout: 120000,
   withCredentials: true,
 });
 
 api.interceptors.request.use((config) => {
+  if (!config.baseURL) config.baseURL = getApiBase();
   const tok = getStoredToken();
   if (tok && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${tok}`;
@@ -70,7 +110,7 @@ api.interceptors.response.use(
       resp.data.trim().startsWith('<')
     ) {
       return Promise.reject(
-        new Error('Backend API URL is not connected. Set VITE_API_URL in Vercel Environment Variables or run locally.')
+        new Error('Backend API URL is not connected. Enter your deployed Render/FastAPI Backend URL above or set VITE_API_URL.')
       );
     }
     return resp;
@@ -82,7 +122,7 @@ api.interceptors.response.use(
       try {
         const ref = window.localStorage.getItem(REFRESH_STORAGE_KEY) || '';
         const headers = ref ? { Authorization: `Bearer ${ref}` } : {};
-        const r = await axios.post(`${API_BASE}/auth/refresh`, null, { withCredentials: true, headers });
+        const r = await axios.post(`${getApiBase()}/auth/refresh`, null, { withCredentials: true, headers });
         if (r.data?.access_token) {
           setAuthTokens(r.data.access_token, r.data.refresh_token);
           orig.headers.Authorization = `Bearer ${r.data.access_token}`;
@@ -101,10 +141,11 @@ export function formatApiError(err) {
   const detail = err.response?.data?.detail;
   if (detail) return detail;
   const status = err.response?.status;
+  const effOrigin = getEffectiveApiOrigin();
   if (status === 500 || status === 502 || status === 504 || err.code === 'ERR_NETWORK') {
-    return API_ORIGIN
-      ? `Backend server (${API_ORIGIN}) is unreachable right now. Retry shortly.`
-      : 'Backend server is not reachable on port 8000. Run start.bat or launch uvicorn and retry.';
+    return effOrigin
+      ? `Backend server (${effOrigin}) is unreachable right now. Retry shortly.`
+      : 'Backend server is not reachable. Connect a live backend URL or run locally on port 8000.';
   }
   return err.message || 'Request failed.';
 }
@@ -177,7 +218,7 @@ export const getDocumentStructuredJson = async (docId) => (await api.get(`/docum
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;
-export const getPagePreviewUrl = (docId, pageNum = 1) => `${API_BASE}/documents/${docId}/pages/${pageNum}/preview`;
+export const getPagePreviewUrl = (docId, pageNum = 1) => `${getApiBase()}/documents/${docId}/pages/${pageNum}/preview`;
 
 export const getExtractedData = async (docId, validationStatus = null) => {
   const params = {};
@@ -221,7 +262,7 @@ export const suggestExcelMapping = async (docId, filePath = null, worksheetName 
 export const updateExcelWorkbook = async (payload) => (await api.post('/excel/update', payload)).data;
 export const listExcelAudits = async (limit = 50) => (await api.get('/excel/audits', { params: { limit } })).data;
 export const getExcelDownloadUrl = (filePath = null) =>
-  filePath ? `${API_BASE}/excel/download?file_path=${encodeURIComponent(filePath)}` : `${API_BASE}/excel/download`;
+  filePath ? `${getApiBase()}/excel/download?file_path=${encodeURIComponent(filePath)}` : `${getApiBase()}/excel/download`;
 
 // ── Bidirectional Excel Sync & Conflicts ───────────────────────────────────
 export const syncFromWorkbook = async () => (await api.post('/excel/sync-from-workbook')).data;
@@ -230,13 +271,6 @@ export const listSyncConflicts = async (status = 'open') =>
 export const resolveSyncConflict = async (conflictId, resolution) =>
   (await api.post(`/excel/conflicts/${conflictId}/resolve`, { resolution })).data;
 
-// ── Paired Windows Excel Agent Management ──────────────────────────────────
-export const generateAgentPairingCode = async (deviceName = null) =>
-  (await api.post('/agent/pair-code', deviceName ? { device_name: deviceName } : {})).data;
-export const listPairedAgents = async () => (await api.get('/agent/devices')).data;
-export const revokePairedAgent = async (agentId) => (await api.delete(`/agent/devices/${agentId}`)).data;
-export const getAgentBundleDownloadUrl = () => `${API_BASE}/agent/download-bundle`;
-
 // ── History & Settings ─────────────────────────────────────────────────────
 export const getProcessingHistory = async (limit = 50) => (await api.get('/history', { params: { limit } })).data;
 export const getUserSettings = async () => (await api.get('/settings')).data;
@@ -244,8 +278,9 @@ export const updateUserSettings = async (payload) => (await api.put('/settings',
 
 function deriveWsBase() {
   if (RAW_WS_URL) return RAW_WS_URL;
-  if (RAW_API_URL) {
-    return RAW_API_URL.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  const origin = getEffectiveApiOrigin();
+  if (origin) {
+    return origin.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
   }
   const loc = window.location;
   const protocol = loc.protocol === 'https:' ? 'wss:' : 'ws:';

@@ -68,7 +68,7 @@ export default function AuthModal({ open, onClose, onSuccess }) {
         </div>
 
         <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 14 }}>
-          Each signed-in user gets completely isolated documents, RAG vector namespaces, Excel history, and paired Windows Excel Agents.
+          Each signed-in user gets completely isolated documents, RAG vector namespaces, Excel workbooks, and sync history.
         </p>
 
         <div className="tabs" style={{ marginBottom: 14 }}>

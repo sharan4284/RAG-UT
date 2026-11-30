@@ -153,7 +153,7 @@ export default function DashboardPage() {
         )}
       </div>
 
-      {/* How to Use ExcelFlow & Paired Windows Excel Agent Guide */}
+      {/* How to Use ExcelFlow & Automated Sync Guide */}
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
           <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
@@ -161,15 +161,13 @@ export default function DashboardPage() {
           </div>
           <span className={`badge ${data?.agent_online || data?.excel_installed ? 'badge-success' : 'badge-neutral'}`}>
             <Laptop size={12} />{' '}
-            {data?.agent_online
-              ? `Paired Windows Agent Online (${data.agent_device || 'Remote PC'})`
-              : data?.excel_installed
-              ? 'Local Windows COM Active — Agent Pairing Not Required Locally'
-              : 'Cloud Server — Pair Windows Excel Agent in Excel Connection'}
+            {data?.excel_installed
+              ? 'Microsoft Excel Desktop Ready (Auto COM)'
+              : 'Cloud Server Mode — Excel (.xlsx) Export Ready'}
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginBottom: 12 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
           <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
             <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>1. Connect Microsoft Excel</div>
             <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
@@ -188,15 +186,6 @@ export default function DashboardPage() {
               ExcelFlow indexes chunks into ChromaDB, maps columns automatically, inserts & saves rows in Microsoft Excel, verifies cells, and lets you <strong>Download</strong> or pull manual Excel edits anytime.
             </p>
           </div>
-        </div>
-
-        <div style={{ padding: '10px 14px', borderRadius: 10, background: 'rgba(37, 99, 235, 0.06)', border: '1px solid rgba(37, 99, 235, 0.2)', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-          <strong>What is the Paired Windows Excel Agent?</strong>{' '}
-          {data?.excel_installed && !data?.agent_online ? (
-            <>Because you are running ExcelFlow directly on Windows, your local backend controls Microsoft Excel Desktop directly via COM — <strong>you do NOT need to pair the agent here</strong>. The Paired Windows Agent (<code>ExcelFlow_Windows_Agent.zip</code> in <em>Excel Connection</em>) is only needed when opening a cloud-hosted Vercel link so the cloud app can talk back to Microsoft Excel on your PC over encrypted WebSocket.</>
-          ) : (
-            <>Cloud hosts cannot reach Microsoft Excel installed on your computer. Download <code>ExcelFlow_Windows_Agent.zip</code> on <em>Excel Connection</em>, generate a 10-minute pairing code, and run it on your Windows PC so it bridges your local Microsoft Excel Desktop to the cloud over outbound WebSocket (<code>/api/agent/ws</code>).</>
-          )}
         </div>
       </div>
 

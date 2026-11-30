@@ -21,7 +21,7 @@ services:
       - key: EXCELFLOW_SECRET_KEY
         generateValue: true
       - key: ALLOWED_ORIGIN_REGEX
-        value: ^https://[a-zA-Z0-9-]+\.vercel\.app$
+        value: ^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

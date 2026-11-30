@@ -14,7 +14,7 @@ import {
   LogOut,
 } from 'lucide-react';
 
-import { getDetailedHealth, getCurrentUser, logoutUser } from './services/api';
+import { getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
 import AuthModal from './components/AuthModal';
 
 import DashboardPage from './pages/DashboardPage';
@@ -43,6 +43,7 @@ export default function App() {
   const [offline, setOffline] = useState(false);
   const [authInfo, setAuthInfo] = useState(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [backendInput, setBackendInput] = useState(() => getEffectiveApiOrigin());
   const location = useLocation();
 
   useEffect(() => {
@@ -75,6 +76,16 @@ export default function App() {
     await pollHealth();
     window.location.reload();
   };
+
+  const handleConnectBackend = (e) => {
+    e.preventDefault();
+    setRuntimeApiUrl(backendInput);
+    window.location.reload();
+  };
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1'].includes(window.location.hostname);
 
   const activeNav = NAV_ITEMS.find((n) => n.path === location.pathname) || NAV_ITEMS[0];
   const wbConnected = health?.connected_workbook?.connected;
@@ -183,6 +194,39 @@ export default function App() {
         </header>
 
         <main className="page-content">
+          {offline && !isLocalHost && (
+            <div className="card" style={{ marginBottom: 16, borderColor: 'rgba(220, 38, 38, 0.25)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 8 }}>
+                <div>
+                  <strong style={{ fontSize: '0.94rem' }}>Connect Public Cloud Backend</strong>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                    This Vercel site hosts the UI. Paste your deployed Render / FastAPI backend URL below so uploads, RAG search, and Excel exports run for everyone.
+                  </div>
+                </div>
+                <a
+                  href="https://render.com/deploy?repo=https://github.com/sharan4284/RAG-UT"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{ textDecoration: 'none' }}
+                >
+                  Deploy Backend on Render
+                </a>
+              </div>
+              <form onSubmit={handleConnectBackend} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 240 }}
+                  value={backendInput}
+                  onChange={(e) => setBackendInput(e.target.value)}
+                  placeholder="https://excelflow-backend.onrender.com"
+                />
+                <button type="submit" className="btn btn-primary btn-sm">
+                  Connect Backend
+                </button>
+              </form>
+            </div>
+          )}
           <Routes>
             <Route path="/" element={<DashboardPage />} />
             <Route path="/upload" element={<UploadExtractPage />} />

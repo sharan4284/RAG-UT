@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Save, FolderOpen, RefreshCw } from 'lucide-react';
 import {
-  getUserSettings, updateUserSettings, browseExcelDialog, formatApiError
+  getUserSettings, updateUserSettings, browseExcelDialog,
+  getEffectiveApiOrigin, setRuntimeApiUrl, formatApiError
 } from '../services/api';
 
 export default function SettingsPage() {
@@ -17,6 +18,7 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState(null);
+  const [apiOriginInput, setApiOriginInput] = useState(() => getEffectiveApiOrigin());
 
   const loadSettings = async () => {
     try {
@@ -225,6 +227,43 @@ export default function SettingsPage() {
           </button>
         </div>
       </form>
+
+      <div className="card" style={{ maxWidth: 820, marginTop: 18 }}>
+        <h3 className="card-title" style={{ marginBottom: 6 }}>Cloud Backend Endpoint (Hosted UI)</h3>
+        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
+          Leave blank when running locally (Vite proxies <code>/api</code> automatically). On a hosted Vercel URL, paste your deployed FastAPI backend URL (e.g. from Render) to connect immediately.
+        </p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 240 }}
+            value={apiOriginInput}
+            onChange={(e) => setApiOriginInput(e.target.value)}
+            placeholder="https://excelflow-backend.onrender.com"
+          />
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              setRuntimeApiUrl(apiOriginInput);
+              window.location.reload();
+            }}
+          >
+            Apply Backend URL
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              setRuntimeApiUrl('');
+              setApiOriginInput('');
+              window.location.reload();
+            }}
+          >
+            Reset to Default
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

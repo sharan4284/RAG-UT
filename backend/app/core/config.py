@@ -42,7 +42,9 @@ class Settings(BaseSettings):
     # Security, CORS & Multi-User Production Settings
     secret_key: str = os.environ.get("EXCELFLOW_SECRET_KEY", "")
     allowed_origins: str = os.environ.get("ALLOWED_ORIGINS", "")
-    allowed_origin_regex: str = os.environ.get("ALLOWED_ORIGIN_REGEX", r"^https://[a-zA-Z0-9-]+\.vercel\.app$")
+    allowed_origin_regex: str = os.environ.get(
+        "ALLOWED_ORIGIN_REGEX", r"^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$"
+    )
     public_api_url: str = os.environ.get("PUBLIC_API_URL", "")
     access_token_exp_minutes: int = 120
     refresh_token_exp_days: int = 7

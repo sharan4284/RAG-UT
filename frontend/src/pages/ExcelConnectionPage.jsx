@@ -2,14 +2,13 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   FileSpreadsheet, FolderOpen, Plus, RefreshCw, ExternalLink, Download,
   Trash2, CheckCircle2, AlertCircle, Layers, ShieldCheck, Unplug, Play,
-  Folder, ArrowUp, X, Laptop, Key, Copy, ArrowRightLeft, BookOpen
+  Folder, ArrowUp, X, ArrowRightLeft, BookOpen
 } from 'lucide-react';
 import {
   getExcelEnvironment, browseExcelFilesystem, browseExcelDialog, connectExcelWorkbook,
   autoConnectExcel, createExcelWorkbook, createExcelWorksheet, openWorkbookInDesktop,
   getExcelDownloadUrl, listConnectedWorkbooks, disconnectWorkbook, disconnectActiveExcel,
   listPendingExcelUpdates, retryPendingExcelUpdates, listExcelAudits,
-  generateAgentPairingCode, listPairedAgents, revokePairedAgent, getAgentBundleDownloadUrl,
   syncFromWorkbook, listSyncConflicts, resolveSyncConflict,
   getUserSettings, formatApiError
 } from '../services/api';
@@ -29,10 +28,7 @@ export default function ExcelConnectionPage() {
   const [workbooks, setWorkbooks] = useState([]);
   const [pendingQueue, setPendingQueue] = useState([]);
   const [audits, setAudits] = useState([]);
-  const [pairedAgents, setPairedAgents] = useState([]);
   const [conflicts, setConflicts] = useState([]);
-  const [pairCodeData, setPairCodeData] = useState(null);
-  const [pairingDeviceName, setPairingDeviceName] = useState('');
   const [settings, setSettings] = useState(null);
   const [livePreview, setLivePreview] = useState(null);
 
@@ -63,13 +59,12 @@ export default function ExcelConnectionPage() {
 
   const loadAll = async (forceRefresh = false) => {
     try {
-      const [envData, wbList0, pendingList, auditList, cfg, agentList, conflictList] = await Promise.all([
+      const [envData, wbList0, pendingList, auditList, cfg, conflictList] = await Promise.all([
         getExcelEnvironment(forceRefresh),
         listConnectedWorkbooks(),
         listPendingExcelUpdates().catch(() => []),
         listExcelAudits(25),
         getUserSettings(),
-        listPairedAgents().catch(() => []),
         listSyncConflicts('open').catch(() => []),
       ]);
       let wbList = wbList0;
@@ -98,7 +93,6 @@ export default function ExcelConnectionPage() {
       setPendingQueue(pendingList);
       setAudits(auditList);
       setSettings(cfg);
-      setPairedAgents(Array.isArray(agentList) ? agentList : []);
       setConflicts(Array.isArray(conflictList) ? conflictList : []);
       setOperatingMode(cfg.operating_mode || 'auto');
       setSeparateTabPerDoc(Boolean(cfg.separate_worksheet_per_doc));
@@ -119,33 +113,6 @@ export default function ExcelConnectionPage() {
   useEffect(() => {
     loadAll();
   }, []);
-
-  const handleGeneratePairCode = async () => {
-    try {
-      setBusy(true);
-      setBanner(null);
-      const res = await generateAgentPairingCode(pairingDeviceName.trim() || null);
-      setPairCodeData(res);
-      setBanner({ type: 'success', text: `Generated one-time pairing code ${res.pairing_code}. Run the Windows Excel Agent to link this PC.` });
-    } catch (err) {
-      setBanner({ type: 'danger', text: formatApiError(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRevokeAgent = async (agentId) => {
-    try {
-      setBusy(true);
-      await revokePairedAgent(agentId);
-      setBanner({ type: 'info', text: `Revoked paired Windows Excel Agent #${agentId}.` });
-      await loadAll(true);
-    } catch (err) {
-      setBanner({ type: 'danger', text: formatApiError(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleSyncFromWorkbook = async () => {
     try {
@@ -870,153 +837,36 @@ export default function ExcelConnectionPage() {
         </div>
       )}
 
-      {/* How to Use Excel Automation & Paired Windows Excel Agent Guide */}
+      {/* How Excel Automation Works */}
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
           <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
-            <BookOpen size={17} color="var(--primary)" /> How Excel Automation &amp; the Paired Windows Agent Work
+            <BookOpen size={17} color="var(--primary)" /> How Excel Automation Works
           </div>
-          <span className={`badge ${env?.agent_online || env?.excel_installed ? 'badge-success' : 'badge-neutral'}`}>
-            {env?.agent_online
-              ? 'Paired Cloud Windows Agent Connected'
-              : env?.excel_installed
-              ? 'Local Windows COM Ready (Agent Not Required Here)'
-              : 'Remote Server Mode — Pair Windows Agent Below'}
+          <span className={`badge ${env?.excel_installed ? 'badge-success' : 'badge-neutral'}`}>
+            {env?.excel_installed ? 'Microsoft Excel Desktop Ready (Live COM)' : 'Workbook File & Download Mode'}
           </span>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12, marginBottom: 12 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
           <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)', fontSize: '0.8rem' }}>
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>How to Run Automation Locally</div>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>1. Connect or Auto-Connect</div>
             <div style={{ color: 'var(--text-secondary)' }}>
-              1. Open any workbook in Microsoft Excel (or click <strong>Connect Excel</strong> above).<br />
-              2. Upload PDFs/images on <strong>Upload &amp; Extract</strong>.<br />
-              3. Rows insert &amp; save live via Windows COM automatically, or download anytime via <strong>Download Excel</strong>.
+              Open any workbook in Microsoft Excel (auto-detected) or click <strong>Connect Excel</strong> above to attach <code>ExcelFlow_Auto_Output.xlsx</code> or select your own file.
             </div>
           </div>
           <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)', fontSize: '0.8rem' }}>
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>What Is the Paired Windows Excel Agent?</div>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>2. Upload PDFs or Images</div>
             <div style={{ color: 'var(--text-secondary)' }}>
-              Cloud hosts (like Vercel/Render) run on Linux and cannot reach Microsoft Excel on your PC. The <strong>Paired Windows Agent</strong> (<code>excelflow_agent.py</code>) runs on your Windows desktop, opens an encrypted outbound WebSocket tunnel back to your logged-in account, and drives your local Excel Desktop remotely.
+              Upload PDFs (digital, scanned, or password-protected) or images on <strong>Upload &amp; Extract</strong>. Columns map automatically and rows are written and verified in Excel.
             </div>
           </div>
           <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)', fontSize: '0.8rem' }}>
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>How to Pair (Cloud Users Only)</div>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>3. Sync &amp; Download Anytime</div>
             <div style={{ color: 'var(--text-secondary)' }}>
-              1. Click <strong>Download Windows Agent (.zip)</strong>.<br />
-              2. Extract it and run <code>Start_ExcelFlow_Agent.bat</code>.<br />
-              3. Click <strong>Generate Pairing Code</strong> below and paste the URL + code to connect your local Excel live.
+              Click <strong>Download Excel</strong> to export your formatted <code>.xlsx</code> workbook anytime, or use <strong>Pull Changes from Excel</strong> below for two-way sync.
             </div>
           </div>
         </div>
-      </div>
-
-      {/* Paired Windows Excel Agent (Cloud <-> Local Desktop Relay) */}
-      <div className="card" style={{ marginBottom: 18 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
-          <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
-            <Laptop size={17} color="var(--primary)" /> Paired Windows Desktop Excel Agent
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <a
-              className="btn btn-secondary btn-sm"
-              href={getAgentBundleDownloadUrl()}
-              download="ExcelFlow_Windows_Agent.zip"
-              title="Download standalone Windows Excel Agent bundle"
-            >
-              <Download size={14} /> Download Windows Agent (.zip)
-            </a>
-            <input
-              className="input"
-              placeholder="Optional PC label (e.g. Office-PC)"
-              value={pairingDeviceName}
-              onChange={(e) => setPairingDeviceName(e.target.value)}
-              style={{ width: 205, height: 34, fontSize: '0.82rem' }}
-            />
-            <button className="btn btn-primary btn-sm" onClick={handleGeneratePairCode} disabled={busy}>
-              <Key size={14} /> Generate Pairing Code
-            </button>
-          </div>
-        </div>
-        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {env?.excel_installed && env?.execution_mode !== 'paired_windows_agent_ws'
-            ? 'Direct Local Mode is active on this Windows PC — no pairing needed locally. Pair below only when using ExcelFlow from a remote/cloud browser.'
-            : 'Pair the Windows Excel Agent on your desktop PC so your cloud account reads, writes, saves, and verifies your local Microsoft Excel Desktop over encrypted outbound WebSocket.'}
-        </p>
-
-        {pairCodeData && (
-          <div style={{ padding: '12px 14px', borderRadius: 10, border: '1px solid rgba(16, 185, 129, 0.35)', background: 'rgba(16, 185, 129, 0.08)', marginBottom: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
-              <div>
-                <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginRight: 8 }}>One-Time Pairing Code (valid 10 min):</span>
-                <strong style={{ fontFamily: 'monospace', fontSize: '1.05rem', letterSpacing: '0.06em', color: 'var(--primary)' }}>
-                  {pairCodeData.pairing_code}
-                </strong>
-              </div>
-              <button
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(pairCodeData.cli_command || pairCodeData.pairing_code);
-                  setBanner({ type: 'info', text: 'Copied Windows Agent pairing command to clipboard.' });
-                }}
-              >
-                <Copy size={13} /> Copy Command
-              </button>
-            </div>
-            <div style={{ fontFamily: 'monospace', fontSize: '0.76rem', color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
-              {pairCodeData.cli_command}
-            </div>
-          </div>
-        )}
-
-        {pairedAgents.length === 0 ? (
-          <div className="empty-state">
-            {env?.excel_installed
-              ? 'Local Microsoft Excel Desktop COM is ready directly on this machine (pairing a remote agent is optional).'
-              : 'No Windows Desktop Agents paired yet. Click Download Windows Agent (.zip) and Generate Pairing Code above.'}
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Device</th>
-                  <th>Status</th>
-                  <th>Excel Desktop</th>
-                  <th>Open Workbooks</th>
-                  <th>Last Heartbeat</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pairedAgents.map((ag) => (
-                  <tr key={ag.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{ag.device_name}</div>
-                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>{ag.machine_id}</div>
-                    </td>
-                    <td>
-                      {ag.is_online ? (
-                        <span className="badge badge-success"><CheckCircle2 size={11} /> LIVE WS</span>
-                      ) : (
-                        <span className="badge badge-neutral">OFFLINE</span>
-                      )}
-                    </td>
-                    <td>{ag.excel_installed ? (ag.excel_status || 'Ready') : 'Not Detected'}</td>
-                    <td>{Array.isArray(ag.open_workbooks) ? ag.open_workbooks.length : 0}</td>
-                    <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                      {ag.last_seen_at ? new Date(ag.last_seen_at).toLocaleString() : 'Never'}
-                    </td>
-                    <td>
-                      <button className="btn btn-secondary btn-sm" onClick={() => handleRevokeAgent(ag.id)} disabled={busy}>
-                        <Trash2 size={13} /> Revoke
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
       </div>
 
       {/* Bidirectional Excel <-> App Sync & Conflict Resolution */}
