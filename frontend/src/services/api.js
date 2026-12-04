@@ -3,6 +3,11 @@ import axios from 'axios';
 const RAW_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
 const RAW_WS_URL = (import.meta.env.VITE_WS_URL || '').trim().replace(/\/+$/, '');
 const RUNTIME_API_KEY = 'excelflow_runtime_api_url';
+const DEFAULT_CLOUD_API_URL = 'https://excelflow-backend.onrender.com';
+
+function isLocalHostname(host) {
+  return /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(host || '');
+}
 
 function normalizeApiOrigin(raw) {
   const val = (raw || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
@@ -12,6 +17,7 @@ function normalizeApiOrigin(raw) {
 }
 
 export function getEffectiveApiOrigin() {
+  if (RAW_API_URL) return RAW_API_URL;
   try {
     const params = new URLSearchParams(window.location.search || '');
     const qApi = params.get('api');
@@ -22,8 +28,11 @@ export function getEffectiveApiOrigin() {
     }
     const stored = normalizeApiOrigin(window.localStorage.getItem(RUNTIME_API_KEY) || '');
     if (stored) return stored;
+    if (typeof window !== 'undefined' && window.location?.hostname && !isLocalHostname(window.location.hostname)) {
+      return DEFAULT_CLOUD_API_URL;
+    }
   } catch {}
-  return RAW_API_URL;
+  return '';
 }
 
 export function setRuntimeApiUrl(rawUrl) {

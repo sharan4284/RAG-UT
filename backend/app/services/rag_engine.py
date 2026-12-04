@@ -368,9 +368,17 @@ class EmbeddingProvider:
             if model_name in cls._models:
                 return cls._models[model_name]
 
-            # Primary: ChromaDB built-in quantized ONNX all-MiniLM-L6-v2 when already cached locally (avoids offline S3 timeouts)
+            # Primary: ChromaDB built-in quantized ONNX all-MiniLM-L6-v2 (~106 MB RAM vs ~520 MB PyTorch).
+            # Skip remote ONNX S3 fetch only when explicit offline mode is enabled and not cached yet.
             onnx_model_file = Path.home() / ".cache" / "chroma" / "onnx_models" / "all-MiniLM-L6-v2" / "onnx" / "model.onnx"
-            if model_name in ("all-MiniLM-L6-v2", "onnx-minilm", "default", "") and onnx_model_file.exists():
+            is_offline = (
+                os.environ.get("HF_HUB_OFFLINE") == "1"
+                or os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+                or os.environ.get("EXCELFLOW_OFFLINE") == "1"
+            )
+            if model_name in ("all-MiniLM-L6-v2", "onnx-minilm", "default", "") and (
+                onnx_model_file.exists() or not is_offline
+            ):
                 try:
                     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
 

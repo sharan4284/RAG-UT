@@ -32,11 +32,8 @@ async def _warmup_ai_engines() -> None:
         from app.services.ocr_service import OCRService
         from app.services.rag_engine import EmbeddingProvider
 
-        await asyncio.gather(
-            asyncio.to_thread(OCRService._get_rapidocr),
-            asyncio.to_thread(EmbeddingProvider.warm_up, settings.embedding_model),
-            return_exceptions=True,
-        )
+        await asyncio.to_thread(EmbeddingProvider.warm_up, settings.embedding_model)
+        await asyncio.to_thread(OCRService._get_rapidocr)
         logger.info("AI runtime warmup completed (RapidOCR + ONNX Embeddings ready).")
     except asyncio.CancelledError:
         pass
