@@ -7,9 +7,10 @@ import {
   listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
-  updateExcelWorkbook, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
+  updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
   downloadDocumentExcel, downloadDocumentCsv, formatApiError
 } from '../services/api';
+import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 
 export default function ExtractionResultsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -95,10 +96,21 @@ export default function ExtractionResultsPage() {
     if (!patch) return;
     try {
       await updateExtractedRecord(selectedId, rec.id, patch, Boolean(dash?.workbook_connected));
-      if (dash?.workbook_connected) {
+      const bh = await syncRecordsToSavedHandleIfAuthorized(
+        {
+          documentId: Number(selectedId),
+          recordIds: [rec.id],
+          worksheetName: dash?.worksheet_name || 'Extracted_Data',
+        },
+        false
+      ).catch(() => null);
+      if (dash?.workbook_connected || bh?.synced) {
+        const targetLabel = [dash?.workbook_connected ? dash.workbook_name : null, bh?.synced ? bh.handleName : null]
+          .filter(Boolean)
+          .join(' & ');
         setBanner({
           type: 'success',
-          text: `Saved edit for "${patch.field_name}" and synchronized to "${dash.workbook_name}".`,
+          text: `Saved edit for "${patch.field_name}" and synchronized to ${targetLabel}.`,
         });
       } else {
         setBanner({ type: 'success', text: `Saved edit for "${patch.field_name}".` });
@@ -161,27 +173,62 @@ export default function ExtractionResultsPage() {
   };
 
   const handleUpdateExcel = async (forceCompat = false) => {
-    if (!dash?.workbook_connected) {
-      setBanner({ type: 'warning', text: 'Connect an Excel workbook first under Excel Connection.' });
-      return;
-    }
     try {
       setSyncing(true);
       setBanner(null);
+      let effectiveDash = dash;
+      if (!effectiveDash?.workbook_connected && !effectiveDash?.excel_disconnected) {
+        try {
+          await autoConnectExcel(false);
+          effectiveDash = await getDashboardSummary();
+          setDash(effectiveDash);
+        } catch {
+          // Proceed cleanly if user authorized a local browser file handle
+        }
+      }
+      if (!effectiveDash?.workbook_connected) {
+        const bhOnly = await syncRecordsToSavedHandleIfAuthorized(
+          {
+            documentId: Number(selectedId),
+            recordIds: selectedRecordIds.length ? selectedRecordIds : null,
+            worksheetName: effectiveDash?.worksheet_name || 'Extracted_Data',
+          },
+          true
+        );
+        if (bhOnly?.synced) {
+          setBanner({
+            type: 'success',
+            text: `Updated browser-authorized file "${bhOnly.handleName}" (+${bhOnly.stats?.rows_added ?? 0} inserted, ${bhOnly.stats?.duplicates_skipped ?? 0} duplicates skipped).`,
+          });
+          await loadAll(selectedId);
+          return;
+        }
+        setBanner({ type: 'warning', text: 'Connect an Excel workbook or authorize a local Excel file under Excel Connection.' });
+        return;
+      }
       const res = await updateExcelWorkbook({
         document_id: Number(selectedId),
-        file_path: dash.workbook_path,
-        worksheet_name: dash.worksheet_name,
+        file_path: effectiveDash.workbook_path,
+        worksheet_name: effectiveDash.worksheet_name,
         column_mapping: customMapping,
         force_incompatible_columns: forceCompat,
       });
+      const bh = await syncRecordsToSavedHandleIfAuthorized(
+        {
+          documentId: Number(selectedId),
+          recordIds: selectedRecordIds.length ? selectedRecordIds : null,
+          worksheetName: res.worksheet_name || effectiveDash.worksheet_name || 'Extracted_Data',
+        },
+        false
+      ).catch(() => null);
+      const bhNote = bh?.synced ? ` Also updated authorized file "${bh.handleName}".` : '';
       if (res.status === 'awaiting_approval') {
         setBanner({ type: 'warning', text: res.error_message });
         setTab('mapping');
       } else {
         setBanner({
           type: 'success',
-          text: `${res.verification_details || 'Updated workbook cleanly'} (+${res.rows_added} inserted, ${res.duplicates_skipped} duplicates skipped).`,
+          text: `${res.verification_details || 'Updated workbook cleanly'} (+${res.rows_added} inserted, ${res.duplicates_skipped} duplicates skipped).${bhNote}`,
         });
       }
       await loadAll(selectedId);

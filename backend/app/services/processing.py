@@ -758,7 +758,10 @@ class DocumentProcessor:
                             force_incompatible_columns=False,
                             approved_paths=all_approved_paths,
                         )
-                        if auto_provisioned and excel_result.get("status") == "awaiting_approval":
+                        is_system_auto_book = auto_provisioned or (
+                            Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx" and not sep_mode
+                        )
+                        if is_system_auto_book and excel_result.get("status") == "awaiting_approval":
                             dest_tab = ExcelAutomationEngine.make_document_worksheet_name(document.filename, document_id)
                             job.target_worksheet_name = dest_tab
                             excel_result = await excel_dispatch(

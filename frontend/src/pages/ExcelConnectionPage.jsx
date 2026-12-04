@@ -9,7 +9,7 @@ import {
   autoConnectExcel, createExcelWorkbook, createExcelWorksheet, openWorkbookInDesktop,
   downloadActiveExcel, downloadActiveCsv, listConnectedWorkbooks, disconnectWorkbook,
   disconnectActiveExcel, listPendingExcelUpdates, retryPendingExcelUpdates, listExcelAudits,
-  syncFromWorkbook, listSyncConflicts, resolveSyncConflict, listDocuments,
+  syncFromWorkbook, syncFromWorkbookBytes, listSyncConflicts, resolveSyncConflict, listDocuments,
   updateAuthorizedWorkbookBytes, getUserSettings, formatApiError
 } from '../services/api';
 import {
@@ -168,7 +168,36 @@ export default function ExcelConnectionPage() {
     }
   };
 
+  const handleSyncFromBrowserHandle = async () => {
+    if (!browserHandle) return;
+    try {
+      setBusy(true);
+      setBanner(null);
+      const fileObj = await readFileFromHandle(browserHandle);
+      const res = await syncFromWorkbookBytes(fileObj, connectSheet || activeWb?.default_worksheet || null);
+      const updated = res.records_updated_in_app ?? 0;
+      const scanned = res.rows_scanned ?? 0;
+      const conflictsOpened = res.conflicts_created ?? 0;
+      setBanner({
+        type: conflictsOpened > 0 ? 'warning' : 'success',
+        text: `Pulled changes from "${browserHandle.name}" (${scanned} rows scanned): ${updated} record(s) synced to App, ${conflictsOpened} conflict(s) flagged.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSyncFromWorkbook = async () => {
+    const preferBrowserHandle = Boolean(
+      browserHandle && (!activeWb || (!env?.open_workbooks?.length && !env?.agent_online && !env?.excel_installed))
+    );
+    if (preferBrowserHandle) {
+      await handleSyncFromBrowserHandle();
+      return;
+    }
     try {
       setBusy(true);
       setBanner(null);
@@ -182,6 +211,10 @@ export default function ExcelConnectionPage() {
       });
       await loadAll();
     } catch (err) {
+      if (browserHandle && err?.response?.status === 404) {
+        await handleSyncFromBrowserHandle();
+        return;
+      }
       setBanner({ type: 'danger', text: formatApiError(err) });
     } finally {
       setBusy(false);
@@ -924,6 +957,9 @@ export default function ExcelConnectionPage() {
                 <>
                   <button className="btn btn-secondary btn-sm" onClick={handleSyncToBrowserHandle} disabled={busy}>
                     <CheckCircle2 size={14} /> Write Extracted Data to "{browserHandle.name}"
+                  </button>
+                  <button className="btn btn-secondary btn-sm" onClick={handleSyncFromBrowserHandle} disabled={busy}>
+                    <RefreshCw size={14} /> Pull Edits from "{browserHandle.name}"
                   </button>
                   <button
                     className="btn btn-secondary btn-sm"

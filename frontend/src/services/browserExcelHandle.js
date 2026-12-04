@@ -3,6 +3,7 @@
  * Remembers the user's explicitly authorized local Excel workbook handle across workflows
  * and checks queryPermission() before calling requestPermission() so permission is never asked twice.
  */
+import { updateAuthorizedWorkbookBytes } from './api';
 
 const DB_NAME = 'excelflow_fs_handles';
 const STORE_NAME = 'workbooks';
@@ -127,4 +128,23 @@ export async function writeBlobToAuthorizedHandle(handle, blobData) {
   const writable = await handle.createWritable();
   await writable.write(blobData);
   await writable.close();
+}
+
+/**
+ * Automatically updates a previously authorized Browser File System Access workbook handle
+ * with backend-processed rows without prompting repeatedly if permission was already granted.
+ */
+export async function syncRecordsToSavedHandleIfAuthorized(options = {}, interactive = false) {
+  const handle = await getSavedWorkbookHandle();
+  if (!handle) {
+    return { synced: false, hasHandle: false };
+  }
+  const granted = await ensureWorkbookWritePermission(handle, interactive);
+  if (!granted) {
+    return { synced: false, hasHandle: true, permissionRequired: true, handleName: handle.name };
+  }
+  const fileObj = await handle.getFile();
+  const { blob, stats } = await updateAuthorizedWorkbookBytes(fileObj, options);
+  await writeBlobToAuthorizedHandle(handle, blob);
+  return { synced: true, hasHandle: true, handleName: handle.name, stats };
 }

@@ -1284,6 +1284,137 @@ class ExcelFlowE2ETests(unittest.TestCase):
             finally:
                 mwb.close()
 
+    def test_10_sync_regression_nonwin_inline_edit_and_bytes_bidirectional(self):
+        """Regression guard for Linux/Render xlwings guard, inline structured_json edit sync, and browser bytes two-way pull."""
+        import app.services.excel_automation as excel_mod
+        from app.services.excel_automation import ExcelAutomationEngine
+
+        # 1. Simulate Linux/cloud runtime (CAN_USE_XLWINGS_COM = False) with an .xlsx file
+        cloud_wb_path = self.tmp_path / "Cloud_Simulated_Sync.xlsx"
+        cwb = openpyxl.Workbook()
+        cws = cwb.active
+        cws.title = "Extracted_Data"
+        cws.append(["Signal ID"])  # Single-cell header check too
+        cwb.save(str(cloud_wb_path))
+        cwb.close()
+
+        orig_flag = excel_mod.CAN_USE_XLWINGS_COM
+        try:
+            excel_mod.CAN_USE_XLWINGS_COM = False
+            res = ExcelAutomationEngine.update_workbook_records(
+                file_path_str=str(cloud_wb_path),
+                worksheet_name="Extracted_Data",
+                records_to_insert=[
+                    {
+                        "id": 999,
+                        "document_name": "signal_reg.txt",
+                        "page_number": 1,
+                        "confidence": 0.99,
+                        "structured_row": {"Signal ID": "SIG-777", "Location": "East Yard", "Aspect": "Green"},
+                    }
+                ],
+                approved_paths=[str(cloud_wb_path)],
+            )
+            self.assertEqual(res["status"], "Synchronized")
+            self.assertEqual(res["engine_used"], "openpyxl")
+            self.assertEqual(res["rows_added"], 1)
+        finally:
+            excel_mod.CAN_USE_XLWINGS_COM = orig_flag
+
+        # 2. Inline structured_json edit (?sync_excel=true) + browser bytes bidirectional round-trip
+        headers = {"X-Session-ID": "sess_sync_reg_10"}
+        txt_path = self.tmp_path / "sync_reg_table.txt"
+        txt_path.write_text(
+            "Signal Interlocking Schedule\n"
+            "| Signal ID | Location | Aspect |\n"
+            "| SIG-777 | East Yard | Green |\n",
+            encoding="utf-8",
+        )
+
+        with TestClient(self.app) as client:
+            c_r = client.post(
+                "/api/excel/connect",
+                json={"file_path": str(cloud_wb_path), "worksheet_name": "Extracted_Data", "operating_mode": "auto"},
+                headers=headers,
+            )
+            self.assertEqual(c_r.status_code, 200, c_r.text)
+
+            up_r = client.post(
+                "/api/upload",
+                files=[("files", ("sync_reg_table.txt", txt_path.read_bytes(), "text/plain"))],
+                params={"auto_process": True, "operating_mode": "auto"},
+                headers=headers,
+            )
+            self.assertEqual(up_r.status_code, 200, up_r.text)
+            doc_id = up_r.json()[0]["id"]
+
+            import time
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                det = client.get(f"/api/documents/{doc_id}", headers=headers).json()
+                if det["status"] in ("completed", "failed"):
+                    self.assertEqual(det["status"], "completed", det)
+                    break
+                time.sleep(0.25)
+
+            recs = client.get(f"/api/documents/{doc_id}/extracted-data", headers=headers).json()
+            struct_rec = next((r for r in recs if r.get("structured_json") and "SIG-777" in r["structured_json"]), None)
+            self.assertIsNotNone(struct_rec, recs)
+
+            # Inline edit using combined "Col: Val | ..." format without sending structured_json explicitly
+            ed_r = client.put(
+                f"/api/documents/{doc_id}/extracted-data/{struct_rec['id']}",
+                params={"sync_excel": True},
+                json={"value": "Signal ID: SIG-777 | Location: West Yard | Aspect: Double Yellow"},
+                headers=headers,
+            )
+            self.assertEqual(ed_r.status_code, 200, ed_r.text)
+            self.assertIn("Double Yellow", ed_r.json().get("structured_json") or "")
+
+            snap_after_edit = ExcelAutomationEngine.read_worksheet_snapshot(
+                str(cloud_wb_path), "Extracted_Data", [str(cloud_wb_path)]
+            )
+            self.assertEqual(snap_after_edit["snapshot"]["SIG-777"]["cells"]["Aspect"], "Double Yellow")
+            self.assertEqual(snap_after_edit["snapshot"]["SIG-777"]["cells"]["Location"], "West Yard")
+
+            # Browser bytes update-bytes -> external Excel cell edit -> sync-from-workbook-bytes pull
+            fresh_wb = openpyxl.Workbook()
+            fresh_wb.active.title = "Extracted_Data"
+            fb = io.BytesIO()
+            fresh_wb.save(fb)
+            fresh_wb.close()
+
+            ub_r = client.post(
+                "/api/excel/update-bytes",
+                files={"workbook_file": ("browser_local.xlsx", fb.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"document_id": str(doc_id), "worksheet_name": "Extracted_Data"},
+                headers=headers,
+            )
+            self.assertEqual(ub_r.status_code, 200, ub_r.text)
+
+            edited_wb = openpyxl.load_workbook(io.BytesIO(ub_r.content))
+            ews = edited_wb["Extracted_Data"]
+            hdrs = [ews.cell(row=1, column=c).value for c in range(1, ews.max_column + 1)]
+            aspect_col = hdrs.index("Aspect") + 1
+            ews.cell(row=2, column=aspect_col, value="Red")
+            out_buf = io.BytesIO()
+            edited_wb.save(out_buf)
+            edited_wb.close()
+
+            pull_r = client.post(
+                "/api/excel/sync-from-workbook-bytes",
+                files={"workbook_file": ("browser_local.xlsx", out_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"worksheet_name": "Extracted_Data"},
+                headers=headers,
+            )
+            self.assertEqual(pull_r.status_code, 200, pull_r.text)
+            self.assertGreaterEqual(pull_r.json().get("records_updated_in_app", 0), 1, pull_r.json())
+
+            recs_after = client.get(f"/api/documents/{doc_id}/extracted-data", headers=headers).json()
+            updated_rec = next((r for r in recs_after if r["id"] == struct_rec["id"]), None)
+            self.assertIsNotNone(updated_rec)
+            self.assertIn("Red", updated_rec.get("structured_json") or "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

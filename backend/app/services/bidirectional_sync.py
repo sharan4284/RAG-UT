@@ -86,32 +86,19 @@ def _norm(val: Any) -> str:
     return " ".join(str(val or "").split()).strip()
 
 
-async def sync_from_workbook_to_app(
+async def sync_from_snapshot_to_app(
     db: AsyncSession,
     sid: str,
-    conn: ExcelWorkbookConnection,
-    approved_paths: List[str],
+    snap_res: Dict[str, Any],
+    conn: Optional[ExcelWorkbookConnection] = None,
+    approved_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Reads the active worksheet from Excel, detects edits made directly inside Microsoft Excel,
-    syncs non-conflicting updates back to ExtractedData, and logs simultaneous Edit Conflicts.
+    Diffs a worksheet snapshot (disk, COM live, Paired Agent, or Browser FS Access bytes)
+    against baseline snapshot + App ExtractedData, syncing changes & flagging edit conflicts.
     """
-    snap_res = await excel_dispatch(
-        sid,
-        "read_snapshot",
-        {
-            "file_path": conn.file_path,
-            "worksheet_name": conn.default_worksheet,
-            "approved_paths": approved_paths,
-        },
-        ExcelAutomationEngine.read_worksheet_snapshot,
-        conn.file_path,
-        conn.default_worksheet,
-        approved_paths,
-    )
-
     prev_snap_map: Dict[str, Any] = {}
-    if conn.last_snapshot_json:
+    if conn and conn.last_snapshot_json:
         try:
             prev_snap_map = json.loads(conn.last_snapshot_json).get("snapshot", {}) or {}
         except Exception:
@@ -119,9 +106,8 @@ async def sync_from_workbook_to_app(
 
     curr_snap_map: Dict[str, Dict[str, Any]] = snap_res.get("snapshot", {}) or {}
     pk_header = snap_res.get("primary_key_column")
-    ws_name = snap_res.get("worksheet_name") or conn.default_worksheet
+    ws_name = snap_res.get("worksheet_name") or (conn.default_worksheet if conn else "Extracted_Data")
 
-    # Fetch session structured ExtractedData rows for matching
     sess_records = (
         await db.execute(
             select(ExtractedData)
@@ -142,7 +128,6 @@ async def sync_from_workbook_to_app(
         if pk_header:
             matched_k = next((k for k in srow if k.lower() == pk_header.lower()), None)
             if not matched_k:
-                # Synonym fallback
                 for grp in ExcelAutomationEngine.SYNONYM_GROUPS:
                     if ExcelAutomationEngine._norm_name(pk_header) in grp:
                         matched_k = next((k for k in srow if ExcelAutomationEngine._norm_name(k) in grp), None)
@@ -151,6 +136,7 @@ async def sync_from_workbook_to_app(
             if matched_k and _norm(srow[matched_k]):
                 pk_to_rec.setdefault(_norm(srow[matched_k]), rec)
 
+    meta_norm_cols = {"source document", "page", "page number", "page reference", "confidence"}
     records_updated = 0
     conflicts_created = 0
     changed_rows = 0
@@ -161,16 +147,6 @@ async def sync_from_workbook_to_app(
         if prev_cells and curr_cells == prev_cells:
             continue
 
-        # Identify which columns changed in Excel since baseline snapshot
-        diffs = {
-            col: val
-            for col, val in curr_cells.items()
-            if _norm(val) != _norm(prev_cells.get(col, ""))
-        } if prev_cells else {}
-
-        if not diffs:
-            continue
-        changed_rows += 1
         rec = pk_to_rec.get(_norm(row_key))
         if rec is None:
             continue
@@ -180,15 +156,39 @@ async def sync_from_workbook_to_app(
         except Exception:
             srow = {}
 
+        if prev_cells:
+            diffs = {
+                col: val
+                for col, val in curr_cells.items()
+                if _norm(val) != _norm(prev_cells.get(col, ""))
+            }
+        else:
+            # First-time pull without prior server snapshot (e.g., Browser FS Access file):
+            # compare non-metadata columns directly against matching App structured_json fields.
+            diffs = {}
+            for col, val in curr_cells.items():
+                if ExcelAutomationEngine._norm_name(col) in meta_norm_cols:
+                    continue
+                app_k = next(
+                    (k for k in srow if ExcelAutomationEngine._norm_name(k) == ExcelAutomationEngine._norm_name(col)),
+                    None,
+                )
+                if app_k and _norm(val) != _norm(srow.get(app_k, "")):
+                    diffs[col] = val
+
+        if not diffs:
+            continue
+        changed_rows += 1
+
         app_edited_recently = bool(
-            rec.updated_at
+            conn
+            and rec.updated_at
             and conn.last_saved_at
             and rec.updated_at.replace(tzinfo=None) > conn.last_saved_at.replace(tzinfo=None)
         )
 
         row_mutated = False
         for excel_col, new_excel_val in diffs.items():
-            # Map Excel column name to stored key inside srow
             app_key = next((k for k in srow if ExcelAutomationEngine._norm_name(k) == ExcelAutomationEngine._norm_name(excel_col)), None)
             if not app_key:
                 for grp in ExcelAutomationEngine.SYNONYM_GROUPS:
@@ -200,16 +200,15 @@ async def sync_from_workbook_to_app(
                 app_key = excel_col
 
             cur_app_val = _norm(srow.get(app_key, ""))
-            prev_base_val = _norm(prev_cells.get(excel_col, ""))
+            prev_base_val = _norm(prev_cells.get(excel_col, "")) if prev_cells else cur_app_val
             if cur_app_val == _norm(new_excel_val):
                 continue
 
-            if app_edited_recently and cur_app_val != prev_base_val:
-                # Simultaneous conflict: both App and Excel changed the same cell differently!
+            if app_edited_recently and prev_cells and cur_app_val != prev_base_val:
                 db.add(ExcelSyncConflict(
                     session_id=sid,
                     document_id=rec.document_id,
-                    workbook_connection_id=conn.id,
+                    workbook_connection_id=conn.id if conn else None,
                     extracted_record_id=rec.id,
                     worksheet_name=ws_name,
                     row_number=curr_entry.get("row_number"),
@@ -240,26 +239,27 @@ async def sync_from_workbook_to_app(
         if row_mutated:
             records_updated += 1
 
-    # Update workbook preview metadata & new baseline snapshot (without echoing back to Excel)
-    try:
-        info = await excel_dispatch(
-            sid,
-            "inspect",
-            {"file_path": conn.file_path, "approved_paths": approved_paths},
-            ExcelAutomationEngine.inspect_workbook,
-            conn.file_path,
-            approved_paths,
-        )
-        conn.sheets_json = json.dumps(info.get("sheets", []), default=str)
-    except Exception:
-        pass
+    if conn is not None:
+        if approved_paths is not None:
+            try:
+                info = await excel_dispatch(
+                    sid,
+                    "inspect",
+                    {"file_path": conn.file_path, "approved_paths": approved_paths},
+                    ExcelAutomationEngine.inspect_workbook,
+                    conn.file_path,
+                    approved_paths,
+                )
+                conn.sheets_json = json.dumps(info.get("sheets", []), default=str)
+            except Exception:
+                pass
+        conn.last_snapshot_json = json.dumps({
+            "worksheet_name": ws_name,
+            "primary_key_column": pk_header,
+            "snapshot": curr_snap_map,
+            "captured_at": datetime.now().isoformat(),
+        }, default=str)
 
-    conn.last_snapshot_json = json.dumps({
-        "worksheet_name": ws_name,
-        "primary_key_column": pk_header,
-        "snapshot": curr_snap_map,
-        "captured_at": datetime.now().isoformat(),
-    }, default=str)
     await db.commit()
 
     open_conflicts = (
@@ -280,6 +280,32 @@ async def sync_from_workbook_to_app(
         "conflicts_created": conflicts_created,
         "open_conflicts_count": len(open_conflicts),
     }
+
+
+async def sync_from_workbook_to_app(
+    db: AsyncSession,
+    sid: str,
+    conn: ExcelWorkbookConnection,
+    approved_paths: List[str],
+) -> Dict[str, Any]:
+    """
+    Reads the active worksheet from Excel, detects edits made directly inside Microsoft Excel,
+    syncs non-conflicting updates back to ExtractedData, and logs simultaneous Edit Conflicts.
+    """
+    snap_res = await excel_dispatch(
+        sid,
+        "read_snapshot",
+        {
+            "file_path": conn.file_path,
+            "worksheet_name": conn.default_worksheet,
+            "approved_paths": approved_paths,
+        },
+        ExcelAutomationEngine.read_worksheet_snapshot,
+        conn.file_path,
+        conn.default_worksheet,
+        approved_paths,
+    )
+    return await sync_from_snapshot_to_app(db, sid, snap_res, conn=conn, approved_paths=approved_paths)
 
 
 async def resolve_sync_conflict(

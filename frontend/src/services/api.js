@@ -388,6 +388,14 @@ export const downloadDataset = async (format = 'xlsx', documentIds = null) => {
 
 // ── Bidirectional Excel Sync & Conflicts ───────────────────────────────────
 export const syncFromWorkbook = async () => (await api.post('/excel/sync-from-workbook')).data;
+export const syncFromWorkbookBytes = async (fileObj, worksheetName = null) => {
+  const fd = new FormData();
+  fd.append('workbook_file', fileObj);
+  if (worksheetName) fd.append('worksheet_name', worksheetName);
+  return (await api.post('/excel/sync-from-workbook-bytes', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data;
+};
 export const listSyncConflicts = async (status = 'open') =>
   (await api.get('/excel/conflicts', { params: { status } })).data;
 export const resolveSyncConflict = async (conflictId, resolution) =>

@@ -10,6 +10,7 @@ import {
   getProcessingStatus, getWebSocketProcessingUrl, downloadActiveExcel,
   downloadDocumentExcel, downloadDocumentCsv, formatApiError
 } from '../services/api';
+import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 
 export default function UploadExtractPage() {
   const [queuedFiles, setQueuedFiles] = useState([]);
@@ -76,10 +77,37 @@ export default function UploadExtractPage() {
       setError(null);
       setSuccessNote(null);
       if (!dash?.workbook_connected) {
-        await autoConnectExcel(false);
+        try {
+          await autoConnectExcel(false);
+        } catch {
+          // May still have browserHandle below
+        }
       }
-      const res = await updateExcelWorkbook({ document_id: docId, include_unapproved: true });
-      setSuccessNote(`Synced Doc #${docId} -> "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated, ${res.verification_details || 'Verified'}).`);
+      let res = null;
+      try {
+        res = await updateExcelWorkbook({ document_id: docId, include_unapproved: true });
+      } catch (srvErr) {
+        const bhFallback = await syncRecordsToSavedHandleIfAuthorized(
+          { documentId: docId, worksheetName: dash?.worksheet_name || 'Extracted_Data' },
+          true
+        ).catch(() => null);
+        if (bhFallback?.synced) {
+          setSuccessNote(
+            `Synced Doc #${docId} -> browser file "${bhFallback.handleName}" (${bhFallback.stats?.rows_added ?? 0} added, ${bhFallback.stats?.rows_updated ?? 0} updated).`
+          );
+          await loadWorkspace();
+          return;
+        }
+        throw srvErr;
+      }
+      const bh = await syncRecordsToSavedHandleIfAuthorized(
+        { documentId: docId, worksheetName: res.worksheet_name || dash?.worksheet_name || 'Extracted_Data' },
+        true
+      ).catch(() => null);
+      const bhNote = bh?.synced ? ` Also updated authorized local file "${bh.handleName}".` : '';
+      setSuccessNote(
+        `Synced Doc #${docId} -> "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated, ${res.verification_details || 'Verified'}).${bhNote}`
+      );
       await loadWorkspace();
     } catch (err) {
       setError(formatApiError(err));
@@ -122,6 +150,20 @@ export default function UploadExtractPage() {
           }));
           if (msg.stage === 'completed' || msg.status === 'failed') {
             loadWorkspace();
+            if (msg.stage === 'completed') {
+              syncRecordsToSavedHandleIfAuthorized(
+                { documentId: activeDocId, worksheetName: dash?.worksheet_name || 'Extracted_Data' },
+                false
+              )
+                .then((bh) => {
+                  if (bh?.synced) {
+                    setSuccessNote(
+                      `Auto-synced Doc #${activeDocId} into authorized Excel file "${bh.handleName}" (+${bh.stats?.rows_added ?? 0} rows).`
+                    );
+                  }
+                })
+                .catch(() => {});
+            }
           }
         }
       } catch {

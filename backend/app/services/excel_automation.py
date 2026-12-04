@@ -41,6 +41,10 @@ except Exception:
     xw = None
     HAS_XLWINGS = False
 
+# Interactive desktop COM (xw.apps) is only supported on Windows in ExcelFlow;
+# Linux containers (e.g. Render) raise XlwingsError if xw.apps is accessed.
+CAN_USE_XLWINGS_COM = bool(HAS_XLWINGS and sys.platform == "win32")
+
 try:
     import pythoncom
     HAS_PYTHONCOM = True
@@ -174,7 +178,7 @@ class ExcelAutomationEngine:
         payload = {
             "excel_installed": bool(found_exe),
             "excel_executable": found_exe,
-            "xlwings_available": HAS_XLWINGS,
+            "xlwings_available": CAN_USE_XLWINGS_COM,
             "openpyxl_available": True,
             "open_workbooks_count": len(open_books),
             "open_workbooks": open_books,
@@ -264,7 +268,7 @@ class ExcelAutomationEngine:
     @classmethod
     def list_open_workbooks(cls) -> List[Dict[str, Any]]:
         """Lists workbooks currently open inside running Microsoft Excel instances."""
-        if not HAS_XLWINGS:
+        if not CAN_USE_XLWINGS_COM:
             return []
         result: List[Dict[str, Any]] = []
         seen_paths = set()
@@ -297,11 +301,15 @@ class ExcelAutomationEngine:
     @classmethod
     def _find_open_xlwings_book(cls, target_path: Path):
         """Must be called with COM initialized inside the caller thread."""
-        if not HAS_XLWINGS:
+        if not CAN_USE_XLWINGS_COM:
             return None
         resolved_target = str(target_path.resolve()).lower()
         target_name = target_path.name.lower()
-        for app in list(xw.apps):
+        try:
+            apps_list = list(xw.apps)
+        except Exception:
+            return None
+        for app in apps_list:
             try:
                 for bk in list(app.books):
                     resolved_com = cls._resolve_com_book_local_path(bk)
@@ -316,6 +324,19 @@ class ExcelAutomationEngine:
             except Exception:
                 continue
         return None
+
+    @staticmethod
+    def _read_xlwings_sheet_matrix(ws) -> List[List[Any]]:
+        """Reads an open xlwings worksheet anchored at A1 cleanly as a 2D list (fixes 1-cell/1-col str/1D bug)."""
+        used = ws.used_range
+        if not used:
+            return []
+        last_r = max(int(used.last_cell.row or 1), 1)
+        last_c = max(int(used.last_cell.column or 1), 1)
+        vals = ws.range((1, 1), (last_r, last_c)).options(ndim=2).value
+        if not vals:
+            return []
+        return [list(r) for r in vals]
 
     @classmethod
     def open_native_file_dialog(cls, initial_dir: Optional[str] = None) -> Optional[str]:
@@ -441,7 +462,7 @@ class ExcelAutomationEngine:
         except Exception as repair_exc:
             logger.debug(f"Table metadata pre-open check note: {repair_exc}")
 
-        if not HAS_XLWINGS or os.name != "nt":
+        if not CAN_USE_XLWINGS_COM:
             if os.name == "nt":
                 os.startfile(str(p))
             return {"opened": True, "method": "os_startfile", "file_path": str(p)}
@@ -497,40 +518,40 @@ class ExcelAutomationEngine:
         if not p.exists():
             raise FileNotFoundError(f"Excel workbook not found: {p}")
 
-        with cls._com_context():
-            try:
-                open_bk = cls._find_open_xlwings_book(p)
-                if open_bk is not None:
-                    sheets_meta: List[Dict[str, Any]] = []
-                    for ws in open_bk.sheets:
-                        used = ws.used_range
-                        vals = used.value if used else []
-                        if vals is None:
-                            vals = []
-                        elif vals and not isinstance(vals[0], list):
-                            vals = [vals]
-                        headers = [str(c).strip() for c in vals[0] if c is not None and str(c).strip()] if vals else []
-                        data_rows = []
-                        for r in vals[1:9]:
-                            if any(c is not None and str(c).strip() != "" for c in r):
-                                data_rows.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
-                        sheets_meta.append({
-                            "sheet_name": ws.name,
-                            "headers": headers,
-                            "column_types": cls._infer_column_types(headers, data_rows),
-                            "row_count": max(0, len(vals) - (1 if headers else 0)),
-                            "has_formulas": any(isinstance(c, str) and c.startswith("=") for r in vals[1:] for c in r if c is not None),
-                            "preview_rows": data_rows,
-                        })
-                    return {
-                        "workbook_name": p.name,
-                        "file_path": str(p),
-                        "is_open_in_excel": True,
-                        "is_macro_enabled": p.suffix.lower() == ".xlsm",
-                        "sheets": sheets_meta,
-                    }
-            except Exception as e:
-                logger.debug(f"Live Excel inspect fallback to openpyxl: {e}")
+        if CAN_USE_XLWINGS_COM:
+            with cls._com_context():
+                try:
+                    open_bk = cls._find_open_xlwings_book(p)
+                    if open_bk is not None:
+                        sheets_meta: List[Dict[str, Any]] = []
+                        for ws in open_bk.sheets:
+                            vals = cls._read_xlwings_sheet_matrix(ws)
+                            headers = [str(c).strip() for c in vals[0] if c is not None and str(c).strip()] if vals else []
+                            data_rows = []
+                            for r in vals[1:9]:
+                                if any(c is not None and str(c).strip() != "" for c in r):
+                                    data_rows.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+                            non_empty_rows = sum(
+                                1 for r in vals[1:]
+                                if any(c is not None and str(c).strip() != "" for c in r)
+                            ) if len(vals) > 1 else 0
+                            sheets_meta.append({
+                                "sheet_name": ws.name,
+                                "headers": headers,
+                                "column_types": cls._infer_column_types(headers, data_rows),
+                                "row_count": non_empty_rows,
+                                "has_formulas": any(isinstance(c, str) and c.startswith("=") for r in vals[1:] for c in r if c is not None),
+                                "preview_rows": data_rows,
+                            })
+                        return {
+                            "workbook_name": p.name,
+                            "file_path": str(p),
+                            "is_open_in_excel": True,
+                            "is_macro_enabled": p.suffix.lower() == ".xlsm",
+                            "sheets": sheets_meta,
+                        }
+                except Exception as e:
+                    logger.debug(f"Live Excel inspect fallback to openpyxl: {e}")
 
         # Closed workbook -> read cleanly via openpyxl read_only
         wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
@@ -623,16 +644,17 @@ class ExcelAutomationEngine:
             raise FileNotFoundError(f"Workbook not found: {p}")
         clean_tab = cls.sanitize_sheet_name(worksheet_name)
 
-        with cls._com_context():
-            open_bk = cls._find_open_xlwings_book(p)
-            if open_bk is not None:
-                if clean_tab not in [s.name for s in open_bk.sheets]:
-                    ws = open_bk.sheets.add(name=clean_tab, after=open_bk.sheets[-1])
-                    if headers:
-                        ws.range("A1").value = [headers]
-                        cls._style_headers_xlwings(ws, len(headers))
-                open_bk.save()
-                return cls.inspect_workbook(str(p), approved_paths=approved_paths)
+        if CAN_USE_XLWINGS_COM:
+            with cls._com_context():
+                open_bk = cls._find_open_xlwings_book(p)
+                if open_bk is not None:
+                    if clean_tab not in [s.name for s in open_bk.sheets]:
+                        ws = open_bk.sheets.add(name=clean_tab, after=open_bk.sheets[-1])
+                        if headers:
+                            ws.range("A1").value = [headers]
+                            cls._style_headers_xlwings(ws, len(headers))
+                    open_bk.save()
+                    return cls.inspect_workbook(str(p), approved_paths=approved_paths)
 
         keep_vba = p.suffix.lower() == ".xlsm"
         wb = openpyxl.load_workbook(str(p), keep_vba=keep_vba)
@@ -768,20 +790,21 @@ class ExcelAutomationEngine:
         if delegated is not None:
             return delegated
 
-        # Check if Excel is actively controlling this workbook via COM!
-        with cls._com_context():
-            open_bk = cls._find_open_xlwings_book(p)
-            if open_bk is not None:
-                return cls._update_via_xlwings_live(
-                    book=open_bk,
-                    path=p,
-                    sheet_name=clean_tab,
-                    records=records_to_insert,
-                    column_mapping=column_mapping,
-                    duplicate_handling=duplicate_handling,
-                    create_missing_columns=create_missing_columns,
-                    force_incompatible_columns=force_incompatible_columns,
-                )
+        # Check if Excel Desktop is actively controlling this workbook via COM (Windows only)
+        if CAN_USE_XLWINGS_COM:
+            with cls._com_context():
+                open_bk = cls._find_open_xlwings_book(p)
+                if open_bk is not None:
+                    return cls._update_via_xlwings_live(
+                        book=open_bk,
+                        path=p,
+                        sheet_name=clean_tab,
+                        records=records_to_insert,
+                        column_mapping=column_mapping,
+                        duplicate_handling=duplicate_handling,
+                        create_missing_columns=create_missing_columns,
+                        force_incompatible_columns=force_incompatible_columns,
+                    )
 
         return cls._update_via_openpyxl_closed(
             path=p,
@@ -1055,12 +1078,7 @@ class ExcelAutomationEngine:
         else:
             ws = book.sheets.add(name=sheet_name, after=book.sheets[-1])
 
-        used = ws.used_range
-        vals = used.value if used else []
-        if vals is None:
-            vals = []
-        elif vals and not isinstance(vals[0], list):
-            vals = [vals]
+        vals = cls._read_xlwings_sheet_matrix(ws)
 
         existing_headers = [str(c).strip() for c in vals[0] if c is not None and str(c).strip()] if vals else []
         columns_added = 0
@@ -1141,10 +1159,18 @@ class ExcelAutomationEngine:
             for h in existing_headers:
                 src_key = effective_mapping.get(h) or next((k for k in flat if cls._norm_name(k) == cls._norm_name(h)), None)
                 row_vals.append(cls._parse_typed_cell(h, flat.get(src_key, "") if src_key else ""))
+            non_meta = [
+                row_vals[i]
+                for i, h in enumerate(existing_headers)
+                if cls._norm_name(h) not in ("source document", "page", "page number", "page reference", "confidence")
+            ]
+            if not any(v is not None and str(v).strip() != "" for v in non_meta):
+                continue
             sig = tuple(cls._norm_cell(v) for v in row_vals)
             if duplicate_handling != "append_all" and sig in existing_signatures:
                 duplicates_skipped += 1
                 continue
+            did_update = False
             if duplicate_handling == "update_existing" and pk_col_idx is not None and sig[pk_col_idx] in pk_to_row:
                 t_row, old_sig = pk_to_row[sig[pk_col_idx]]
                 if sig != old_sig:
@@ -1152,9 +1178,13 @@ class ExcelAutomationEngine:
                     existing_signatures.add(sig)
                     pk_to_row[sig[pk_col_idx]] = (t_row, sig)
                     updated_count += 1
-                    continue
-            existing_signatures.add(sig)
-            new_rows.append(row_vals)
+                    did_update = True
+                else:
+                    duplicates_skipped += 1
+                    did_update = True
+            if not did_update:
+                existing_signatures.add(sig)
+                new_rows.append(row_vals)
 
         inserted_row_numbers: List[int] = []
         if new_rows:
@@ -1178,7 +1208,18 @@ class ExcelAutomationEngine:
             ws.autofit("c")
         except Exception:
             pass
-        book.save()
+        try:
+            book.save()
+        except Exception as save_exc:
+            # Retry once briefly in case OneDrive/Excel COM is momentarily busy
+            time.sleep(0.35)
+            try:
+                book.save()
+            except Exception as retry_exc:
+                raise PermissionError(
+                    f"Open Microsoft Excel workbook '{path.name}' could not be saved ({retry_exc}). "
+                    "Ensure the workbook is not read-only or paused in OneDrive."
+                ) from save_exc
 
         # Verify live Excel cell readback across the whole inserted row
         verified = True
@@ -1302,32 +1343,29 @@ class ExcelAutomationEngine:
         chosen_sheet = cls.sanitize_sheet_name(worksheet_name) if worksheet_name else None
 
         used_live = False
-        with cls._com_context():
-            try:
-                open_bk = cls._find_open_xlwings_book(p)
-                if open_bk is not None:
-                    sheet_names = [s.name for s in open_bk.sheets]
-                    target_name = chosen_sheet if (chosen_sheet and chosen_sheet in sheet_names) else (sheet_names[0] if sheet_names else "Sheet1")
-                    ws = open_bk.sheets[target_name]
-                    vals = ws.used_range.value if ws.used_range else []
-                    if vals is None:
-                        vals = []
-                    elif vals and not isinstance(vals[0], list):
-                        vals = [vals]
-                    if vals:
-                        headers = [str(c).strip() if c is not None else f"Col_{i+1}" for i, c in enumerate(vals[0])]
-                        for r_idx, row_vals in enumerate(vals[1:], start=2):
-                            padded = [row_vals[i] if i < len(row_vals) else None for i in range(len(headers))]
-                            if not any(v is not None and str(v).strip() != "" for v in padded):
-                                continue
-                            if any(isinstance(v, str) and v.strip().startswith("=") for v in padded):
-                                continue
-                            row_dict = {headers[i]: ("" if padded[i] is None else str(padded[i]).strip()) for i in range(len(headers))}
-                            rows_list.append({"row_number": r_idx, "cells": row_dict})
-                    chosen_sheet = target_name
-                    used_live = True
-            except Exception as exc:
-                logger.debug(f"Live snapshot read fallback to openpyxl: {exc}")
+        if CAN_USE_XLWINGS_COM:
+            with cls._com_context():
+                try:
+                    open_bk = cls._find_open_xlwings_book(p)
+                    if open_bk is not None:
+                        sheet_names = [s.name for s in open_bk.sheets]
+                        target_name = chosen_sheet if (chosen_sheet and chosen_sheet in sheet_names) else (sheet_names[0] if sheet_names else "Sheet1")
+                        ws = open_bk.sheets[target_name]
+                        vals = cls._read_xlwings_sheet_matrix(ws)
+                        if vals:
+                            headers = [str(c).strip() if c is not None else f"Col_{i+1}" for i, c in enumerate(vals[0])]
+                            for r_idx, row_vals in enumerate(vals[1:], start=2):
+                                padded = [row_vals[i] if i < len(row_vals) else None for i in range(len(headers))]
+                                if not any(v is not None and str(v).strip() != "" for v in padded):
+                                    continue
+                                if any(isinstance(v, str) and v.strip().startswith("=") for v in padded):
+                                    continue
+                                row_dict = {headers[i]: ("" if padded[i] is None else str(padded[i]).strip()) for i in range(len(headers))}
+                                rows_list.append({"row_number": r_idx, "cells": row_dict})
+                        chosen_sheet = target_name
+                        used_live = True
+                except Exception as exc:
+                    logger.debug(f"Live snapshot read fallback to openpyxl: {exc}")
 
         if not used_live:
             wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
@@ -1720,35 +1758,35 @@ class ExcelAutomationEngine:
             raise FileNotFoundError(f"Workbook not found: {p}")
 
         max_rows = max(1, min(int(limit or 500), 5000))
-        with cls._com_context():
-            try:
-                open_bk = cls._find_open_xlwings_book(p)
-                if open_bk is not None:
-                    sheet_names = [s.name for s in open_bk.sheets]
-                    chosen = worksheet_name if worksheet_name in sheet_names else (sheet_names[0] if sheet_names else "Sheet1")
-                    ws = open_bk.sheets[chosen]
-                    vals = ws.used_range.value if ws.used_range else []
-                    if vals is None:
-                        vals = []
-                    elif vals and not isinstance(vals[0], list):
-                        vals = [vals]
-                    headers = [str(c).strip() if c is not None else f"Col_{i + 1}" for i, c in enumerate(vals[0])] if vals else []
-                    rows_out = []
-                    for r in vals[1: 1 + max_rows]:
-                        if any(c is not None and str(c).strip() != "" for c in r):
-                            rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
-                    return {
-                        "workbook_name": p.name,
-                        "file_path": str(p),
-                        "sheet_names": sheet_names,
-                        "active_sheet": chosen,
-                        "headers": headers,
-                        "rows": rows_out,
-                        "total_rows": max(0, len(vals) - (1 if headers else 0)),
-                        "is_open_in_excel": True,
-                    }
-            except Exception as exc:
-                logger.debug(f"Live grid read fallback to openpyxl: {exc}")
+        if CAN_USE_XLWINGS_COM:
+            with cls._com_context():
+                try:
+                    open_bk = cls._find_open_xlwings_book(p)
+                    if open_bk is not None:
+                        sheet_names = [s.name for s in open_bk.sheets]
+                        chosen = worksheet_name if worksheet_name in sheet_names else (sheet_names[0] if sheet_names else "Sheet1")
+                        ws = open_bk.sheets[chosen]
+                        vals = cls._read_xlwings_sheet_matrix(ws)
+                        headers = [str(c).strip() if c is not None else f"Col_{i + 1}" for i, c in enumerate(vals[0])] if vals else []
+                        rows_out = []
+                        non_empty_total = 0
+                        for r in vals[1:]:
+                            if any(c is not None and str(c).strip() != "" for c in r):
+                                non_empty_total += 1
+                                if len(rows_out) < max_rows:
+                                    rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+                        return {
+                            "workbook_name": p.name,
+                            "file_path": str(p),
+                            "sheet_names": sheet_names,
+                            "active_sheet": chosen,
+                            "headers": headers,
+                            "rows": rows_out,
+                            "total_rows": non_empty_total,
+                            "is_open_in_excel": True,
+                        }
+                except Exception as exc:
+                    logger.debug(f"Live grid read fallback to openpyxl: {exc}")
 
         wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
         try:
@@ -1817,5 +1855,32 @@ class ExcelAutomationEngine:
                 force_incompatible_columns=True,
             )
             return tmp_path.read_bytes(), res
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @classmethod
+    def read_worksheet_snapshot_bytes(
+        cls,
+        raw_bytes: bytes,
+        filename: str,
+        worksheet_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Reads headers & row snapshot from an uploaded workbook buffer (for Browser File System Access pull sync)."""
+        import tempfile
+
+        suffix = Path(filename or "workbook.xlsx").suffix.lower()
+        if suffix not in (".xlsx", ".xlsm"):
+            suffix = ".xlsx"
+        tmp_dir = Path(tempfile.mkdtemp(prefix="excelflow_snap_"))
+        tmp_path = tmp_dir / f"source{suffix}"
+        try:
+            tmp_path.write_bytes(raw_bytes)
+            snap = cls.read_worksheet_snapshot(
+                str(tmp_path),
+                worksheet_name=worksheet_name,
+                approved_paths=[str(tmp_path)],
+            )
+            snap["workbook_name"] = Path(filename or "workbook.xlsx").name
+            return snap
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)

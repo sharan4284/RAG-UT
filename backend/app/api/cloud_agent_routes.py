@@ -5,6 +5,7 @@ Bidirectional Excel <-> App Sync & Conflict Resolution, and Quality Metrics Rout
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,7 +54,12 @@ from app.models.schemas import (
     UserRegisterRequest,
 )
 from app.services.agent_relay import agent_relay
-from app.services.bidirectional_sync import resolve_sync_conflict, sync_from_workbook_to_app
+from app.services.bidirectional_sync import (
+    resolve_sync_conflict,
+    sync_from_snapshot_to_app,
+    sync_from_workbook_to_app,
+)
+from app.services.excel_automation import ExcelAutomationEngine
 
 logger = logging.getLogger(__name__)
 cloud_router = APIRouter(prefix="/api", tags=["Auth & Cloud Agent"])
@@ -552,6 +558,31 @@ async def trigger_bidirectional_pull(
         raise HTTPException(status_code=404, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@cloud_router.post("/excel/sync-from-workbook-bytes")
+async def trigger_bidirectional_pull_from_bytes(
+    request: Request,
+    response: Response,
+    workbook_file: UploadFile = File(...),
+    worksheet_name: Optional[str] = Form(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Pulls edits made inside a Browser File System Access .xlsx/.xlsm workbook back into App records."""
+    sid = get_session_id(request, response)
+    raw_bytes = await workbook_file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded workbook buffer is empty.")
+    try:
+        snap_res = await asyncio.to_thread(
+            ExcelAutomationEngine.read_worksheet_snapshot_bytes,
+            raw_bytes,
+            workbook_file.filename or "Workbook.xlsx",
+            worksheet_name or None,
+        )
+        return await sync_from_snapshot_to_app(db, sid, snap_res, conn=None, approved_paths=None)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

@@ -1237,7 +1237,22 @@ async def update_extracted_record(
                 tgt_k = next((k for k in srow if k.lower() == (rec.field_name or "").lower()), None)
                 if tgt_k and rec.value is not None:
                     srow[tgt_k] = rec.value
-                    rec.structured_json = json.dumps(srow, ensure_ascii=False)
+                elif rec.value is not None:
+                    # Handle "Col1: Val1 | Col2: Val2" formatted structured record strings
+                    raw_val_str = str(rec.value)
+                    parsed_pairs = {}
+                    for segment in raw_val_str.split(" | "):
+                        if ": " in segment:
+                            pk, pv = segment.split(": ", 1)
+                            matched = next((k for k in srow if k.lower() == pk.strip().lower()), None)
+                            if matched:
+                                parsed_pairs[matched] = pv.strip()
+                    if parsed_pairs:
+                        srow.update(parsed_pairs)
+                    elif len(srow) == 1:
+                        only_k = next(iter(srow))
+                        srow[only_k] = raw_val_str
+                rec.structured_json = json.dumps(srow, ensure_ascii=False)
         except Exception:
             pass
 
@@ -2327,6 +2342,29 @@ async def update_uploaded_workbook_bytes(
         duplicate_handling,
         True,
     )
+    if doc_id_list:
+        wb_display_name = Path(workbook_file.filename or "Workbook.xlsx").name
+        db.add(ExcelSyncAudit(
+            session_id=sid,
+            document_id=doc_id_list[0],
+            workbook_name=wb_display_name,
+            file_path=f"browser-authorized://{wb_display_name}",
+            worksheet_name=stats.get("worksheet_name", worksheet_name),
+            engine_used="browser_fsapi",
+            operating_mode="browser_file_sync",
+            rows_inserted=stats.get("rows_added", 0),
+            rows_updated=stats.get("rows_updated", 0),
+            duplicates_skipped=stats.get("duplicates_skipped", 0),
+            columns_added=stats.get("columns_added", 0),
+            total_rows_after=stats.get("total_rows", 0),
+            inserted_row_numbers_json=json.dumps(stats.get("inserted_row_numbers", [])),
+            column_mapping_json=json.dumps(stats.get("mapping_used", {})),
+            live_excel_updated=False,
+            verified=bool(stats.get("verified", True)),
+            verification_details=stats.get("verification_details", "Updated browser-authorized workbook cleanly."),
+            status="Synchronized" if stats.get("verified", True) else "Failed",
+        ))
+        await db.commit()
     summary_header = json.dumps({
         "rows_added": stats.get("rows_added", 0),
         "rows_updated": stats.get("rows_updated", 0),
