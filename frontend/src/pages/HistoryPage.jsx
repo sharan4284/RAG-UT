@@ -94,6 +94,9 @@ export default function HistoryPage() {
             <div style={{ position: 'relative' }}>
               <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
               <input
+                id="history-search-input"
+                name="history_search"
+                aria-label="Search document or workbook"
                 className="input"
                 style={{ paddingLeft: 30, minWidth: 220 }}
                 value={search}
@@ -101,7 +104,7 @@ export default function HistoryPage() {
                 placeholder="Search document or workbook..."
               />
             </div>
-            <select className="input" style={{ width: 'auto' }} value={syncFilter} onChange={(e) => setSyncFilter(e.target.value)}>
+            <select id="history-sync-filter" name="history_sync_filter" aria-label="Filter by sync status" className="input" style={{ width: 'auto' }} value={syncFilter} onChange={(e) => setSyncFilter(e.target.value)}>
               <option value="all">All Sync Statuses</option>
               <option value="synchronized">Synchronized</option>
               <option value="awaiting_review">Awaiting Review</option>

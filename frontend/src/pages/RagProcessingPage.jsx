@@ -97,7 +97,7 @@ export default function RagProcessingPage() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <select className="input" value={selectedId} onChange={(e) => setSelectedId(e.target.value)} style={{ width: 260 }}>
+          <select id="rag-doc-select" name="rag_document_id" aria-label="Select Document for RAG Inspection" className="input" value={selectedId} onChange={(e) => setSelectedId(e.target.value)} style={{ width: 260 }}>
             <option value="">-- Select Document --</option>
             {documents.map((d) => (
               <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>
@@ -189,14 +189,17 @@ export default function RagProcessingPage() {
           <>
             <form onSubmit={handleQuery} style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
+                id="rag-query-input"
+                name="rag_query"
+                aria-label="Semantic and hybrid retrieval query"
                 className="input"
                 style={{ flex: 1, minWidth: 260 }}
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
                 placeholder="Ask or search extracted evidence (e.g. 'signal ratings', 'debit total balance', 'unit price')..."
               />
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.82rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
-                <input type="checkbox" checked={crossDoc} onChange={(e) => setCrossDoc(e.target.checked)} />
+              <label htmlFor="rag-cross-doc" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.82rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                <input id="rag-cross-doc" name="cross_doc" type="checkbox" checked={crossDoc} onChange={(e) => setCrossDoc(e.target.checked)} />
                 Search across all session documents
               </label>
               <button type="submit" className="btn btn-primary" disabled={searching || !queryText.trim()}>

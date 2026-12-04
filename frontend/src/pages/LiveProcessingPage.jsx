@@ -161,7 +161,7 @@ export default function LiveProcessingPage() {
           <span className={`badge ${wsConnected ? 'badge-success' : 'badge-neutral'}`}>
             <Activity size={12} /> {wsConnected ? 'Live Stream Active' : 'Stream Idle'}
           </span>
-          <select className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+          <select id="live-processing-doc-select" name="processing_document_id" aria-label="Select Document to Monitor" className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
             <option value="">-- Select Document --</option>
             {documents.map((d) => (
               <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>

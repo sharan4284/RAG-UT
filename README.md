@@ -58,7 +58,7 @@ Users upload PDFs, Word documents (`.docx`, `.doc`), spreadsheets (`.xlsx`, `.xl
 
 ### 4. Remote Cloud <-> Local Windows Desktop Excel Agent & Bidirectional Sync
 - Implemented in [`backend/app/services/agent_relay.py`](backend/app/services/agent_relay.py), [`backend/app/services/bidirectional_sync.py`](backend/app/services/bidirectional_sync.py), [`backend/app/api/cloud_agent_routes.py`](backend/app/api/cloud_agent_routes.py), and [`windows_excel_agent/excelflow_agent.py`](windows_excel_agent/excelflow_agent.py).
-- **Paired Windows Excel Agent**: Users hosted on a cloud URL (e.g., Vercel frontend + Render/Docker backend) download `ExcelFlow_Windows_Agent.zip` (`GET /api/agent/download-bundle`), generate a 10-minute one-time pairing code (`POST /api/agent/pair-code`), and link their local Windows PC via encrypted outbound WebSocket (`WS /api/agent/ws`).
+- **Local & Remote Excel Connections**: Browser users on Chrome/Edge can authorize any local `.xlsx` file persistently via the File System Access API (`IndexedDB` handle + `/api/excel/update-bytes`), download `.xlsx`/`.csv` workbooks anytime, or optionally run `windows_excel_agent/excelflow_agent.py` with a one-time pairing code (`POST /api/agent/pair-code` + `WS /api/agent/ws`) to drive local Microsoft Excel Desktop.
 - **Bidirectional Sync & Conflict Resolution**:
   - **App -> Excel**: Inline edits on `Extracted Data` (`PUT /api/documents/{id}/extracted-data/{rec_id}?sync_excel=true`) push directly to the workbook and refresh the snapshot.
   - **Excel -> App**: `POST /api/excel/sync-from-workbook` (or automatic heartbeat detection) pulls external edits made inside Microsoft Excel into SQLite.
@@ -177,18 +177,20 @@ All suites use isolated temporary databases and ChromaDB stores (`python -B -m p
 
 1. **Static Compilation & Production Frontend Build**:
    - `python -B -m py_compile` (30 files): **`PY_COMPILE_OK (30 files)`**
-   - `frontend` `npm run build` (Vite v5.4.21): **`✓ 1650 modules transformed` (`8.38s`)**
+   - `frontend` `npm run build` (Vite v5.4.21): **`✓ 1650 modules transformed` (`8.43s`)**
 2. **Core E2E Suite** (`tests/test_doc_to_excel_e2e.py`):
-   - **9/9 Tests Passed (`Ran 9 tests in 77.168s` — `OK`)**:
+   - **9/9 Tests Passed (`Ran 9 tests in 80.786s` — `OK`)**:
      - Covers end-to-end PDF/image upload, RAG query, cell sync, live Microsoft Excel COM (`test_06_live_open_microsoft_excel_xlwings_com`), and `test_09_multiformat_docx_doc_xlsx_csv_txt_preview_export_and_health` (DOCX, DOC, XLSX, CSV with UTF-8 `€`/`£`/`ü`, TXT, custom `target_fields`, Excel preview, CSV/XLSX/selected-record exports, formula-preserving `/api/excel/update-bytes` merge, and root `GET /health`).
 3. **Extreme Stress & Quality Evaluation Suite** (`tests/stress_and_quality_suite.py`):
-   - **4/4 Suites Passed (`Ran 4 tests in 116.985s` — `OK`)**:
-     - Multi-page Digital PDF scale (**`1p=2.054s`**, **`10p=4.459s`**, **`50p=18.895s`**, **`100p=42.715s`**)
+   - **4/4 Suites Passed (`Ran 4 tests in 119.990s` — `OK`)**:
+     - Multi-page Digital PDF scale (**`1p=2.611s`**, **`10p=5.863s`**, **`50p=18.536s`**, **`100p=42.905s`**)
      - Table Primary ID Recall: **`100.00%`** | Excel Cell Verification Fidelity: **`100.00%`**
      - Clean OCR Token Accuracy: **`100.00%`** | Sample CER: **`0.0`** | 3-Frame TIFF: **`3 pages`**
      - AES-256 Encrypted PDF handling (`422 PASSWORD_REQUIRED` -> `200 completed`), 90°-rotated & noisy image OCR, blank/corrupt PDF resilience
      - 2-User Multi-Tenant Auth Isolation + 2 Concurrent Remote Windows Agent WebSockets + Remote Download Streaming
      - Bidirectional Sync (`App -> Excel`, `Excel -> App` pull) + Three-Way Conflict Detection & `keep_app` Resolution
+4. **Live Cloud Production E2E Verification** (`https://excelflow-rag-ut.vercel.app/` <-> `https://excelflow-backend.onrender.com`):
+   - Verified `GET /health` (`200`), `GET /docs` (`200`), concurrent fresh-session init (`[200, 200, 200]`), invalid `.exe` rejection (`400`), CORS preflight (`200`), simultaneous 2-page PDF (tables + diagram) & PNG OCR upload (`completed`), hybrid RAG retrieval (`cos=0.387`), multi-sheet dataset `.xlsx` (`7,652 bytes`, `19` rows) + `.csv` (`1,309 bytes`) downloads, and `0 console errors` in Chrome.
 
 ---
 

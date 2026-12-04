@@ -72,9 +72,10 @@ export default function App() {
 
   useEffect(() => {
     pollHealth();
-    const timer = setInterval(pollHealth, 30000);
+    const intervalMs = offline && !health ? 6000 : 30000;
+    const timer = setInterval(pollHealth, intervalMs);
     return () => clearInterval(timer);
-  }, [pollHealth]);
+  }, [pollHealth, offline, health]);
 
   const handleLogout = async () => {
     await logoutUser().catch(() => {});
@@ -201,12 +202,16 @@ export default function App() {
 
         <main className="page-content">
           {offline && !isLocalHost && (
-            <div className="card" style={{ marginBottom: 16, borderColor: 'rgba(220, 38, 38, 0.25)' }}>
+            <div className="card" style={{ marginBottom: 16, borderColor: !health ? 'var(--primary-border)' : 'rgba(220, 38, 38, 0.25)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 8 }}>
                 <div>
-                  <strong style={{ fontSize: '0.94rem' }}>Connect Public Cloud Backend</strong>
+                  <strong style={{ fontSize: '0.94rem' }}>
+                    {!health ? 'Waking Cloud AI Backend (~20–40s on free tier)...' : 'Connect Public Cloud Backend'}
+                  </strong>
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                    This Vercel site hosts the UI. Paste your deployed Render / FastAPI backend URL below so uploads, RAG search, and Excel exports run for everyone.
+                    {!health
+                      ? 'Automatic health retry runs every 6s while the Render backend wakes from idle. You can also connect a custom backend URL below.'
+                      : 'This Vercel site hosts the UI. Paste your deployed Render / FastAPI backend URL below so uploads, RAG search, and Excel exports run for everyone.'}
                   </div>
                 </div>
                 <a
@@ -221,6 +226,9 @@ export default function App() {
               </div>
               <form onSubmit={handleConnectBackend} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input
+                  id="cloud-backend-url"
+                  name="cloud_backend_url"
+                  aria-label="Deployed Backend API URL"
                   className="input"
                   style={{ flex: 1, minWidth: 240 }}
                   value={backendInput}
