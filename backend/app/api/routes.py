@@ -8,6 +8,7 @@ Persistent Processing History, and Settings.
 
 import asyncio
 import base64
+import gc
 import io
 import json
 import re
@@ -129,6 +130,9 @@ processor = DocumentProcessor(
 )
 
 
+_PROCESS_SEMAPHORE = asyncio.Semaphore(1)
+
+
 async def _background_process_document(
     doc_id: int,
     job_id: str,
@@ -138,20 +142,23 @@ async def _background_process_document(
     pdf_password: Optional[str] = None,
     target_fields: Optional[List[str]] = None,
 ):
-    async with async_session_factory() as session:
-        try:
-            await processor.process_document(
-                document_id=doc_id,
-                db_session=session,
-                job_id=job_id,
-                workbook_path=workbook_path,
-                worksheet_name=worksheet_name,
-                operating_mode=operating_mode,
-                pdf_password=pdf_password,
-                target_fields=target_fields,
-            )
-        except Exception as e:
-            logger.error(f"Background job {job_id} for doc {doc_id} failed: {e}", exc_info=True)
+    async with _PROCESS_SEMAPHORE:
+        async with async_session_factory() as session:
+            try:
+                await processor.process_document(
+                    document_id=doc_id,
+                    db_session=session,
+                    job_id=job_id,
+                    workbook_path=workbook_path,
+                    worksheet_name=worksheet_name,
+                    operating_mode=operating_mode,
+                    pdf_password=pdf_password,
+                    target_fields=target_fields,
+                )
+            except Exception as e:
+                logger.error(f"Background job {job_id} for doc {doc_id} failed: {e}", exc_info=True)
+            finally:
+                gc.collect()
 
 
 async def _resolve_excel_env(sid: str, force_refresh: bool = False) -> Dict[str, Any]:

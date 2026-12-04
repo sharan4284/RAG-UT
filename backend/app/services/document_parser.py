@@ -182,6 +182,7 @@ class MultiFormatDocumentParser:
             # Render crisp 140-DPI page preview for faster OCR & thumbnail generation
             pix = page.get_pixmap(dpi=140)
             pix.save(str(preview_path))
+            pix = None
 
             # Fallback PyMuPDF table detection if pdfplumber found nothing
             if not page_tables:

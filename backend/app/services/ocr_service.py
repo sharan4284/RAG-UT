@@ -44,6 +44,10 @@ class OCRService:
             return None
         if cls._rapid_instance is None:
             try:
+                try:
+                    cv2.setNumThreads(1)
+                except Exception:
+                    pass
                 cls._rapid_instance = RapidOCR()
                 logger.info("Initialized RapidOCR ONNX runtime engine.")
             except Exception as e:
@@ -68,7 +72,8 @@ class OCRService:
 
     @classmethod
     def get_health(cls) -> Dict[str, Any]:
-        rapid_ok = cls._get_rapidocr() is not None
+        # Report availability cleanly without eagerly instantiating ~80MB ONNX OCR weights during health probes
+        rapid_ok = bool(HAS_RAPIDOCR and cls._rapid_instance is not False)
         tess_ok = cls.has_tesseract_binary()
         if rapid_ok:
             return {
@@ -101,6 +106,12 @@ class OCRService:
 
         work = img.copy()
         h, w = work.shape[:2]
+
+        # Downscale oversized scans (>1800px) so ONNX det/rec intermediate buffers stay bounded on 512MB hosts
+        if max(h, w) > 1800:
+            scale = 1800.0 / max(h, w)
+            work = cv2.resize(work, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+            h, w = work.shape[:2]
 
         # Upscale low-resolution crops
         if min(h, w) < 40:
