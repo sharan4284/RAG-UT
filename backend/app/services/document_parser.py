@@ -835,7 +835,7 @@ class MultiFormatDocumentParser:
 
             img_cv = cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR)
             proc_img = self.ocr.preprocess_image(img_cv, deskew=True)
-         ocr_res = self.ocr.extract_text_and_boxes(proc_img, preprocess=False, deskew=False)
+            ocr_res = self.ocr.extract_text_and_boxes(proc_img, preprocess=False, deskew=False)
             cv2.imwrite(str(diag_path), proc_img)
             del img_cv, proc_img
 
