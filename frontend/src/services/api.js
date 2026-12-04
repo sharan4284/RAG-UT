@@ -1,6 +1,9 @@
 import axios from 'axios';
 
-const RAW_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+const RAW_API_URL = (import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '')
+  .replace(/\/api$/i, '');
 const RAW_WS_URL = (import.meta.env.VITE_WS_URL || '').trim().replace(/\/+$/, '');
 const RUNTIME_API_KEY = 'excelflow_runtime_api_url';
 const DEFAULT_CLOUD_API_URL = 'https://excelflow-backend.onrender.com';
