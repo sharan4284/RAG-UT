@@ -274,6 +274,7 @@ class DiagramAnalyzer:
         self, gray: np.ndarray, components: List[Dict[str, Any]], labels: List[Dict[str, Any]]
     ):
         height, width = gray.shape[:2]
+        crop_attempts = 0
         for comp in components:
             cx, cy, cw, ch = comp["bbox"]
             # Find OCR boxes centered inside or immediately adjacent (within 28px) to component
@@ -299,7 +300,8 @@ class DiagramAnalyzer:
                     max(0, cy + pad_y): min(height, cy + ch - pad_y),
                     max(0, cx + pad_x): min(width, cx + cw - pad_x),
                 ]
-                if roi.size > 0 and cw >= 24 and ch >= 16:
+                if roi.size > 0 and cw >= 24 and ch >= 16 and crop_attempts < 6:
+                    crop_attempts += 1
                     crop_res = self.ocr.extract_text_and_boxes(roi, preprocess=True, deskew=False)
                     txt = crop_res.get("text", "").replace("\n", " ").strip()
                     if txt:

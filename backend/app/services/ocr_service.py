@@ -133,9 +133,10 @@ class OCRService:
         work = img.copy()
         h, w = work.shape[:2]
 
-        # Downscale oversized scans (>1800px) so ONNX det/rec intermediate buffers stay bounded on 512MB hosts
-        if max(h, w) > 1800:
-            scale = 1800.0 / max(h, w)
+        # Downscale oversized scans so intermediate buffers stay bounded on 512MB hosts
+        max_dim = 1200 if self._is_low_memory_container() else 1800
+        if max(h, w) > max_dim:
+            scale = float(max_dim) / max(h, w)
             work = cv2.resize(work, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
             h, w = work.shape[:2]
 
@@ -315,13 +316,16 @@ class OCRService:
                 except Exception as e:
                     logger.warning(f"RapidOCR execution error: {e}")
 
-        # Tesseract fallback
+        # Tesseract fallback (single subprocess spawn via image_to_data + reading-order line join)
         if self.has_tesseract_binary():
             try:
+                if self._is_low_memory_container():
+                    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
                 gray = cv2.cvtColor(proc_img, cv2.COLOR_BGR2GRAY) if len(proc_img.shape) == 3 else proc_img
                 _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                 data = pytesseract.image_to_data(thresh, output_type=pytesseract.Output.DICT)
                 boxes = []
+                line_buckets: Dict[Tuple[int, int, int], List[str]] = {}
                 for i in range(len(data["text"])):
                     txt = str(data["text"][i]).strip()
                     conf_raw = float(data["conf"][i])
@@ -338,7 +342,13 @@ class OCRService:
                             "center": [x + w // 2, y + h // 2],
                             "confidence": round(conf_raw / 100.0, 3),
                         })
-                text_str = pytesseract.image_to_string(thresh).strip()
+                        key = (
+                            int(data.get("block_num", [0])[i]),
+                            int(data.get("par_num", [0])[i]),
+                            int(data.get("line_num", [0])[i]),
+                        )
+                        line_buckets.setdefault(key, []).append(txt)
+                text_str = "\n".join(" ".join(words) for words in line_buckets.values()).strip()
                 avg_conf = (
                     round(sum(b["confidence"] for b in boxes) / len(boxes), 3) if boxes else 0.0
                 )
