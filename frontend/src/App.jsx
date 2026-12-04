@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Routes, Route, NavLink, useLocation, Link } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -56,12 +56,15 @@ export default function App() {
     setMenuOpen(false);
   }, [location.pathname]);
 
+  const hasHealthRef = useRef(false);
+
   const pollHealth = useCallback(async () => {
     try {
       const [h, me] = await Promise.all([
         getDetailedHealth(),
         getCurrentUser().catch(() => null),
       ]);
+      hasHealthRef.current = true;
       setHealth(h);
       if (me) setAuthInfo(me);
       setOffline(false);
@@ -72,10 +75,10 @@ export default function App() {
 
   useEffect(() => {
     pollHealth();
-    const intervalMs = offline && !health ? 6000 : 30000;
+    const intervalMs = offline && !hasHealthRef.current ? 8000 : 30000;
     const timer = setInterval(pollHealth, intervalMs);
     return () => clearInterval(timer);
-  }, [pollHealth, offline, health]);
+  }, [pollHealth, offline]);
 
   const handleLogout = async () => {
     await logoutUser().catch(() => {});

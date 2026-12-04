@@ -36,12 +36,29 @@ class OCRService:
 
     _rapid_instance = None
 
+    @staticmethod
+    def _is_low_memory_container() -> bool:
+        if os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"):
+            return True
+        if os.name == "posix":
+            for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+                try:
+                    raw = Path(cg).read_text().strip()
+                    if raw.isdigit() and int(raw) <= 1024 * 1024 * 1024:
+                        return True
+                except Exception:
+                    pass
+        return False
+
     def __init__(self, preferred_engine: str = "auto"):
         pref = (preferred_engine or "auto").strip().lower()
         if pref == "auto":
             env_pref = os.environ.get("OCR_ENGINE", "").strip().lower()
             if env_pref:
                 pref = env_pref
+            elif self._is_low_memory_container() and self.has_tesseract_binary():
+                # 512MB-1GB containers (e.g. Render) run Tesseract subprocesses cleanly without keeping PaddleOCR ONNX models in RAM
+                pref = "tesseract"
         self.preferred_engine = pref
 
     @classmethod
@@ -81,6 +98,8 @@ class OCRService:
         # Report availability cleanly without eagerly instantiating ~250MB ONNX OCR weights during health probes
         pref = os.environ.get("OCR_ENGINE", "auto").strip().lower()
         tess_ok = cls.has_tesseract_binary()
+        if pref == "auto" and cls._is_low_memory_container() and tess_ok:
+            pref = "tesseract"
         rapid_ok = (pref != "tesseract") and bool(HAS_RAPIDOCR and cls._rapid_instance is not False)
         if rapid_ok:
             return {
