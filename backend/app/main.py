@@ -35,6 +35,8 @@ async def _warmup_ai_engines() -> None:
         await asyncio.to_thread(EmbeddingProvider.warm_up, settings.embedding_model)
         if os.environ.get("EXCELFLOW_SKIP_OCR_WARMUP") != "1":
             await asyncio.to_thread(OCRService._get_rapidocr)
+        import gc
+        gc.collect()
         logger.info("AI runtime warmup completed (ONNX Embeddings ready).")
     except asyncio.CancelledError:
         pass

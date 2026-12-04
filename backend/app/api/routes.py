@@ -8,9 +8,11 @@ Persistent Processing History, and Settings.
 
 import asyncio
 import base64
+import ctypes
 import gc
 import io
 import json
+import sys
 import re
 import secrets
 import shutil
@@ -133,6 +135,16 @@ processor = DocumentProcessor(
 _PROCESS_SEMAPHORE = asyncio.Semaphore(1)
 
 
+def _release_process_memory() -> None:
+    """Reclaims Python objects and trims Linux glibc heap arenas back to the OS cgroup."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 async def _background_process_document(
     doc_id: int,
     job_id: str,
@@ -158,7 +170,7 @@ async def _background_process_document(
             except Exception as e:
                 logger.error(f"Background job {job_id} for doc {doc_id} failed: {e}", exc_info=True)
             finally:
-                gc.collect()
+                _release_process_memory()
 
 
 async def _resolve_excel_env(sid: str, force_refresh: bool = False) -> Dict[str, Any]:
