@@ -113,33 +113,48 @@ npm install
 npm run dev -- --host 0.0.0.0 --port 5173
 ```
 
-### Pairing the Standalone Windows Excel Agent (Cloud or Separate PC)
-1. Open **Excel Connection** -> **Download Windows Agent (.zip)** (or run from `windows_excel_agent/`).
-2. Click **Generate Pairing Code** in the web UI.
-3. Double-click `Start_ExcelFlow_Agent.bat` (or run CLI):
+### Pairing the Standalone Windows Excel Agent (Optional Desktop COM Bridge)
+1. Generate a pairing code in **Excel Automation** -> **Pair Local Excel Agent** (or use **Browser File System Access** directly in Chromium browsers without installing any local script).
+2. Run the optional Python agent from `windows_excel_agent/`:
    ```powershell
    cd windows_excel_agent
    pip install -r requirements-agent.txt
-   python excelflow_agent.py --server "https://your-backend-host" --pair EF-XXXX-XXXX --headless
+   python excelflow_agent.py --server "https://excelflow-backend.onrender.com" --pair EF-XXXX-XXXX --headless
    ```
    To package a single-file `.exe` with PyInstaller, run `windows_excel_agent/build_agent_exe.bat`.
+
+---
+
+## Live Production URLs & API Reference
+
+- **Public Web Application (Vercel)**: `https://excelflow-rag-ut.vercel.app/`
+- **Backend API Base (Render)**: `https://excelflow-backend.onrender.com`
+- **Health Checks**: `https://excelflow-backend.onrender.com/health` (`GET /health`) and `https://excelflow-backend.onrender.com/api/ready`
+- **Interactive API Docs (Swagger UI / OpenAPI)**: `https://excelflow-backend.onrender.com/docs` (`https://excelflow-backend.onrender.com/openapi.json`)
+
+Key REST & WebSocket Endpoints:
+- `GET /health`, `GET /api/ready`, `GET /api/health/detailed` — Service, DB, OCR, and RAG vector health
+- `POST /api/upload` / `POST /api/process/{document_id}` — Multi-format ingestion (`PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `XLSM`, `CSV`, `TXT`, `PNG`, `JPG`, `JPEG`, `TIFF`, `BMP`, `WEBP`) + custom `target_fields`
+- `WS /api/ws/processing/{document_id}` & `WS /api/ws/events` — Real-time pipeline stage progress telemetry
+- `POST /api/documents/{document_id}/rag-query` & `GET /api/documents/{document_id}/extracted-data` — Hybrid ONNX MiniLM + BM25 RRF retrieval & structured records
+- `POST /api/excel/preview`, `GET /api/excel/download`, `GET /api/excel/export-csv`, `GET /api/documents/{id}/export-excel`, `GET /api/documents/{id}/export-csv`, `GET /api/documents/export-dataset`, `POST /api/excel/update-bytes`
 
 ---
 
 ## Environment Variables
 
 ### Backend (`backend/.env`, copy from `backend/.env.example`)
-- `DATABASE_URL` — Async SQLAlchemy URL (`sqlite+aiosqlite:///./app.db` or `/data/app.db`)
+- `DATABASE_URL` — Async SQLAlchemy URL (`sqlite+aiosqlite:///./app.db` or `/tmp/excelflow_data/app.db`)
 - `UPLOAD_DIR`, `OUTPUT_DIR`, `CHROMA_DIR` — Persistent storage paths
 - `EXCELFLOW_SECRET_KEY` — 32+ char signing secret for HMAC-SHA256 user tokens
-- `ALLOWED_ORIGINS` — Comma-separated frontend origins (e.g., `https://your-app.vercel.app`)
-- `ALLOWED_ORIGIN_REGEX` — Origin regex (default `^https://[a-zA-Z0-9-]+\.vercel\.app$`)
+- `ALLOWED_ORIGINS` — Comma-separated frontend origins (e.g., `https://excelflow-rag-ut.vercel.app`)
+- `ALLOWED_ORIGIN_REGEX` — Origin regex (`^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$`)
 - `PUBLIC_API_URL` — Public HTTPS backend URL advertised in agent pairing CLI commands
 - `GEMINI_API_KEY`, `OPENAI_API_KEY`, `VISION_PROVIDER`, `OCR_ENGINE`, `EMBEDDING_MODEL`
 - `DEFAULT_OPERATING_MODE` (`auto` | `review`), `MAX_UPLOAD_SIZE`
 
-### Frontend (`frontend/.env`)
-- `VITE_API_URL` — Cloud backend base URL (e.g., `https://excelflow-backend.onrender.com`; leave empty in local Vite dev proxy)
+### Frontend (`frontend/.env` / Vercel Environment Variables)
+- `VITE_API_URL` / `VITE_API_BASE_URL` — Cloud backend base URL (`https://excelflow-backend.onrender.com`; defaults automatically to the Render backend on non-local HTTPS origins if unset, and uses the Vite proxy on localhost)
 - `VITE_WS_URL` — Optional explicit WebSocket origin (`wss://...`; automatically derived from `VITE_API_URL` if omitted)
 
 ---
@@ -147,8 +162,8 @@ npm run dev -- --host 0.0.0.0 --port 5173
 ## Production Deployment Architecture (Vercel + Docker/Render)
 
 Because Vercel serves static frontends and serverless functions without Windows COM automation, Microsoft Excel automation is cleanly split:
-1. **Frontend on Vercel** (`vercel.json`): Builds `frontend/` (`cd frontend && npm run build`) -> serves `frontend/dist` with SPA rewrites and security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`). Set `VITE_API_URL` in Vercel Project Settings (or configure a custom Render URL in Settings / top Cloud Backend banner).
-2. **Backend on Render / Docker Host** (`backend/Dockerfile` + `render.yaml`): Runs FastAPI + RapidOCR + MiniLM-L6-v2 + ChromaDB on Render's free tier (`plan: free`, storage under `/tmp/excelflow_data`) with `GET /health` and `GET /api/ready` health checks, plus cross-origin CORS (`ALLOWED_ORIGIN_REGEX`) exposing `Content-Disposition` and `X-ExcelFlow-Sync-Stats`.
+1. **Frontend on Vercel** (`vercel.json`): Builds `frontend/` (`cd frontend && npm run build`) -> serves `frontend/dist` with SPA rewrites and security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`). Configured in Vercel Project Settings with `VITE_API_URL` and `VITE_API_BASE_URL` pointing to `https://excelflow-backend.onrender.com`.
+2. **Backend on Render / Docker Host** (`backend/Dockerfile` + `render.yaml`): Runs FastAPI + RapidOCR + pre-cached quantized ONNX `all-MiniLM-L6-v2` + ChromaDB (~106 MB encoder vs ~520 MB PyTorch, engineered cleanly within Render's 512 MB free tier) under `/tmp/excelflow_data` with `GET /health` and `GET /api/ready` health checks, plus cross-origin CORS (`ALLOWED_ORIGIN_REGEX`) exposing `Content-Disposition` and `X-ExcelFlow-Sync-Stats`.
    - 1-Click Render Blueprint: `https://render.com/deploy?repo=https://github.com/sharan4284/RAG-UT`
 3. **Local Workbook Workflows**:
    - **Browser File System Access** (`frontend/src/services/browserExcelHandle.js`): Persists authorized `FileSystemFileHandle` objects in `IndexedDB` and checks `queryPermission` first so existing `.xlsx` workbooks are updated cleanly without repeated permission prompts via `POST /api/excel/update-bytes`.
@@ -162,13 +177,13 @@ All suites use isolated temporary databases and ChromaDB stores (`python -B -m p
 
 1. **Static Compilation & Production Frontend Build**:
    - `python -B -m py_compile` (30 files): **`PY_COMPILE_OK (30 files)`**
-   - `frontend` `npm run build` (Vite v5.4.21): **`✓ 1650 modules transformed` (`15.60s`)**
+   - `frontend` `npm run build` (Vite v5.4.21): **`✓ 1650 modules transformed` (`8.38s`)**
 2. **Core E2E Suite** (`tests/test_doc_to_excel_e2e.py`):
-   - **9/9 Tests Passed (`Ran 9 tests in 70.749s` — `OK`)**:
+   - **9/9 Tests Passed (`Ran 9 tests in 77.168s` — `OK`)**:
      - Covers end-to-end PDF/image upload, RAG query, cell sync, live Microsoft Excel COM (`test_06_live_open_microsoft_excel_xlwings_com`), and `test_09_multiformat_docx_doc_xlsx_csv_txt_preview_export_and_health` (DOCX, DOC, XLSX, CSV with UTF-8 `€`/`£`/`ü`, TXT, custom `target_fields`, Excel preview, CSV/XLSX/selected-record exports, formula-preserving `/api/excel/update-bytes` merge, and root `GET /health`).
 3. **Extreme Stress & Quality Evaluation Suite** (`tests/stress_and_quality_suite.py`):
-   - **4/4 Suites Passed (`Ran 4 tests in 118.698s` — `OK`)**:
-     - Multi-page Digital PDF scale (`1p=17.858s` incl. cold AI warmup, **`10p=2.535s`**, **`50p=12.985s`**, **`100p=33.463s`**)
+   - **4/4 Suites Passed (`Ran 4 tests in 116.985s` — `OK`)**:
+     - Multi-page Digital PDF scale (**`1p=2.054s`**, **`10p=4.459s`**, **`50p=18.895s`**, **`100p=42.715s`**)
      - Table Primary ID Recall: **`100.00%`** | Excel Cell Verification Fidelity: **`100.00%`**
      - Clean OCR Token Accuracy: **`100.00%`** | Sample CER: **`0.0`** | 3-Frame TIFF: **`3 pages`**
      - AES-256 Encrypted PDF handling (`422 PASSWORD_REQUIRED` -> `200 completed`), 90°-rotated & noisy image OCR, blank/corrupt PDF resilience

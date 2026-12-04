@@ -25,6 +25,7 @@ from fastapi import (
     BackgroundTasks, Query, Request, Response, WebSocket, WebSocketDisconnect
 )
 from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, text
 
@@ -181,8 +182,12 @@ async def _get_or_create_settings(db: AsyncSession, sid: str) -> UserSettings:
     if not row:
         row = UserSettings(session_id=sid, operating_mode=settings.default_operating_mode)
         db.add(row)
-        await db.commit()
-        await db.refresh(row)
+        try:
+            await db.commit()
+            await db.refresh(row)
+        except IntegrityError:
+            await db.rollback()
+            row = (await db.execute(select(UserSettings).where(UserSettings.session_id == sid))).scalar_one()
     return row
 
 
