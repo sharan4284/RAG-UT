@@ -5,6 +5,7 @@ paired with RapidOCR (ONNX Runtime PaddleOCR) as primary engine and
 Tesseract OCR as optional fallback. Zero external binary requirement on Windows.
 """
 
+import importlib.util
 import logging
 import os
 import shutil
@@ -14,12 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-    HAS_RAPIDOCR = True
-except Exception:
-    RapidOCR = None
-    HAS_RAPIDOCR = False
+HAS_RAPIDOCR = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+RapidOCR = None
 
 try:
     import pytesseract
@@ -63,7 +60,7 @@ class OCRService:
 
     @classmethod
     def _get_rapidocr(cls) -> Optional[Any]:
-        if not HAS_RAPIDOCR:
+        if not HAS_RAPIDOCR or cls._is_low_memory_container():
             return None
         if cls._rapid_instance is None:
             try:
@@ -71,7 +68,8 @@ class OCRService:
                     cv2.setNumThreads(1)
                 except Exception:
                     pass
-                cls._rapid_instance = RapidOCR()
+                from rapidocr_onnxruntime import RapidOCR as _RapidOCRCls
+                cls._rapid_instance = _RapidOCRCls()
                 logger.info("Initialized RapidOCR ONNX runtime engine.")
             except Exception as e:
                 logger.warning(f"Failed to initialize RapidOCR: {e}")
@@ -173,7 +171,7 @@ class OCRService:
 
     @staticmethod
     def _detect_osd_rotation(img: np.ndarray) -> int:
-        if not OCRService.has_tesseract_binary():
+        if OCRService._is_low_memory_container() or not OCRService.has_tesseract_binary():
             return 0
         try:
             osd = pytesseract.image_to_osd(img)

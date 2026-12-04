@@ -170,7 +170,26 @@ export default function UploadExtractPage() {
         // ignore invalid ws payload
       }
     };
-    return () => ws.close();
+    return () => {
+      ws.close();
+    };
+  }, [activeDocId]);
+
+  useEffect(() => {
+    if (!activeDocId) return undefined;
+    const pollTimer = setInterval(() => {
+      getProcessingStatus(activeDocId)
+        .then((st) => {
+          if (!st) return;
+          setLiveStatus(st);
+          if (st.overall_status === 'completed' || st.overall_status === 'failed') {
+            clearInterval(pollTimer);
+            loadWorkspace();
+          }
+        })
+        .catch(() => {});
+    }, 3500);
+    return () => clearInterval(pollTimer);
   }, [activeDocId]);
 
   const handleFilesSelected = (fileList) => {

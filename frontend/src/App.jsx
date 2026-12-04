@@ -16,7 +16,7 @@ import {
   LogOut,
 } from 'lucide-react';
 
-import { getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
+import { getBasicHealth, getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
 import AuthModal from './components/AuthModal';
 
 import DashboardPage from './pages/DashboardPage';
@@ -57,6 +57,7 @@ export default function App() {
   }, [location.pathname]);
 
   const hasHealthRef = useRef(false);
+  const healthFailuresRef = useRef(0);
 
   const pollHealth = useCallback(async () => {
     try {
@@ -65,17 +66,33 @@ export default function App() {
         getCurrentUser().catch(() => null),
       ]);
       hasHealthRef.current = true;
+      healthFailuresRef.current = 0;
       setHealth(h);
       if (me) setAuthInfo(me);
       setOffline(false);
+      return;
     } catch {
-      setOffline(true);
+      // /api/health/detailed can stall briefly while heavy RAG/OCR runs; check fast /health before flagging offline
+      try {
+        const fast = await getBasicHealth();
+        if (fast?.status) {
+          healthFailuresRef.current = 0;
+          setOffline(false);
+          return;
+        }
+      } catch {
+        // Handled below
+      }
+      healthFailuresRef.current += 1;
+      if (!hasHealthRef.current || healthFailuresRef.current >= 2) {
+        setOffline(true);
+      }
     }
   }, []);
 
   useEffect(() => {
     pollHealth();
-    const intervalMs = offline && !hasHealthRef.current ? 8000 : 30000;
+    const intervalMs = offline ? 5000 : 30000;
     const timer = setInterval(pollHealth, intervalMs);
     return () => clearInterval(timer);
   }, [pollHealth, offline]);

@@ -22,7 +22,10 @@ Canonical Real-Time Pipeline Stages:
 """
 
 import asyncio
+import ctypes
+import gc
 import json
+import sys
 import time
 import uuid
 import logging
@@ -265,6 +268,13 @@ class DocumentProcessor:
                     text_pages.append(tp)
                     tables.extend(p_res["tables"])
                     extracted_images.extend(p_res["extracted_images"])
+                    if (p_idx + 1) % 5 == 0:
+                        gc.collect()
+                        if sys.platform.startswith("linux"):
+                            try:
+                                ctypes.CDLL("libc.so.6").malloc_trim(0)
+                            except Exception:
+                                pass
 
                     pct = 15 + int(((p_idx + 1) / max(page_count, 1)) * 16)
                     mode_tag = f"OCR ({tp['ocr_engine']})" if tp["is_scanned"] else "Selectable PDF text"
@@ -336,6 +346,13 @@ class DocumentProcessor:
                 tables = parsed.get("tables", [])
                 extracted_images = parsed.get("extracted_images", [])
                 failed_pages = parsed.get("failed_pages", [])
+
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
 
             document.failed_pages_json = json.dumps(failed_pages) if failed_pages else None
             if failed_pages:

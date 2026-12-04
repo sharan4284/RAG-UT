@@ -34,23 +34,29 @@ from openpyxl.worksheet.table import Table, TableColumn, TableStyleInfo
 
 from app.core.config import get_settings, resolve_local_workbook_path
 
-try:
-    import xlwings as xw
-    HAS_XLWINGS = True
-except Exception:
+if sys.platform == "win32":
+    try:
+        import xlwings as xw
+        HAS_XLWINGS = True
+    except Exception:
+        xw = None
+        HAS_XLWINGS = False
+
+    try:
+        import pythoncom
+        HAS_PYTHONCOM = True
+    except Exception:
+        pythoncom = None
+        HAS_PYTHONCOM = False
+else:
     xw = None
     HAS_XLWINGS = False
-
-# Interactive desktop COM (xw.apps) is only supported on Windows in ExcelFlow;
-# Linux containers (e.g. Render) raise XlwingsError if xw.apps is accessed.
-CAN_USE_XLWINGS_COM = bool(HAS_XLWINGS and sys.platform == "win32")
-
-try:
-    import pythoncom
-    HAS_PYTHONCOM = True
-except Exception:
     pythoncom = None
     HAS_PYTHONCOM = False
+
+# Interactive desktop COM (xw.apps) is only supported on Windows in ExcelFlow;
+# Linux containers (e.g. Render) never import xlwings or touch COM.
+CAN_USE_XLWINGS_COM = bool(HAS_XLWINGS and sys.platform == "win32")
 
 logger = logging.getLogger(__name__)
 

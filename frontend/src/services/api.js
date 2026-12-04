@@ -186,7 +186,12 @@ export const logoutUser = async () => {
 export const getCurrentUser = async () => (await api.get('/auth/me')).data;
 
 // ── Health, Readiness & Dashboard ──────────────────────────────────────────
-export const getDetailedHealth = async () => (await api.get('/health/detailed')).data;
+export const getBasicHealth = async () => {
+  const origin = getEffectiveApiOrigin();
+  const baseUrl = origin ? `${origin}/health` : '/health';
+  return (await axios.get(baseUrl, { timeout: 12000, withCredentials: true })).data;
+};
+export const getDetailedHealth = async () => (await api.get('/health/detailed', { timeout: 25000 })).data;
 export const getDashboardSummary = async () => (await api.get('/dashboard')).data;
 export const getWorkspaceQualitySummary = async () => (await api.get('/evaluation/quality-summary')).data;
 

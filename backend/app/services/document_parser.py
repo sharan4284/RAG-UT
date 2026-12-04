@@ -75,11 +75,10 @@ class MultiFormatDocumentParser:
 
     @staticmethod
     def verify_pdf_access(file_path: Path, password: Optional[str] = None) -> int:
-        """Opens PDF from memory bytes (avoiding OS file locks), unlocks if encrypted, and returns page count."""
+        """Opens PDF safely, unlocks if encrypted, and returns page count."""
         if not HAS_PYMUPDF:
             return 1
-        raw_bytes = file_path.read_bytes()
-        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        doc = fitz.open(str(file_path))
         try:
             if doc.is_encrypted:
                 ok = doc.authenticate(password or "")
