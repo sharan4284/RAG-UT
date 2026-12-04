@@ -268,6 +268,8 @@ class UserSettingsUpdateRequest(BaseModel):
     duplicate_handling: Optional[str] = None
     create_missing_columns: Optional[bool] = None
     use_excel_com_when_closed: Optional[bool] = None
+    auto_sync_desktop: Optional[bool] = None
+    auto_sync_online: Optional[bool] = None
 
 
 # ── Authentication, Paired Windows Agent & Bidirectional Sync Schemas ──────

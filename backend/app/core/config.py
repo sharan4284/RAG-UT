@@ -51,6 +51,17 @@ class Settings(BaseSettings):
     rate_limit_auth_per_min: int = 40
     rate_limit_upload_per_min: int = 60
 
+    # Persistent Background Queue / Worker & Optional Redis Broker
+    redis_url: str = os.environ.get("REDIS_URL", "")
+    worker_poll_interval_sec: float = float(os.environ.get("WORKER_POLL_INTERVAL_SEC", "1.5"))
+
+    # Optional Microsoft Graph API (Excel Online / OneDrive OAuth 2.0)
+    microsoft_client_id: str = os.environ.get("MICROSOFT_CLIENT_ID", "")
+    microsoft_client_secret: str = os.environ.get("MICROSOFT_CLIENT_SECRET", "")
+    microsoft_tenant_id: str = os.environ.get("MICROSOFT_TENANT_ID", "common")
+    microsoft_redirect_uri: str = os.environ.get("MICROSOFT_REDIRECT_URI", "")
+    frontend_url: str = os.environ.get("FRONTEND_URL", "")
+
     def get_signing_secret(self) -> str:
         if self.secret_key and len(self.secret_key) >= 16:
             return self.secret_key

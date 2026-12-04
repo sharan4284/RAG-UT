@@ -8,7 +8,7 @@ import {
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
   updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
-  downloadDocumentExcel, downloadDocumentCsv, formatApiError
+  downloadDocumentExcel, downloadDocumentCsv, getDocumentSignals, verifyRailwaySignal, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 
@@ -21,6 +21,8 @@ export default function ExtractionResultsPage() {
   const [tables, setTables] = useState([]);
   const [structuredJson, setStructuredJson] = useState(null);
   const [diagrams, setDiagrams] = useState([]);
+  const [railwaySignals, setRailwaySignals] = useState([]);
+  const [signalEdits, setSignalEdits] = useState({});
   const [ragContext, setRagContext] = useState(null);
   const [ragQueryText, setRagQueryText] = useState('');
   const [ragQueryResult, setRagQueryResult] = useState(null);
@@ -44,12 +46,13 @@ export default function ExtractionResultsPage() {
   const loadAll = async (docId) => {
     if (!docId) return;
     try {
-      const [det, cont, tbls, sjson, diags, ragCtx, recs, dSummary] = await Promise.all([
+      const [det, cont, tbls, sjson, diags, sigRes, ragCtx, recs, dSummary] = await Promise.all([
         getDocumentDetails(docId),
         getDocumentContent(docId),
         getDocumentTables(docId),
         getDocumentStructuredJson(docId),
         getDocumentDiagrams(docId),
+        getDocumentSignals(docId).catch(() => ({ signals: [] })),
         getDocumentRagContext(docId).catch(() => null),
         getExtractedData(docId),
         getDashboardSummary(),
@@ -59,6 +62,8 @@ export default function ExtractionResultsPage() {
       setTables(tbls);
       setStructuredJson(sjson);
       setDiagrams(diags);
+      setRailwaySignals(sigRes?.signals || []);
+      setSignalEdits({});
       setRagContext(ragCtx);
       setRagQueryResult(null);
       setRecords(recs);
@@ -385,7 +390,7 @@ export default function ExtractionResultsPage() {
             <div className="tabs">
               <button className={`tab ${tab === 'records' ? 'active' : ''}`} onClick={() => setTab('records')}>Extracted Records ({records.length})</button>
               <button className={`tab ${tab === 'tables' ? 'active' : ''}`} onClick={() => setTab('tables')}>Detected Tables ({tables.length})</button>
-              <button className={`tab ${tab === 'signals' ? 'active' : ''}`} onClick={() => setTab('signals')}>Signals & Diagrams ({diagrams.length})</button>
+              <button className={`tab ${tab === 'signals' ? 'active' : ''}`} onClick={() => setTab('signals')}>Signals & Diagrams ({railwaySignals.length + diagrams.length})</button>
               <button className={`tab ${tab === 'rag' ? 'active' : ''}`} onClick={() => setTab('rag')}>RAG Context & Vectors ({ragContext?.chunks_count || 0})</button>
               <button className={`tab ${tab === 'mapping' ? 'active' : ''}`} onClick={() => setTab('mapping')}>Excel Mapping</button>
               <button className={`tab ${tab === 'json' ? 'active' : ''}`} onClick={() => setTab('json')}>Structured JSON</button>
@@ -514,8 +519,123 @@ export default function ExtractionResultsPage() {
             )}
 
             {tab === 'signals' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 500, overflowY: 'auto' }}>
-                {diagrams.length === 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 540, overflowY: 'auto' }}>
+                {railwaySignals.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="alerts alert-warning" style={{ marginBottom: 4 }}>
+                      <AlertTriangle size={15} />
+                      <span>
+                        <strong>Railway Signal Safety Notice:</strong> Computer-vision signal readings require human verification (<code>REVIEW_REQUIRED</code>) and must not be relied upon for train movement authority.
+                      </span>
+                    </div>
+                    {railwaySignals.map((sig) => {
+                      const sed = signalEdits[sig.id] || {};
+                      const colorVal = (sed.visible_light_color ?? sig.visible_light_color ?? 'UNKNOWN').toUpperCase();
+                      const colorBadgeCls = colorVal.includes('RED')
+                        ? 'badge-danger'
+                        : colorVal.includes('GREEN')
+                          ? 'badge-success'
+                          : colorVal.includes('YELLOW')
+                            ? 'badge-warning'
+                            : 'badge-neutral';
+                      return (
+                        <div key={sig.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'rgba(255,255,255,0.75)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <strong>Head #{sig.signal_head_number || 1}</strong>
+                              <span className={`badge ${colorBadgeCls}`}>{colorVal}</span>
+                              <span className={`badge ${sig.illumination_status === 'ILLUMINATED' ? 'badge-success' : 'badge-warning'}`}>
+                                {sig.illumination_status}
+                              </span>
+                              <span className={`badge ${sig.verification_status === 'VERIFIED' ? 'badge-success' : (sig.verification_status === 'REJECTED' ? 'badge-danger' : 'badge-warning')}`}>
+                                {sig.verification_status}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                              {sig.signal_type} · {sig.number_of_visible_aspects ?? 0} aspect(s) · {Math.round((sig.confidence_score || 0) * 100)}% confidence
+                            </span>
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8, marginBottom: 10 }}>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Signal ID</label>
+                              <input
+                                className="input"
+                                value={sed.signal_id ?? (sig.signal_id || '')}
+                                placeholder="Unread / Optional"
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], signal_id: e.target.value } }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Light Color</label>
+                              <input
+                                className="input"
+                                value={sed.visible_light_color ?? (sig.visible_light_color || '')}
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], visible_light_color: e.target.value } }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Illumination</label>
+                              <select
+                                className="input"
+                                value={sed.illumination_status ?? (sig.illumination_status || 'UNKNOWN')}
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], illumination_status: e.target.value } }))}
+                              >
+                                <option value="ILLUMINATED">ILLUMINATED</option>
+                                <option value="UNLIT">UNLIT</option>
+                                <option value="PARTIAL_GLARE">PARTIAL_GLARE</option>
+                                <option value="UNKNOWN">UNKNOWN</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Light Position</label>
+                              <input
+                                className="input"
+                                value={sed.light_position ?? (sig.light_position || '')}
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], light_position: e.target.value } }))}
+                              />
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                            <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                              {sig.extracted_text ? `Text: ${sig.extracted_text.slice(0, 120)}` : 'No mast text detected'}
+                            </span>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={async () => {
+                                  try {
+                                    await verifyRailwaySignal(sig.id, { ...sed, verification_status: 'VERIFIED' });
+                                    setBanner({ type: 'success', text: `Signal Head #${sig.signal_head_number || 1} verified by operator.` });
+                                    await loadAll(selectedId);
+                                  } catch (err) {
+                                    setBanner({ type: 'danger', text: formatApiError(err) });
+                                  }
+                                }}
+                              >
+                                <CheckCircle2 size={12} /> Verify Signal
+                              </button>
+                              <button
+                                className="btn btn-danger btn-sm"
+                                onClick={async () => {
+                                  try {
+                                    await verifyRailwaySignal(sig.id, { ...sed, verification_status: 'REJECTED' });
+                                    await loadAll(selectedId);
+                                  } catch (err) {
+                                    setBanner({ type: 'danger', text: formatApiError(err) });
+                                  }
+                                }}
+                              >
+                                <XCircle size={12} /> Reject
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {diagrams.length === 0 && railwaySignals.length === 0 ? (
                   <p className="empty-state">No diagrams or visual signal schematics detected.</p>
                 ) : (
                   diagrams.map((d) => (

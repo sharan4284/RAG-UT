@@ -411,6 +411,30 @@ export const getProcessingHistory = async (limit = 50) => (await api.get('/histo
 export const getUserSettings = async () => (await api.get('/settings')).data;
 export const updateUserSettings = async (payload) => (await api.put('/settings', payload)).data;
 
+// ── Railway Signal Vision & Human Verification ─────────────────────────────
+export const getDocumentSignals = async (docId) => (await api.get(`/documents/${docId}/signals`)).data;
+export const verifyRailwaySignal = async (signalRecordId, payload) =>
+  (await api.put(`/signals/${signalRecordId}/verify`, payload)).data;
+
+// ── Microsoft Graph Excel Online & Dual-Destination Unified Sync ───────────
+export const getExcelOnlineStatus = async () => (await api.get('/excel/online/status')).data;
+export const getExcelOnlineAuthUrl = async () => (await api.get('/excel/online/auth-url')).data;
+export const disconnectExcelOnline = async () => (await api.post('/excel/online/disconnect')).data;
+export const listOnlineWorkbooks = async () => (await api.get('/excel/online/workbooks')).data;
+export const createOnlineWorkbook = async (payload) =>
+  (await api.post('/excel/online/workbooks/create', payload)).data;
+export const selectOnlineWorkbook = async (payload) =>
+  (await api.post('/excel/online/workbooks/select', payload)).data;
+export const listOnlineWorksheets = async (itemId = null) =>
+  (await api.get('/excel/online/worksheets', { params: itemId ? { item_id: itemId } : {} })).data;
+export const createOnlineWorksheet = async (payload) =>
+  (await api.post('/excel/online/worksheets/create', payload)).data;
+
+export const getUnifiedSyncStatus = async (docId = null) =>
+  (await api.get('/sync/status', { params: docId ? { document_id: docId } : {} })).data;
+export const triggerUnifiedSync = async (payload) => (await api.post('/sync/trigger', payload)).data;
+export const retryUnifiedSync = async (payload) => (await api.post('/sync/retry', payload)).data;
+
 function deriveWsBase() {
   if (RAW_WS_URL) return RAW_WS_URL;
   const origin = getEffectiveApiOrigin();

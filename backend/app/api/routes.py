@@ -107,6 +107,7 @@ from app.services.bidirectional_sync import (
 )
 from app.services.rag_engine import RagDocumentEngine, compute_sha256
 from app.services.processing import DocumentProcessor
+from app.services.job_queue import worker_manager
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -243,14 +244,19 @@ async def detailed_system_health(request: Request, response: Response, db: Async
     ).scalar_one_or_none()
     agent_online = agent_relay.has_online_agent(sid)
     wb_ok = bool(active_wb and (agent_online or Path(active_wb.file_path).exists()))
+    worker_info = await worker_manager.telemetry()
+    db_engine_label = (
+        "SQLite Async" if settings.database_url.startswith("sqlite") else "PostgreSQL Async"
+    )
 
     return {
         "backend_api": {"status": "CONNECTED", "version": settings.app_version},
-        "database": {"status": db_status, "engine": "SQLite Async"},
+        "database": {"status": db_status, "engine": db_engine_label},
         "ocr_engine": OCRService.get_health(),
         "vision_model": vision_service.get_health(),
         "rag_engine": rag_health,
         "excel_agent": excel_env,
+        "worker_telemetry": worker_info,
         "connected_workbook": {
             "connected": wb_ok,
             "workbook_name": active_wb.workbook_name if active_wb else None,
@@ -474,6 +480,8 @@ async def get_user_settings(request: Request, response: Response, db: AsyncSessi
         "duplicate_handling": cfg.duplicate_handling,
         "create_missing_columns": cfg.create_missing_columns,
         "use_excel_com_when_closed": cfg.use_excel_com_when_closed,
+        "auto_sync_desktop": bool(getattr(cfg, "auto_sync_desktop", True)),
+        "auto_sync_online": bool(getattr(cfg, "auto_sync_online", False)),
     }
 
 
@@ -612,6 +620,7 @@ async def upload_documents(
     parsed_target_fields = [f.strip() for f in (target_fields or "").split(",") if f.strip()] or None
     upload_path = ensure_directory(settings.upload_path)
     uploaded_docs: List[Document] = []
+    queued_job_ids: List[str] = []
 
     for f in files:
         ext = Path(f.filename or "").suffix.lower()
@@ -686,15 +695,17 @@ async def upload_documents(
                 target_worksheet_name=worksheet_name,
                 operating_mode=eff_mode,
                 sync_status="pending",
+                options_json=json.dumps({"target_fields": parsed_target_fields} if parsed_target_fields else {}),
             ))
             await db.flush()
-            background_tasks.add_task(
-                _background_process_document, doc.id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password, parsed_target_fields
-            )
+            worker_manager.set_transient_password(job_id, pdf_password)
+            queued_job_ids.append(job_id)
 
     await db.commit()
     for d in uploaded_docs:
         await db.refresh(d)
+    for jid in queued_job_ids:
+        worker_manager.notify(jid)
     return uploaded_docs
 
 
@@ -736,12 +747,12 @@ async def process_document_endpoint(
         target_worksheet_name=worksheet_name,
         operating_mode=eff_mode,
         sync_status="pending",
+        options_json=json.dumps({"target_fields": parsed_target_fields} if parsed_target_fields else {}),
     ))
     doc.status = "queued"
     await db.commit()
-    background_tasks.add_task(
-        _background_process_document, document_id, job_id, workbook_path, worksheet_name, eff_mode, pdf_password, parsed_target_fields
-    )
+    worker_manager.set_transient_password(job_id, pdf_password)
+    worker_manager.notify(job_id)
     return MessageResponse(message="Processing job started.", detail=job_id)
 
 

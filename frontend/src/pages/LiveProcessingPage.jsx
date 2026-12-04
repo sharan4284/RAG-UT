@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import {
   listDocuments, listJobs, getProcessingStatus, getDocumentDetails, cancelJob,
-  processDocument, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
+  processDocument, getDetailedHealth, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
 } from '../services/api';
 
 const PIPELINE_STAGES = [
@@ -20,6 +20,7 @@ export default function LiveProcessingPage() {
   const [selectedId, setSelectedId] = useState('');
   const [docDetail, setDocDetail] = useState(null);
   const [statusData, setStatusData] = useState(null);
+  const [workerInfo, setWorkerInfo] = useState(null);
   const [liveFeed, setLiveFeed] = useState([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -30,9 +31,14 @@ export default function LiveProcessingPage() {
   const loadBase = async () => {
     try {
       setError(null);
-      const [docs, jobList] = await Promise.all([listDocuments(), listJobs(30)]);
+      const [docs, jobList, healthDet] = await Promise.all([
+        listDocuments(),
+        listJobs(30),
+        getDetailedHealth().catch(() => null),
+      ]);
       setDocuments(docs);
       setJobs(jobList);
+      if (healthDet?.worker_telemetry) setWorkerInfo(healthDet.worker_telemetry);
       if (!selectedId && docs.length > 0) {
         setSelectedId(String(docs[0].id));
       }
@@ -161,6 +167,11 @@ export default function LiveProcessingPage() {
           <span className={`badge ${wsConnected ? 'badge-success' : 'badge-neutral'}`}>
             <Activity size={12} /> {wsConnected ? 'Live Stream Active' : 'Stream Idle'}
           </span>
+          {workerInfo && (
+            <span className="badge badge-neutral" title={`Memory: ${workerInfo.memory_mb || '?'} MB · Recovered jobs: ${workerInfo.recovered_jobs ?? 0}`}>
+              Worker: {workerInfo.status} ({workerInfo.queue_backend}) · {workerInfo.memory_mb ?? '—'} MB
+            </span>
+          )}
           <select id="live-processing-doc-select" name="processing_document_id" aria-label="Select Document to Monitor" className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
             <option value="">-- Select Document --</option>
             {documents.map((d) => (

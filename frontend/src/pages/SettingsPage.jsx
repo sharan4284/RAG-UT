@@ -13,6 +13,8 @@ export default function SettingsPage() {
     separate_worksheet_per_doc: false,
     duplicate_handling: 'update_existing',
     create_missing_columns: true,
+    auto_sync_desktop: true,
+    auto_sync_online: false,
   });
   const [workbookName, setWorkbookName] = useState('');
   const [loading, setLoading] = useState(true);
@@ -31,6 +33,8 @@ export default function SettingsPage() {
         separate_worksheet_per_doc: Boolean(data.separate_worksheet_per_doc),
         duplicate_handling: data.duplicate_handling || 'update_existing',
         create_missing_columns: data.create_missing_columns !== false,
+        auto_sync_desktop: data.auto_sync_desktop !== false,
+        auto_sync_online: Boolean(data.auto_sync_online),
       });
       setWorkbookName(data.default_workbook_name || '');
     } catch (err) {
@@ -76,6 +80,8 @@ export default function SettingsPage() {
         separate_worksheet_per_doc: form.separate_worksheet_per_doc,
         duplicate_handling: form.duplicate_handling,
         create_missing_columns: form.create_missing_columns,
+        auto_sync_desktop: form.auto_sync_desktop,
+        auto_sync_online: form.auto_sync_online,
       });
       setWorkbookName(updated.default_workbook_name || '');
       setBanner({ type: 'success', text: 'Automation preferences saved successfully.' });
@@ -217,6 +223,24 @@ export default function SettingsPage() {
                 onChange={(e) => setForm({ ...form, create_missing_columns: e.target.checked })}
               />
               Automatically add missing extracted columns to worksheet header
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.86rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={form.auto_sync_desktop}
+                onChange={(e) => setForm({ ...form, auto_sync_desktop: e.target.checked })}
+              />
+              Auto-sync completed extractions to Desktop Excel / Local Workbook
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.86rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={form.auto_sync_online}
+                onChange={(e) => setForm({ ...form, auto_sync_online: e.target.checked })}
+              />
+              Auto-sync completed extractions to Microsoft Excel Online (when connected)
             </label>
           </div>
         </div>

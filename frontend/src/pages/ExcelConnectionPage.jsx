@@ -16,6 +16,7 @@ import {
   isFileSystemAccessSupported, pickAndAuthorizeLocalWorkbook,
   getSavedWorkbookHandle, clearSavedWorkbookHandle, readFileFromHandle, writeBlobToAuthorizedHandle
 } from '../services/browserExcelHandle';
+import ExcelOnlineSyncCard from '../components/ExcelOnlineSyncCard';
 
 function parseSheets(sheetsJson) {
   if (!sheetsJson) return [];
@@ -584,6 +585,13 @@ export default function ExcelConnectionPage() {
           </div>
         </div>
       </div>
+
+      {/* Microsoft Excel Online & Dual-Destination Unified Sync */}
+      <ExcelOnlineSyncCard
+        settings={settings}
+        onSettingsUpdated={(updated) => setSettings(updated)}
+        onGlobalBanner={setBanner}
+      />
 
       {/* Pending Updates Queue (Shown whenever items await retry) */}
       {pendingQueue.length > 0 && (

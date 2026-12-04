@@ -43,6 +43,8 @@ from app.models.database_models import (
     ExtractedData,
     ExtractedTable,
     ExtractedDiagram,
+    RailwaySignalRecord,
+    UserSettings,
     ExcelWorkbookConnection,
     ExcelSyncAudit,
     PendingExcelUpdate,
@@ -144,6 +146,7 @@ class DocumentProcessor:
         await db_session.execute(delete(ExtractedData).where(ExtractedData.document_id == document_id))
         await db_session.execute(delete(ExtractedTable).where(ExtractedTable.document_id == document_id))
         await db_session.execute(delete(ExtractedDiagram).where(ExtractedDiagram.document_id == document_id))
+        await db_session.execute(delete(RailwaySignalRecord).where(RailwaySignalRecord.document_id == document_id))
         await db_session.commit()
 
         file_path = Path(document.file_path).resolve()
@@ -391,7 +394,10 @@ class DocumentProcessor:
 
             diagram_analyses: List[Dict[str, Any]] = []
             vision_signals: List[Dict[str, Any]] = []
+            detected_railway_signals: List[Dict[str, Any]] = []
             seen_pages_vision = set()
+
+            from app.services.railway_signal_analyzer import RailwaySignalAnalyzer, SAFETY_NOTICE
 
             for idx, img_info in enumerate(extracted_images, start=1):
                 await self._check_cancelled(db_session, job)
@@ -417,6 +423,66 @@ class DocumentProcessor:
 
                 fname = img_info.get("filename") or img_p.name
                 image_url = f"/outputs/doc_{document_id}/images/{fname}"
+
+                # Dedicated Railway Signal CV + Multimodal Vision analysis (Phase 4 & 5)
+                if await asyncio.to_thread(
+                    RailwaySignalAnalyzer.should_analyze,
+                    document.filename,
+                    "",
+                    page_txt_hint or full_text,
+                    img_p,
+                ):
+                    sig_records = await RailwaySignalAnalyzer.analyze_image(
+                        image_path=img_p,
+                        document_id=document_id,
+                        image_filename=document.filename,
+                        image_reference=image_url,
+                        vision_service=self.vision_service,
+                        ocr_hint=page_txt_hint,
+                    )
+                    for sr in sig_records:
+                        detected_railway_signals.append(sr)
+                        meta_blob = sr.get("metadata") or {}
+                        db_session.add(RailwaySignalRecord(
+                            document_id=document_id,
+                            session_id=sid_scope,
+                            image_filename=sr["image_filename"],
+                            signal_id=sr.get("signal_id"),
+                            signal_type=sr.get("signal_type"),
+                            signal_head_number=sr.get("signal_head_number"),
+                            visible_light_color_json=json.dumps([sr.get("visible_light_color")], ensure_ascii=False),
+                            illumination_status=sr.get("illumination_status") or "UNKNOWN",
+                            light_positions_json=json.dumps([sr.get("light_position")], ensure_ascii=False),
+                            visible_aspect_count=sr.get("number_of_visible_aspects"),
+                            extracted_text_json=json.dumps([sr.get("extracted_text") or ""], ensure_ascii=False),
+                            confidence_score=sr.get("confidence_score"),
+                            verification_status="REVIEW_REQUIRED",
+                            image_reference=sr.get("image_reference") or image_url,
+                            bbox_json=json.dumps(meta_blob.get("lenses", []), ensure_ascii=False),
+                            analysis_notes=meta_blob.get("notes") or SAFETY_NOTICE,
+                            extraction_timestamp=sr["extraction_timestamp"],
+                        ))
+                        row_map = RailwaySignalAnalyzer.to_excel_structured_row(sr)
+                        vision_signals.append({
+                            "category": "Railway Signal Inspection",
+                            "field_name": sr.get("signal_id") or f"Signal Head #{sr.get('signal_head_number', 1)}",
+                            "value": f"{sr.get('visible_light_color')} ({sr.get('illumination_status')})",
+                            "unit": f"{sr.get('number_of_visible_aspects', 0)} aspects",
+                            "confidence": float(sr.get("confidence_score") or 0.5),
+                            "page_number": pno,
+                            "source_type": "railway_signal_cv",
+                            "validation_status": "needs_review",
+                            "validation_note": SAFETY_NOTICE,
+                            "structured_row": row_map,
+                        })
+                    cv_res["diagram_type"] = "railway_signal_image"
+                    cv_res["needs_review"] = True
+                    sig_desc = "; ".join(
+                        f"Head#{r['signal_head_number']}: {r['visible_light_color']} [{r['illumination_status']}]"
+                        for r in sig_records
+                    )
+                    if sig_desc:
+                        cv_res["description"] = f"Railway Signal Inspection (REVIEW_REQUIRED): {sig_desc}"
                 db_session.add(ExtractedDiagram(
                     document_id=document_id,
                     page_number=pno,
@@ -489,6 +555,10 @@ class DocumentProcessor:
             )
 
             classification = self.classifier.classify(full_text, document.filename)
+            if detected_railway_signals and classification["domain"] == "general":
+                classification["domain"] = "railway_signalling"
+                classification["domain_label"] = "Railway Signalling & Technical Control"
+                classification["confidence"] = max(float(classification.get("confidence", 0.5)), 0.90)
             domain = classification["domain"]
             document.domain = domain
             document.domain_confidence = classification["confidence"]
@@ -620,7 +690,11 @@ class DocumentProcessor:
             )
 
             # 13, 14, 15 & 16. EXCEL MAPPING, WRITING, SAVING & CELL VERIFICATION
-            approved_recs = [r for r in validated if r.get("validation_status") != "needs_review"]
+            # Include railway signal CV observations so Phase 6 spreadsheets explicitly carry Verification Status = REVIEW_REQUIRED
+            approved_recs = [
+                r for r in validated
+                if r.get("validation_status") != "needs_review" or r.get("source_type") == "railway_signal_cv"
+            ]
             payload = self._to_excel_payload(approved_recs, document.filename)
             struct_rows = [p for p in payload if "structured_row" in p]
             to_insert = struct_rows if struct_rows else payload
@@ -907,6 +981,50 @@ class DocumentProcessor:
                     job.sync_status = "awaiting_review"
                     msg = "[Review Mode] Staged for review in Extracted Data before updating Excel."
                 await self._step(db_session, job, document_id, "excel_mapping", "completed", 96, msg)
+
+            # Record unified per-destination sync telemetry (Phase 9)
+            try:
+                from app.services.sync_manager import UnifiedSyncManager, compute_payload_hash
+                from app.models.database_models import SyncDestinationStatus
+
+                desktop_state = "PENDING"
+                if document.sync_status == "synchronized":
+                    desktop_state = "SYNCED"
+                elif document.sync_status == "failed":
+                    desktop_state = "FAILED"
+                elif document.sync_status == "pending_retry":
+                    desktop_state = "RETRYING"
+                elif document.sync_status == "awaiting_review":
+                    desktop_state = "REVIEW_REQUIRED"
+
+                await UnifiedSyncManager._upsert_status(
+                    db_session,
+                    sid_scope,
+                    document_id,
+                    "desktop",
+                    status=desktop_state,
+                    target_workbook=Path(dest_path).name if dest_path else None,
+                    target_worksheet=(
+                        excel_result.get("worksheet_name") if isinstance(excel_result, dict) else (worksheet_name or None)
+                    ),
+                    payload_hash=compute_payload_hash(to_insert) if (to_insert and desktop_state == "SYNCED") else None,
+                    rows_synced=int(excel_result.get("rows_added", 0)) if isinstance(excel_result, dict) else 0,
+                    rows_updated=int(excel_result.get("rows_updated", 0)) if isinstance(excel_result, dict) else 0,
+                    duplicates_skipped=int(excel_result.get("duplicates_skipped", 0)) if isinstance(excel_result, dict) else 0,
+                    last_error=document.sync_error,
+                    last_synced_at=document.last_synced_at,
+                )
+
+                if eff_mode == "auto" and user_cfg and getattr(user_cfg, "auto_sync_online", False):
+                    await UnifiedSyncManager().sync_document(
+                        db_session,
+                        document_id=document_id,
+                        session_id=sid_scope,
+                        destinations=["online"],
+                        target_worksheet=worksheet_name,
+                    )
+            except Exception as sync_mgr_err:
+                logger.warning(f"UnifiedSyncManager hook note for doc #{document_id}: {sync_mgr_err}")
 
             elapsed = round(time.time() - start_time, 2)
             document.status = "completed"

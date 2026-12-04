@@ -178,6 +178,12 @@ class ProcessingJob(Base):
     sync_status: str = Column(String(48), nullable=False, default="pending")
     error_message: Optional[str] = Column(Text, nullable=True)
     cancel_requested: bool = Column(Boolean, nullable=False, default=False)
+    attempts: int = Column(Integer, nullable=False, default=0)
+    max_attempts: int = Column(Integer, nullable=False, default=3)
+    next_retry_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+    worker_id: Optional[str] = Column(String(96), nullable=True)
+    heartbeat_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+    options_json: Optional[str] = Column(Text, nullable=True)
     started_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
     completed_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
     created_at: datetime.datetime = Column(
@@ -298,6 +304,8 @@ class UserSettings(Base):
     create_missing_columns: bool = Column(Boolean, nullable=False, default=True)
     use_excel_com_when_closed: bool = Column(Boolean, nullable=False, default=False)
     excel_disconnected: bool = Column(Boolean, nullable=False, default=False)
+    auto_sync_desktop: bool = Column(Boolean, nullable=False, default=True)
+    auto_sync_online: bool = Column(Boolean, nullable=False, default=False)
     updated_at: datetime.datetime = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
@@ -458,3 +466,110 @@ class ExcelSyncConflict(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     resolved_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+
+
+class RailwaySignalRecord(Base):
+    """Structured per-signal computer vision + multimodal analysis output (human-verified before ops)."""
+
+    __tablename__ = "railway_signal_records"
+
+    id: int = Column(Integer, primary_key=True, autoincrement=True, index=True)
+    document_id: int = Column(
+        Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_id: str = Column(String(64), nullable=False, default="default", index=True)
+    image_filename: str = Column(String(512), nullable=False)
+    signal_id: Optional[str] = Column(String(128), nullable=True)
+    signal_type: Optional[str] = Column(String(128), nullable=True)
+    signal_head_number: Optional[int] = Column(Integer, nullable=True)
+    visible_light_color_json: str = Column(Text, nullable=False, default="[]")
+    illumination_status: str = Column(String(48), nullable=False, default="UNKNOWN")
+    light_positions_json: str = Column(Text, nullable=False, default="[]")
+    visible_aspect_count: Optional[int] = Column(Integer, nullable=True)
+    extracted_text_json: str = Column(Text, nullable=False, default="[]")
+    confidence_score: Optional[float] = Column(Float, nullable=True)
+    verification_status: str = Column(String(48), nullable=False, default="REVIEW_REQUIRED")
+    image_reference: str = Column(String(1024), nullable=False)
+    bbox_json: Optional[str] = Column(Text, nullable=True)
+    analysis_notes: Optional[str] = Column(Text, nullable=True)
+    extraction_timestamp: str = Column(String(64), nullable=False)
+    created_at: datetime.datetime = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Optional[datetime.datetime] = Column(
+        DateTime(timezone=True), onupdate=func.now(), nullable=True
+    )
+
+
+class WorkerHeartbeat(Base):
+    """Persistent worker heartbeat and resource telemetry for restart/crash recovery."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: str = Column(String(96), primary_key=True)
+    status: str = Column(String(32), nullable=False, default="starting")  # starting | running | idle | stopping | stopped
+    active_job_id: Optional[str] = Column(String(64), nullable=True)
+    jobs_processed: int = Column(Integer, nullable=False, default=0)
+    memory_mb: Optional[float] = Column(Float, nullable=True)
+    cpu_percent: Optional[float] = Column(Float, nullable=True)
+    queue_backend: str = Column(String(32), nullable=False, default="database")  # database | redis+database
+    last_heartbeat_at: datetime.datetime = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class MicrosoftOAuthConnection(Base):
+    """Server-side encrypted Microsoft Graph OAuth 2.0 connection & selected OneDrive workbook."""
+
+    __tablename__ = "microsoft_oauth_connections"
+
+    id: int = Column(Integer, primary_key=True, autoincrement=True, index=True)
+    session_id: str = Column(String(64), nullable=False, unique=True, index=True)
+    user_id: Optional[int] = Column(Integer, nullable=True, index=True)
+    microsoft_user_name: Optional[str] = Column(String(256), nullable=True)
+    microsoft_user_email: Optional[str] = Column(String(256), nullable=True)
+    drive_type: Optional[str] = Column(String(64), nullable=True)  # personal | business | sharepoint
+    encrypted_access_token: str = Column(Text, nullable=False)
+    encrypted_refresh_token: Optional[str] = Column(Text, nullable=True)
+    token_expires_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+    scope: Optional[str] = Column(Text, nullable=True)
+    selected_item_id: Optional[str] = Column(String(256), nullable=True)
+    selected_drive_id: Optional[str] = Column(String(256), nullable=True)
+    selected_workbook_name: Optional[str] = Column(String(256), nullable=True)
+    selected_worksheet_name: Optional[str] = Column(String(128), nullable=True)
+    workbook_session_id: Optional[str] = Column(String(512), nullable=True)
+    is_connected: bool = Column(Boolean, nullable=False, default=True)
+    last_error: Optional[str] = Column(Text, nullable=True)
+    last_synced_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+    created_at: datetime.datetime = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Optional[datetime.datetime] = Column(
+        DateTime(timezone=True), onupdate=func.now(), nullable=True
+    )
+
+
+class SyncDestinationStatus(Base):
+    """Independent synchronization state per document and destination (desktop | online)."""
+
+    __tablename__ = "sync_destination_statuses"
+
+    id: int = Column(Integer, primary_key=True, autoincrement=True, index=True)
+    session_id: str = Column(String(64), nullable=False, default="default", index=True)
+    document_id: int = Column(
+        Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    destination: str = Column(String(32), nullable=False, index=True)  # desktop | online
+    status: str = Column(String(32), nullable=False, default="PENDING")  # PENDING|PROCESSING|SYNCING|SYNCED|FAILED|RETRYING|REVIEW_REQUIRED
+    target_workbook: Optional[str] = Column(String(512), nullable=True)
+    target_worksheet: Optional[str] = Column(String(128), nullable=True)
+    payload_hash: Optional[str] = Column(String(64), nullable=True)
+    rows_synced: int = Column(Integer, nullable=False, default=0)
+    rows_updated: int = Column(Integer, nullable=False, default=0)
+    duplicates_skipped: int = Column(Integer, nullable=False, default=0)
+    retry_count: int = Column(Integer, nullable=False, default=0)
+    last_error: Optional[str] = Column(Text, nullable=True)
+    last_synced_at: Optional[datetime.datetime] = Column(DateTime(timezone=True), nullable=True)
+    updated_at: datetime.datetime = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )

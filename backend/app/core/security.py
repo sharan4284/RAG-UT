@@ -46,6 +46,56 @@ def hash_agent_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _derive_enc_keys(secret: str) -> tuple[bytes, bytes]:
+    raw = secret.encode("utf-8")
+    enc_key = hashlib.sha256(b"excelflow:enc:" + raw).digest()
+    mac_key = hashlib.sha256(b"excelflow:mac:" + raw).digest()
+    return enc_key, mac_key
+
+
+def _sha256_ctr_stream(key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks = bytearray()
+    counter = 0
+    while len(blocks) < length:
+        blk = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+        blocks.extend(blk)
+        counter += 1
+    return bytes(blocks[:length])
+
+
+def encrypt_secret(plaintext: str) -> str:
+    """Encrypts OAuth tokens at rest using authenticated SHA256-CTR + HMAC-SHA256."""
+    if not plaintext:
+        return ""
+    enc_key, mac_key = _derive_enc_keys(get_settings().get_signing_secret())
+    nonce = secrets.token_bytes(16)
+    pt_bytes = plaintext.encode("utf-8")
+    stream = _sha256_ctr_stream(enc_key, nonce, len(pt_bytes))
+    ct = bytes(a ^ b for a, b in zip(pt_bytes, stream))
+    tag = hmac.new(mac_key, b"v1|" + nonce + ct, hashlib.sha256).digest()
+    return f"v1:{_b64u_encode(nonce)}:{_b64u_encode(ct)}:{_b64u_encode(tag)}"
+
+
+def decrypt_secret(token: Optional[str]) -> str:
+    """Verifies HMAC tag and decrypts an at-rest secret."""
+    if not token or not token.startswith("v1:"):
+        return ""
+    try:
+        _, nonce_b64, ct_b64, tag_b64 = token.split(":", 3)
+        nonce = _b64u_decode(nonce_b64)
+        ct = _b64u_decode(ct_b64)
+        tag = _b64u_decode(tag_b64)
+        enc_key, mac_key = _derive_enc_keys(get_settings().get_signing_secret())
+        expected_tag = hmac.new(mac_key, b"v1|" + nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return ""
+        stream = _sha256_ctr_stream(enc_key, nonce, len(ct))
+        pt = bytes(a ^ b for a, b in zip(ct, stream))
+        return pt.decode("utf-8")
+    except Exception:
+        return ""
+
+
 def _b64u_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 

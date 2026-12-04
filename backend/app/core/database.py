@@ -3,8 +3,9 @@ Async SQLAlchemy engine, session factory, declarative base,
 safe schema migration helper, and FastAPI dependency for database access.
 """
 
+import asyncio
 import logging
-from typing import AsyncGenerator, Dict, List, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Tuple
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
@@ -36,14 +37,38 @@ def attach_sqlite_pragmas(target_engine) -> None:
         cursor.close()
 
 
+_is_sqlite = settings.database_url.startswith("sqlite")
+_engine_kwargs: Dict[str, Any] = {
+    "echo": False,
+    "future": True,
+    "pool_pre_ping": True,
+    "pool_recycle": 1800,
+}
+if _is_sqlite:
+    _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
+else:
+    _engine_kwargs["pool_size"] = 5
+    _engine_kwargs["max_overflow"] = 10
+
 # ── Engine ───────────────────────────────────────────────────────────────
-engine = create_async_engine(
-    settings.database_url,
-    echo=False,
-    future=True,
-    connect_args={"check_same_thread": False, "timeout": 30},  # required for SQLite
-)
+engine = create_async_engine(settings.database_url, **_engine_kwargs)
 attach_sqlite_pragmas(engine)
+
+
+async def ensure_db_connected(max_retries: int = 3) -> bool:
+    """Verifies database connectivity with bounded exponential backoff recovery."""
+    delay = 0.25
+    for attempt in range(max_retries):
+        try:
+            async with async_session_factory() as db:
+                await db.execute(text("SELECT 1"))
+            return True
+        except Exception as exc:
+            logger.warning(f"DB health retry {attempt + 1}/{max_retries} failed: {exc}")
+            if attempt + 1 < max_retries:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2.0, 2.0)
+    return False
 
 # ── Session factory ──────────────────────────────────────────────────────
 async_session_factory = async_sessionmaker(
@@ -106,6 +131,12 @@ _SQLITE_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
         ("target_worksheet_name", "VARCHAR(256)"),
         ("operating_mode", "VARCHAR(32) DEFAULT 'auto'"),
         ("sync_status", "VARCHAR(48) DEFAULT 'pending'"),
+        ("attempts", "INTEGER DEFAULT 0"),
+        ("max_attempts", "INTEGER DEFAULT 3"),
+        ("next_retry_at", "DATETIME"),
+        ("worker_id", "VARCHAR(96)"),
+        ("heartbeat_at", "DATETIME"),
+        ("options_json", "TEXT"),
     ],
     "processing_logs": [
         ("job_id", "VARCHAR(64)"),
@@ -119,6 +150,8 @@ _SQLITE_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
         ("create_missing_columns", "BOOLEAN DEFAULT 1"),
         ("use_excel_com_when_closed", "BOOLEAN DEFAULT 0"),
         ("excel_disconnected", "BOOLEAN DEFAULT 0"),
+        ("auto_sync_desktop", "BOOLEAN DEFAULT 1"),
+        ("auto_sync_online", "BOOLEAN DEFAULT 0"),
     ],
 }
 

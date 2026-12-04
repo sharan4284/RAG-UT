@@ -5,7 +5,7 @@ services:
     plan: free
     dockerfilePath: ./backend/Dockerfile
     dockerContext: .
-    healthCheckPath: /api/ready
+    healthCheckPath: /health/ready
     envVars:
       - key: DATABASE_URL
         value: sqlite+aiosqlite:////tmp/excelflow_data/app.db
@@ -19,6 +19,18 @@ services:
         generateValue: true
       - key: ALLOWED_ORIGIN_REGEX
         value: ^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$
+      - key: FRONTEND_URL
+        value: https://excelflow-rag-ut.vercel.app
+      - key: MICROSOFT_TENANT_ID
+        value: common
+      - key: MICROSOFT_REDIRECT_URI
+        value: https://excelflow-backend.onrender.com/api/excel/online/callback
+      - key: MICROSOFT_CLIENT_ID
+        sync: false
+      - key: MICROSOFT_CLIENT_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

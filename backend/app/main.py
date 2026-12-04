@@ -8,15 +8,17 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import get_settings
-from app.core.database import create_tables
+from app.core.database import create_tables, ensure_db_connected
 from app.api.routes import router as api_router
 from app.api.cloud_agent_routes import cloud_router
+from app.api.excel_online_and_signals_routes import online_signals_router
 from app.models.schemas import HealthCheck
+from app.services.job_queue import worker_manager, get_process_telemetry
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,6 +53,7 @@ async def lifespan(app: FastAPI):
     settings.output_path.mkdir(parents=True, exist_ok=True)
     await create_tables()
     logger.info("Database schemas and storage directories verified.")
+    await worker_manager.start()
     warmup_task = None
     if os.environ.get("EXCELFLOW_SKIP_WARMUP") != "1":
         warmup_task = asyncio.create_task(_warmup_ai_engines())
@@ -59,6 +62,7 @@ async def lifespan(app: FastAPI):
     finally:
         if warmup_task is not None and not warmup_task.done():
             warmup_task.cancel()
+        await worker_manager.stop(timeout=8.0)
         logger.info("Shutting down Document-to-Excel backend.")
 
 
@@ -89,15 +93,26 @@ app.mount("/uploads", StaticFiles(directory=str(upload_dir)), name="uploads")
 
 app.include_router(api_router)
 app.include_router(cloud_router)
+app.include_router(online_signals_router)
 
 
 @app.get("/health", tags=["System"])
-async def root_health_check():
-    """Production root health endpoint verifying database and RAG engine readiness."""
-    status_info = await readiness_check()
+async def root_health_check(response: Response):
+    """Production root health endpoint verifying database, worker queue, and RAG engine readiness."""
+    status_info = await readiness_check(response)
     return {
         **status_info,
         "status": "ok" if status_info.get("ready") else "degraded",
+    }
+
+
+@app.get("/health/live", tags=["System"])
+async def liveness_probe():
+    """Fast non-blocking liveness probe with process telemetry for orchestrators and Render."""
+    return {
+        "status": "alive",
+        "version": settings.app_version,
+        "telemetry": get_process_telemetry(),
     }
 
 
@@ -106,26 +121,23 @@ async def health_check():
     return HealthCheck(status="healthy", version=settings.app_version)
 
 
+@app.get("/health/ready", tags=["System"])
 @app.get("/api/ready", tags=["System"])
-async def readiness_check():
-    from sqlalchemy import text as _text
-    from app.core.database import async_session_factory
+async def readiness_check(response: Response):
     from app.services.rag_engine import RagDocumentEngine
 
-    db_ok = False
-    try:
-        async with async_session_factory() as db:
-            await db.execute(_text("SELECT 1"))
-        db_ok = True
-    except Exception:
-        db_ok = False
-    rag = RagDocumentEngine.get_health()
+    db_ok = await ensure_db_connected(max_retries=2)
+    rag = await asyncio.to_thread(RagDocumentEngine.get_health)
+    worker_info = await worker_manager.telemetry()
     ready = db_ok and rag.get("status") == "READY"
+    if not ready:
+        response.status_code = 503
     return {
         "ready": ready,
         "status": "ready" if ready else "degraded",
         "database": "CONNECTED" if db_ok else "ERROR",
         "rag_engine": rag.get("status"),
+        "worker": worker_info,
         "version": settings.app_version,
     }
 
