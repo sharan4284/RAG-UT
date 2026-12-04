@@ -6,6 +6,7 @@ Tesseract OCR as optional fallback. Zero external binary requirement on Windows.
 """
 
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,7 +37,12 @@ class OCRService:
     _rapid_instance = None
 
     def __init__(self, preferred_engine: str = "auto"):
-        self.preferred_engine = preferred_engine
+        pref = (preferred_engine or "auto").strip().lower()
+        if pref == "auto":
+            env_pref = os.environ.get("OCR_ENGINE", "").strip().lower()
+            if env_pref:
+                pref = env_pref
+        self.preferred_engine = pref
 
     @classmethod
     def _get_rapidocr(cls) -> Optional[Any]:
@@ -72,9 +78,10 @@ class OCRService:
 
     @classmethod
     def get_health(cls) -> Dict[str, Any]:
-        # Report availability cleanly without eagerly instantiating ~80MB ONNX OCR weights during health probes
-        rapid_ok = bool(HAS_RAPIDOCR and cls._rapid_instance is not False)
+        # Report availability cleanly without eagerly instantiating ~250MB ONNX OCR weights during health probes
+        pref = os.environ.get("OCR_ENGINE", "auto").strip().lower()
         tess_ok = cls.has_tesseract_binary()
+        rapid_ok = (pref != "tesseract") and bool(HAS_RAPIDOCR and cls._rapid_instance is not False)
         if rapid_ok:
             return {
                 "status": "READY",

@@ -77,13 +77,13 @@ class DocumentProcessor:
         extractor: InformationExtractor,
         vision_service: Optional[VisionService] = None,
     ):
-        self.parser = MultiFormatDocumentParser()
+        self.settings = get_settings()
+        self.parser = MultiFormatDocumentParser(preferred_ocr_engine=self.settings.ocr_engine)
         self.classifier = DocumentClassifier()
         self.specialized_extractor = SpecializedDomainExtractor()
         self.diagram_analyzer = diagram_analyzer
         self.vision_service = vision_service or VisionService()
         self.extractor = extractor
-        self.settings = get_settings()
 
     async def process_document(
         self,
