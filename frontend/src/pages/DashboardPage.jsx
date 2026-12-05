@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2, AlertCircle, UploadCloud, FileSpreadsheet, ArrowRight, RefreshCw,
-  Play, Laptop, BookOpen, Download
+  Play, Laptop, BookOpen, Download, ExternalLink, FileText, Database, Table2, Cpu, Sheet
 } from 'lucide-react';
 import {
   getDashboardSummary, autoConnectExcel, openWorkbookInDesktop,
@@ -73,20 +73,45 @@ export default function DashboardPage() {
     }
   };
 
+  const step1Done = Boolean(data?.excel_online?.connected && data?.excel_online?.workbook_selected);
+  const step2Done = Boolean((data?.documents_processed ?? 0) > 0);
+  const step3Done = Boolean((data?.rows_inserted_excel ?? 0) > 0 || data?.excel_online?.last_synced_at);
+
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h2 className="page-title">Dashboard</h2>
-          <p className="page-desc">Document extraction progress and real Microsoft Excel workbook synchronization status.</p>
+      {/* Executive Launchpad Hero */}
+      <div className="hero-banner">
+        <div style={{ minWidth: 260, flex: '1 1 420px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            <span className="badge badge-info">ExcelFlow Workspace</span>
+            <span className={`badge ${step1Done ? 'badge-success' : 'badge-neutral'}`}>
+              {step1Done ? 'Graph Live Sync Ready' : 'Cloud & Local Ready'}
+            </span>
+          </div>
+          <h2 className="hero-title">Turn Documents &amp; Railway Signals into Live Excel Sheets</h2>
+          <p className="hero-subtitle">
+            Upload PDFs, scans, spreadsheets, or railway signal images. Extract structured tables and signal aspects with local AI &amp; computer vision, then sync verified rows directly into Microsoft Excel Online.
+          </p>
         </div>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadDashboard(); }} disabled={loading}>
-            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh
-          </button>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
           <Link to="/upload" className="btn btn-primary">
-            <UploadCloud size={15} /> Upload Documents
+            <UploadCloud size={15} /> Upload &amp; Extract
           </Link>
+          <a
+            href={data?.excel_online?.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-secondary"
+            style={{ textDecoration: 'none' }}
+          >
+            <ExternalLink size={15} /> Open Excel Online
+          </a>
+          <Link to="/excel-preview" className="btn btn-secondary">
+            <Sheet size={15} /> Preview Sheet
+          </Link>
+          <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadDashboard(); }} disabled={loading} title="Refresh Dashboard">
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+          </button>
         </div>
       </div>
 
@@ -170,6 +195,15 @@ export default function DashboardPage() {
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <a
+              href={data?.excel_online?.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-secondary btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={14} /> Open in Excel Online
+            </a>
             <Link to="/excel" className="btn btn-primary btn-sm">
               {data?.excel_online?.connected ? 'Manage Excel Online' : 'Connect Microsoft Excel'} <ArrowRight size={14} />
             </Link>
@@ -212,24 +246,54 @@ export default function DashboardPage() {
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>1. Connect Microsoft Account</div>
-            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              Open <strong>Excel Automation</strong>, sign in via OAuth 2.0 + PKCE, and select or create your real OneDrive / SharePoint <code>.xlsx</code> workbook and worksheet.
-            </p>
+        <div className="step-grid">
+          <div className={`step-card ${step1Done ? 'step-card-done' : ''}`}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <span className="step-num">{step1Done ? '✓' : '1'}</span>
+                <span style={{ fontWeight: 700, fontSize: '0.88rem' }}>Connect Microsoft Account</span>
+              </div>
+              <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+                Sign in via Microsoft OAuth / Device Code and pick or create your real OneDrive <code>.xlsx</code> workbook.
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <Link to="/excel" className="btn btn-secondary btn-sm">
+                {step1Done ? 'Workbook Ready' : 'Connect Excel Online'} <ArrowRight size={13} />
+              </Link>
+            </div>
           </div>
-          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>2. Upload PDF, Image, or Signal</div>
-            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              Upload digital/scanned PDFs, tables, or railway signal images. Local RAG and HSV CV extract, validate, and map rows without external AI APIs.
-            </p>
+          <div className={`step-card ${step2Done ? 'step-card-done' : ''}`}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <span className="step-num">{step2Done ? '✓' : '2'}</span>
+                <span style={{ fontWeight: 700, fontSize: '0.88rem' }}>Upload PDF, Image, or Signal</span>
+              </div>
+              <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+                Upload digital/scanned PDFs, spreadsheets, or railway signal photos. Local RAG + CV extract structured rows safely.
+              </p>
+            </div>
+            <div>
+              <Link to="/upload" className="btn btn-secondary btn-sm">
+                Upload Document <ArrowRight size={13} />
+              </Link>
+            </div>
           </div>
-          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>3. Automatic Graph Sync & Read-Back</div>
-            <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              Validated rows automatically write via Microsoft Graph persistent workbook sessions, preserve existing formulas, prevent duplicates, and pass cell-by-cell read-back verification.
-            </p>
+          <div className={`step-card ${step3Done ? 'step-card-done' : ''}`}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <span className="step-num">{step3Done ? '✓' : '3'}</span>
+                <span style={{ fontWeight: 700, fontSize: '0.88rem' }}>Sync &amp; Verify in Excel Online</span>
+              </div>
+              <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
+                Rows write to Microsoft Graph sessions with duplicate protection and cell-by-cell read-back verification.
+              </p>
+            </div>
+            <div>
+              <Link to="/excel-preview" className="btn btn-secondary btn-sm">
+                Inspect Live Sheet <ArrowRight size={13} />
+              </Link>
+            </div>
           </div>
         </div>
       </div>
@@ -237,22 +301,34 @@ export default function DashboardPage() {
       {/* Real Persistent KPIs */}
       <div className="kpi-grid">
         <div className="kpi-card">
-          <div className="kpi-label">Documents Processed</div>
+          <div className="kpi-card-top">
+            <div className="kpi-label">Documents Processed</div>
+            <span className="kpi-icon"><FileText size={15} /></span>
+          </div>
           <div className="kpi-value">{data?.documents_processed ?? 0}</div>
           <div className="kpi-sub">{data?.total_documents ?? 0} uploaded</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Records Extracted</div>
+          <div className="kpi-card-top">
+            <div className="kpi-label">Records Extracted</div>
+            <span className="kpi-icon"><Database size={15} /></span>
+          </div>
           <div className="kpi-value">{data?.records_extracted ?? 0}</div>
-          <div className="kpi-sub">Tables, signals & specifications</div>
+          <div className="kpi-sub">Tables, signals &amp; specifications</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Rows Inserted into Excel</div>
+          <div className="kpi-card-top">
+            <div className="kpi-label">Rows Inserted into Excel</div>
+            <span className="kpi-icon"><Table2 size={15} /></span>
+          </div>
           <div className="kpi-value">{data?.rows_inserted_excel ?? 0}</div>
-          <div className="kpi-sub">Verified written & saved</div>
+          <div className="kpi-sub">Verified written &amp; saved</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">RAG Vector Chunks</div>
+          <div className="kpi-card-top">
+            <div className="kpi-label">RAG Vector Chunks</div>
+            <span className="kpi-icon"><Cpu size={15} /></span>
+          </div>
           <div className="kpi-value">{data?.rag_chunks_indexed ?? 0}</div>
           <div className="kpi-sub">{data?.rag_retrievals_count ?? 0} hybrid retrievals</div>
         </div>

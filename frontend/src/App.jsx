@@ -14,6 +14,9 @@ import {
   Menu,
   User,
   LogOut,
+  ExternalLink,
+  ShieldAlert,
+  RotateCcw,
 } from 'lucide-react';
 
 import { getBasicHealth, getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
@@ -30,18 +33,71 @@ import DownloadCenterPage from './pages/DownloadCenterPage';
 import HistoryPage from './pages/HistoryPage';
 import SettingsPage from './pages/SettingsPage';
 
-const NAV_ITEMS = [
-  { path: '/', label: 'Overview', icon: LayoutDashboard },
-  { path: '/upload', label: 'Document Upload', icon: UploadCloud },
-  { path: '/processing', label: 'Document Processing', icon: Activity },
-  { path: '/rag', label: 'RAG Search', icon: Cpu },
-  { path: '/extracted-data', label: 'Extracted Information', icon: Table2 },
-  { path: '/excel-preview', label: 'Excel Preview', icon: Sheet },
-  { path: '/excel', label: 'Excel Automation', icon: FileSpreadsheet },
-  { path: '/downloads', label: 'Download Center', icon: Download },
-  { path: '/history', label: 'Processing History', icon: History },
-  { path: '/settings', label: 'Settings', icon: Settings },
+const NAV_SECTIONS = [
+  {
+    title: 'Workspace',
+    items: [
+      { path: '/', label: 'Overview', icon: LayoutDashboard },
+      { path: '/upload', label: 'Document Upload', icon: UploadCloud },
+      { path: '/excel', label: 'Excel Automation', icon: FileSpreadsheet },
+      { path: '/excel-preview', label: 'Excel Preview', icon: Sheet },
+    ],
+  },
+  {
+    title: 'Intelligence',
+    items: [
+      { path: '/extracted-data', label: 'Extracted & Signals', icon: Table2 },
+      { path: '/rag', label: 'RAG Search', icon: Cpu },
+      { path: '/processing', label: 'Live Processing', icon: Activity },
+    ],
+  },
+  {
+    title: 'Operations',
+    items: [
+      { path: '/downloads', label: 'Download Center', icon: Download },
+      { path: '/history', label: 'Processing History', icon: History },
+      { path: '/settings', label: 'Settings', icon: Settings },
+    ],
+  },
 ];
+
+const NAV_ITEMS = NAV_SECTIONS.flatMap((s) => s.items);
+
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="card" style={{ maxWidth: 560, margin: '48px auto', textAlign: 'center' }}>
+          <div style={{ display: 'inline-flex', padding: 10, borderRadius: 999, background: 'var(--danger-bg)', color: 'var(--danger)', marginBottom: 12 }}>
+            <ShieldAlert size={22} />
+          </div>
+          <h3 className="card-title">Something went wrong on this view</h3>
+          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 16 }}>
+            {this.state.message}
+          </p>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+            <button className="btn btn-primary btn-sm" onClick={() => window.location.reload()}>
+              <RotateCcw size={14} /> Reload App
+            </button>
+            <a href="/" className="btn btn-secondary btn-sm">
+              Return to Overview
+            </a>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -139,20 +195,25 @@ export default function App() {
         </Link>
 
         <nav className="sidebar-nav">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.path}
-                to={item.path}
-                end={item.path === '/'}
-                className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-              >
-                <Icon size={17} style={{ flexShrink: 0 }} />
-                <span>{item.label}</span>
-              </NavLink>
-            );
-          })}
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.title}>
+              <div className="nav-section-label">{section.title}</div>
+              {section.items.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <NavLink
+                    key={item.path}
+                    to={item.path}
+                    end={item.path === '/'}
+                    className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+                  >
+                    <Icon size={17} style={{ flexShrink: 0 }} />
+                    <span>{item.label}</span>
+                  </NavLink>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="sidebar-footer">
@@ -210,6 +271,17 @@ export default function App() {
                 Excel Online: Not Connected
               </Link>
             )}
+
+            <a
+              href={onlineExcel?.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-secondary btn-sm"
+              style={{ textDecoration: 'none' }}
+              title="Open Microsoft Excel Online in a new tab"
+            >
+              <ExternalLink size={13} /> Open Excel Online
+            </a>
 
             {authInfo?.authenticated && authInfo.user ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -269,18 +341,20 @@ export default function App() {
               </form>
             </div>
           )}
-          <Routes>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/upload" element={<UploadExtractPage />} />
-            <Route path="/processing" element={<LiveProcessingPage />} />
-            <Route path="/extracted-data" element={<ExtractionResultsPage />} />
-            <Route path="/rag" element={<RagProcessingPage />} />
-            <Route path="/excel-preview" element={<ExcelPreviewPage />} />
-            <Route path="/excel" element={<ExcelConnectionPage />} />
-            <Route path="/downloads" element={<DownloadCenterPage />} />
-            <Route path="/history" element={<HistoryPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-          </Routes>
+          <AppErrorBoundary key={location.pathname}>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/upload" element={<UploadExtractPage />} />
+              <Route path="/processing" element={<LiveProcessingPage />} />
+              <Route path="/extracted-data" element={<ExtractionResultsPage />} />
+              <Route path="/rag" element={<RagProcessingPage />} />
+              <Route path="/excel-preview" element={<ExcelPreviewPage />} />
+              <Route path="/excel" element={<ExcelConnectionPage />} />
+              <Route path="/downloads" element={<DownloadCenterPage />} />
+              <Route path="/history" element={<HistoryPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+            </Routes>
+          </AppErrorBoundary>
         </main>
       </div>
 
