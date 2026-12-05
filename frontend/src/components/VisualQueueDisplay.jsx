@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import {
   listJobs, listDocuments, cancelJob, processDocument,
-  getWebSocketGlobalUrl, formatApiError
+  getWebSocketGlobalUrl, createReconnectingWebSocket, formatApiError
 } from '../services/api';
 
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'tiff', 'tif', 'bmp', 'webp']);
@@ -159,7 +159,6 @@ export default function VisualQueueDisplay({
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
-  const wsRef = useRef(null);
 
   const fetchQueue = useCallback(async (silent = false) => {
     try {
@@ -219,67 +218,61 @@ export default function VisualQueueDisplay({
   // Live WebSocket updates for every queued/processing document & signal task
   useEffect(() => {
     let closed = false;
-    const ws = new WebSocket(getWebSocketGlobalUrl());
-    wsRef.current = ws;
+    const disposeWs = createReconnectingWebSocket(getWebSocketGlobalUrl, {
+      onMessage: (evt) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(evt.data);
+          if (!msg || !msg.document_id) return;
 
-    ws.onmessage = (evt) => {
-      if (closed) return;
-      try {
-        const msg = JSON.parse(evt.data);
-        if (!msg || !msg.document_id) return;
-
-        if (msg.stage === 'uploaded' || msg.stage === 'completed' || msg.stage === 'error' || msg.stage === 'cancelled') {
-          fetchQueue(true);
-          return;
-        }
-
-        setTasks((prev) => {
-          const idx = prev.findIndex((t) => String(t.document_id) === String(msg.document_id));
-          if (idx === -1) {
+          if (msg.stage === 'uploaded' || msg.stage === 'completed' || msg.stage === 'error' || msg.stage === 'cancelled') {
             fetchQueue(true);
-            return prev;
+            return;
           }
-          const updated = [...prev];
-          const cur = updated[idx];
-          const nextStatus =
-            msg.status === 'failed'
-              ? 'failed'
-              : msg.stage === 'completed'
-                ? 'completed'
-                : msg.data?.job_status || 'processing';
-          updated[idx] = {
-            ...cur,
-            status: nextStatus,
-            current_stage: msg.stage,
-            canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || cur.canonical_stage,
-            sync_status: msg.data?.sync_status || cur.sync_status,
-            progress_percent: msg.data?.progress_percent ?? cur.progress_percent ?? 0,
-            stages: [
-              ...(cur.stages || []),
-              {
-                stage: msg.stage,
-                canonical_stage: msg.canonical_stage,
-                status: msg.status,
-                message: msg.message,
-                timestamp: msg.timestamp,
-              },
-            ],
-          };
-          return updated;
-        });
-      } catch {
-        // ignore ping/pong or non-JSON frames
-      }
-    };
 
-    const ping = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) ws.send('ping');
-    }, 15000);
+          setTasks((prev) => {
+            const idx = prev.findIndex((t) => String(t.document_id) === String(msg.document_id));
+            if (idx === -1) {
+              fetchQueue(true);
+              return prev;
+            }
+            const updated = [...prev];
+            const cur = updated[idx];
+            const nextStatus =
+              msg.status === 'failed'
+                ? 'failed'
+                : msg.stage === 'completed'
+                  ? 'completed'
+                  : msg.data?.job_status || 'processing';
+            updated[idx] = {
+              ...cur,
+              status: nextStatus,
+              current_stage: msg.stage,
+              canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || cur.canonical_stage,
+              sync_status: msg.data?.sync_status || cur.sync_status,
+              progress_percent: msg.data?.progress_percent ?? cur.progress_percent ?? 0,
+              stages: [
+                ...(cur.stages || []),
+                {
+                  stage: msg.stage,
+                  canonical_stage: msg.canonical_stage,
+                  status: msg.status,
+                  message: msg.message,
+                  timestamp: msg.timestamp,
+                },
+              ],
+            };
+            return updated;
+          });
+        } catch {
+          // ignore ping/pong or non-JSON frames
+        }
+      },
+    });
 
     return () => {
       closed = true;
-      clearInterval(ping);
-      ws.close();
+      disposeWs();
     };
   }, [fetchQueue]);
 

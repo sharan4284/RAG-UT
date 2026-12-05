@@ -418,6 +418,18 @@ function scoreOcrReadability(res: OcrExtractionResult): number {
   return Math.max(0, realWords.length * (0.6 + res.confidence) + res.confidence * 2 - junkWords.length * 1.5);
 }
 
+async function recognizeWithRecovery(ocrBuffer: Buffer) {
+  return withOcrLock(async () => {
+    const worker = await getOcrWorker();
+    try {
+      return await worker.recognize(ocrBuffer, {}, { blocks: true, text: true, tsv: false });
+    } catch (err) {
+      await terminateOcrWorker();
+      throw err;
+    }
+  });
+}
+
 /**
  * Step 3: Local Offline OCR Extraction with Bounding Boxes (tesseract.js + @tesseract.js-data/eng)
  * Automatically checks 90°/180°/270° visual orientation if initial 0° pass yields low readability.
@@ -425,10 +437,7 @@ function scoreOcrReadability(res: OcrExtractionResult): number {
 export async function runLocalOcrOnImage(input: string | Buffer): Promise<OcrExtractionResult> {
   const tStart = performance.now();
   const prep0 = await preprocessImageForOcr(input, 0);
-  const rec0 = await withOcrLock(async () => {
-    const worker = await getOcrWorker();
-    return worker.recognize(prep0.ocrBuffer, {}, { blocks: true, text: true, tsv: false });
-  });
+  const rec0 = await recognizeWithRecovery(prep0.ocrBuffer);
   let bestResult = buildOcrExtractionFromRec(rec0, prep0, tStart);
   let bestScore = scoreOcrReadability(bestResult);
 
@@ -444,10 +453,7 @@ export async function runLocalOcrOnImage(input: string | Buffer): Promise<OcrExt
   if (needsOrientationProbe) {
     for (const deg of [90, 270, 180]) {
       const prepRot = await preprocessImageForOcr(input, deg);
-      const recRot = await withOcrLock(async () => {
-        const worker = await getOcrWorker();
-        return worker.recognize(prepRot.ocrBuffer, {}, { blocks: true, text: true, tsv: false });
-      });
+      const recRot = await recognizeWithRecovery(prepRot.ocrBuffer);
       const cand = buildOcrExtractionFromRec(recRot, prepRot, tStart);
       const candScore = scoreOcrReadability(cand);
       if (candScore > bestScore * 1.35 && cand.words.length >= 2) {

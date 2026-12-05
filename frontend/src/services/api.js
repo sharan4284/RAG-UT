@@ -30,8 +30,16 @@ export function getEffectiveApiOrigin() {
       return norm;
     }
     const stored = normalizeApiOrigin(window.localStorage.getItem(RUNTIME_API_KEY) || '');
-    if (stored) return stored;
-    if (typeof window !== 'undefined' && window.location?.hostname && !isSameOriginHost(window.location.hostname)) {
+    const sameOriginHost =
+      typeof window !== 'undefined' && window.location?.hostname ? isSameOriginHost(window.location.hostname) : true;
+    if (stored) {
+      if (sameOriginHost && stored === DEFAULT_CLOUD_API_URL) {
+        window.localStorage.removeItem(RUNTIME_API_KEY);
+        return '';
+      }
+      return stored;
+    }
+    if (!sameOriginHost) {
       return DEFAULT_CLOUD_API_URL;
     }
   } catch {}
@@ -116,6 +124,20 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+export function isTransientConnectionError(err) {
+  if (!err) return false;
+  if (err._isHtmlFallback) return true;
+  if (axios.isCancel?.(err)) return false;
+  const status = err.response?.status;
+  if (status === 408 || status === 429 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  if (!err.response) {
+    return true;
+  }
+  return false;
+}
+
 api.interceptors.response.use(
   (resp) => {
     if (
@@ -123,16 +145,17 @@ api.interceptors.response.use(
       resp.config?.responseType !== 'blob' &&
       resp.data.trim().startsWith('<')
     ) {
-      return Promise.reject(
-        new Error('Backend API URL is not connected. Check your backend endpoint in Settings or set VITE_API_URL.')
-      );
+      const htmlErr = new Error('Backend API URL is not connected. Check your backend endpoint in Settings or set VITE_API_URL.');
+      htmlErr._isHtmlFallback = true;
+      htmlErr.config = resp.config;
+      return Promise.reject(htmlErr);
     }
     return resp;
   },
   async (err) => {
-    const orig = err.config;
+    const orig = err?.config;
     const ref = memoryRefreshToken;
-    if (err.response?.status === 401 && ref && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
+    if (err?.response?.status === 401 && ref && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
       orig._retried = true;
       try {
         const headers = { Authorization: `Bearer ${ref}` };
@@ -146,6 +169,17 @@ api.interceptors.response.use(
         clearAuthTokens();
       }
     }
+
+    const method = String(orig?.method || 'get').toLowerCase();
+    const maxRetries = typeof orig?.maxTransientRetries === 'number' ? orig.maxTransientRetries : 2;
+    if (method === 'get' && orig && !orig._noRetry && isTransientConnectionError(err)) {
+      const attempt = orig._transientRetry || 0;
+      if (attempt < maxRetries) {
+        orig._transientRetry = attempt + 1;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        return api(orig);
+      }
+    }
     return Promise.reject(err);
   }
 );
@@ -156,10 +190,10 @@ export function formatApiError(err) {
   if (detail) return detail;
   const status = err.response?.status;
   const effOrigin = getEffectiveApiOrigin();
-  if (status === 500 || status === 502 || status === 504 || err.code === 'ERR_NETWORK') {
+  if (status === 500 || status === 502 || status === 503 || status === 504 || err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED') {
     return effOrigin
       ? `Backend server (${effOrigin}) is unreachable right now. Retry shortly.`
-      : 'Backend server is not reachable. Verify the server is running on port 3000 or set a backend URL in Settings.';
+      : 'Backend connection was interrupted briefly. Retrying automatically...';
   }
   return err.message || 'Request failed.';
 }
@@ -189,9 +223,28 @@ export const getCurrentUser = async () => {
 export const getBasicHealth = async () => {
   const origin = getEffectiveApiOrigin();
   const baseUrl = origin ? `${origin}/health` : '/health';
-  return (await axios.get(baseUrl, { timeout: 12000, withCredentials: true })).data;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const resp = await axios.get(baseUrl, {
+        timeout: 8000,
+        withCredentials: true,
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      if (resp.data && typeof resp.data === 'object' && resp.data.status) {
+        return resp.data;
+      }
+      throw new Error('Invalid health payload received.');
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+  throw lastErr;
 };
-export const getDetailedHealth = async () => (await api.get('/health/detailed', { timeout: 25000 })).data;
+export const getDetailedHealth = async () => (await api.get('/health/detailed', { timeout: 15000 })).data;
 export const getDashboardSummary = async () => (await api.get('/dashboard')).data;
 export const getWorkspaceQualitySummary = async () => (await api.get('/evaluation/quality-summary')).data;
 
@@ -580,5 +633,137 @@ function deriveWsBase() {
 
 export const getWebSocketProcessingUrl = (docId) => `${deriveWsBase()}/api/ws/processing/${docId}`;
 export const getWebSocketGlobalUrl = () => `${deriveWsBase()}/api/ws/events`;
+
+export function createReconnectingWebSocket(getUrl, handlers = {}) {
+  let ws = null;
+  let disposed = false;
+  let reconnectTimer = null;
+  let pingTimer = null;
+  let backoffMs = 900;
+  const pingIntervalMs = handlers.pingIntervalMs || 20000;
+
+  const clearTimers = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  };
+
+  const scheduleReconnect = (delayOverride = null) => {
+    if (disposed || reconnectTimer) return;
+    const jitter = Math.floor(Math.random() * 350);
+    const delay = typeof delayOverride === 'number' ? delayOverride : backoffMs + jitter;
+    backoffMs = Math.min(10000, Math.round(backoffMs * 1.7));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const connect = () => {
+    if (disposed) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const url = typeof getUrl === 'function' ? getUrl() : getUrl;
+    if (!url) return;
+    try {
+      const sock = new WebSocket(url);
+      ws = sock;
+
+      sock.onopen = (ev) => {
+        if (disposed || ws !== sock) return;
+        backoffMs = 900;
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(() => {
+          if (sock.readyState === WebSocket.OPEN) {
+            try {
+              sock.send('ping');
+            } catch {
+              // ignore transient ping failure
+            }
+          }
+        }, pingIntervalMs);
+        handlers.onOpen?.(ev, sock);
+      };
+
+      sock.onmessage = (evt) => {
+        if (disposed || ws !== sock) return;
+        if (evt?.data === 'pong') return;
+        handlers.onMessage?.(evt, sock);
+      };
+
+      sock.onerror = (err) => {
+        if (disposed || ws !== sock) return;
+        handlers.onError?.(err, sock);
+      };
+
+      sock.onclose = (ev) => {
+        if (ws === sock) {
+          if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          ws = null;
+        }
+        if (disposed) return;
+        handlers.onClose?.(ev);
+        scheduleReconnect();
+      };
+    } catch (err) {
+      handlers.onError?.(err);
+      scheduleReconnect();
+    }
+  };
+
+  const handleOnlineOrVisible = () => {
+    if (disposed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      backoffMs = 900;
+      connect();
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnlineOrVisible);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleOnlineOrVisible);
+  }
+
+  connect();
+
+  return () => {
+    disposed = true;
+    clearTimers();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnlineOrVisible);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleOnlineOrVisible);
+    }
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch {
+        // ignore cleanup error
+      }
+      ws = null;
+    }
+  };
+}
 
 export default api;

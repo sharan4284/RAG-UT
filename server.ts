@@ -86,11 +86,23 @@ export function createAppServer(customDataDir?: string) {
     const targets = docSockets.get(Number(evt.document_id));
     if (targets) {
       for (const ws of targets) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(payload);
+          } catch {
+            targets.delete(ws);
+          }
+        }
       }
     }
     for (const ws of globalSockets) {
-      if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(payload);
+        } catch {
+          globalSockets.delete(ws);
+        }
+      }
     }
   };
 
@@ -413,7 +425,14 @@ export function createAppServer(customDataDir?: string) {
   }
 
   // ── Health & Monitoring ──────────────────────────────────────────────────
+  const setNoCacheHeaders = (res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  };
+
   app.get('/health', (_req, res) => {
+    setNoCacheHeaders(res);
     const telemetry = worker.getTelemetry();
     res.json({
       status: 'ok',
@@ -428,10 +447,12 @@ export function createAppServer(customDataDir?: string) {
   });
 
   app.get('/health/live', (_req, res) => {
+    setNoCacheHeaders(res);
     res.json({ status: 'alive', version: APP_VERSION, telemetry: worker.getTelemetry() });
   });
 
   app.get('/health/ready', (_req, res) => {
+    setNoCacheHeaders(res);
     res.json({
       ready: true,
       status: 'ready',
@@ -443,14 +464,17 @@ export function createAppServer(customDataDir?: string) {
   });
 
   app.get('/api/health', (_req, res) => {
+    setNoCacheHeaders(res);
     res.json({ status: 'healthy', version: APP_VERSION });
   });
 
   app.get('/api/inference/status', (_req, res) => {
+    setNoCacheHeaders(res);
     res.json(getLocalInferenceStatus());
   });
 
   app.get('/api/health/detailed', (req, res) => {
+    setNoCacheHeaders(res);
     const { sessionId } = resolveSessionContext(store, req, res);
     const activeWb = getActiveWorkbook(sessionId);
     const sessionVectors = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
@@ -3589,6 +3613,10 @@ export function createAppServer(customDataDir?: string) {
   app.post('/api/sync/trigger', executeUnifiedSync);
   app.post('/api/sync/retry', executeUnifiedSync);
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ detail: 'API endpoint not found.' });
+  });
+
   // Global Express Error Middleware
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (res.headersSent) return;
@@ -3602,11 +3630,77 @@ export function createAppServer(customDataDir?: string) {
     res.status(status >= 400 && status < 600 ? status : 500).json({ detail: safeMsg });
   });
 
-  // ── WebSocket Upgrade Setup ──────────────────────────────────────────────
+  // ── WebSocket Upgrade & HTTP Keep-Alive Setup ────────────────────────────
   const server = http.createServer(app);
+  // Keep Node HTTP keep-alive > Cloud Run / L7 LB idle timeout (60s) to prevent 502/ECONNRESET races
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 300_000;
+
   const wss = new WebSocketServer({ noServer: true });
+  const wsAliveMap = new WeakMap<WebSocket, boolean>();
+  const allWsClients = new Set<WebSocket>();
+
+  const registerHeartbeat = (ws: WebSocket, cleanup: () => void) => {
+    wsAliveMap.set(ws, true);
+    allWsClients.add(ws);
+    ws.on('pong', () => {
+      wsAliveMap.set(ws, true);
+    });
+    ws.on('error', (err) => {
+      console.warn('[ws socket error]', err?.message || err);
+      allWsClients.delete(ws);
+      cleanup();
+    });
+    ws.on('close', () => {
+      allWsClients.delete(ws);
+      cleanup();
+    });
+  };
+
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const ws of allWsClients) {
+      if (ws.readyState !== WebSocket.OPEN) {
+        allWsClients.delete(ws);
+        continue;
+      }
+      if (wsAliveMap.get(ws) === false) {
+        allWsClients.delete(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore terminate failure
+        }
+        continue;
+      }
+      wsAliveMap.set(ws, false);
+      try {
+        ws.ping();
+      } catch {
+        // ignore transient ping error
+      }
+    }
+  }, 25_000);
+  if (typeof wsHeartbeatTimer.unref === 'function') {
+    wsHeartbeatTimer.unref();
+  }
+
+  server.on('close', () => {
+    clearInterval(wsHeartbeatTimer);
+    for (const ws of allWsClients) {
+      try {
+        ws.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    allWsClients.clear();
+  });
 
   server.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => {
+      // Prevent uncaught socket errors on aborted upgrades
+    });
     const reqUrl = request.url || '';
     const procMatch = /^\/api\/ws\/processing\/(\d+)/.exec(reqUrl);
     if (procMatch) {
@@ -3614,41 +3708,64 @@ export function createAppServer(customDataDir?: string) {
       wss.handleUpgrade(request, socket, head, (ws) => {
         if (!docSockets.has(docId)) docSockets.set(docId, new Set());
         docSockets.get(docId)!.add(ws);
+        registerHeartbeat(ws, () => {
+          docSockets.get(docId)?.delete(ws);
+        });
+        ws.on('message', (msg) => {
+          if (String(msg) === 'ping' && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send('pong');
+            } catch {
+              // ignore send error
+            }
+          }
+        });
         const doc = store.state.documents.find((d) => d.id === docId);
         const job = store.state.jobs.find((j) => j.document_id === docId);
-        if (doc) {
-          ws.send(
-            JSON.stringify({
-              type: 'initial_state',
-              data: {
-                document_id: doc.id,
-                job_id: job?.id || null,
-                overall_status: doc.status,
-                current_stage: job?.current_stage || doc.status,
-                canonical_stage: job?.canonical_stage || mapStageToCanonicalStage(job?.current_stage || doc.status),
-                canonical_pipeline_stages: CANONICAL_PROCESSING_STAGES,
-                sync_status: doc.sync_status,
-                progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
-                skills_applied: doc.skills_applied || job?.skills_applied || [],
-                stage_timings_ms: doc.stage_timings_ms || job?.stage_timings_ms || null,
-                quality_report: doc.quality_report || null,
-                image_quality: doc.image_quality || null,
-                stages: job?.stages || [],
-              },
-            })
-          );
+        if (doc && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'initial_state',
+                data: {
+                  document_id: doc.id,
+                  job_id: job?.id || null,
+                  overall_status: doc.status,
+                  current_stage: job?.current_stage || doc.status,
+                  canonical_stage: job?.canonical_stage || mapStageToCanonicalStage(job?.current_stage || doc.status),
+                  canonical_pipeline_stages: CANONICAL_PROCESSING_STAGES,
+                  sync_status: doc.sync_status,
+                  progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
+                  skills_applied: doc.skills_applied || job?.skills_applied || [],
+                  stage_timings_ms: doc.stage_timings_ms || job?.stage_timings_ms || null,
+                  quality_report: doc.quality_report || null,
+                  image_quality: doc.image_quality || null,
+                  stages: job?.stages || [],
+                },
+              })
+            );
+          } catch {
+            // ignore initial send failure
+          }
         }
-        ws.on('close', () => docSockets.get(docId)?.delete(ws));
       });
       return;
     }
     if (reqUrl.startsWith('/api/ws/events')) {
       wss.handleUpgrade(request, socket, head, (ws) => {
         globalSockets.add(ws);
-        ws.on('message', (msg) => {
-          if (String(msg) === 'ping') ws.send('pong');
+        registerHeartbeat(ws, () => {
+          globalSockets.delete(ws);
         });
-        ws.on('close', () => globalSockets.delete(ws));
+        ws.on('message', (msg) => {
+          if (String(msg) === 'ping' && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send('pong');
+            } catch {
+              // ignore send error
+            }
+          }
+        });
       });
       return;
     }
@@ -3684,13 +3801,25 @@ async function startServer() {
     console.log(`[RAG-UT / ExcelFlow] Server listening on http://0.0.0.0:${PORT} (local CV + local RAG + Excel automation)`);
   });
 
+  let isShuttingDown = false;
   const shutdown = async () => {
-    await worker.stop(5000);
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    await worker.stop(5000).catch(() => {});
     await terminateOcrWorker().catch(() => {});
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.on('unhandledRejection', (reason) => {
+    console.error('[server unhandledRejection]', reason);
+  });
+  process.on('uncaughtException', (err: any) => {
+    console.error('[server uncaughtException]', err?.stack || err);
+    if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') {
+      process.exit(1);
+    }
+  });
 }
 
 const isDirectRun =

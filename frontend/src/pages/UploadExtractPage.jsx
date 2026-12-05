@@ -7,8 +7,8 @@ import {
 import {
   uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
   openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
-  getProcessingStatus, getWebSocketProcessingUrl, downloadActiveExcel,
-  downloadDocumentExcel, downloadDocumentCsv, triggerUnifiedSync, formatApiError
+  getProcessingStatus, getWebSocketProcessingUrl, createReconnectingWebSocket,
+  downloadActiveExcel, downloadDocumentExcel, downloadDocumentCsv, triggerUnifiedSync, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 import VisualQueueDisplay from '../components/VisualQueueDisplay';
@@ -31,7 +31,6 @@ export default function UploadExtractPage() {
   const [error, setError] = useState(null);
   const [successNote, setSuccessNote] = useState(null);
   const fileInputRef = useRef(null);
-  const wsRef = useRef(null);
   const autoTriedRef = useRef(false);
 
   const pendingBrowserSyncDocsRef = useRef(new Set());
@@ -187,50 +186,48 @@ export default function UploadExtractPage() {
   }, []);
 
   useEffect(() => {
-    if (!activeDocId) return;
+    if (!activeDocId) return undefined;
     getProcessingStatus(activeDocId).then(setLiveStatus).catch(() => {});
 
-    if (wsRef.current) wsRef.current.close();
-    const ws = new WebSocket(getWebSocketProcessingUrl(activeDocId));
-    wsRef.current = ws;
-
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === 'initial_state') {
-          setLiveStatus(msg.data);
-        } else if (msg.stage) {
-          setLiveStatus((prev) => ({
-            ...(prev || {}),
-            document_id: activeDocId,
-            current_stage: msg.stage,
-            overall_status: msg.status === 'failed' ? 'failed' : (msg.stage === 'completed' ? 'completed' : 'processing'),
-            sync_status: msg.data?.sync_status || prev?.sync_status || 'processing',
-            progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
-            skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
-            stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
-            quality_report: msg.data?.quality_report ?? prev?.quality_report,
-            image_quality: msg.data?.image_quality ?? prev?.image_quality,
-            stages: [
-              ...(prev?.stages || []),
-              { stage: msg.stage, status: msg.status, message: msg.message, timestamp: msg.timestamp },
-            ],
-          }));
-          if (msg.stage === 'completed' || msg.status === 'failed') {
-            loadWorkspace();
-            if (msg.stage === 'completed' && msg.data?.sync_status !== 'awaiting_review') {
-              queueBrowserHandleSyncForDoc(activeDocId, msg.data?.destination_worksheet || null);
-            } else if (msg.status === 'failed') {
-              pendingBrowserSyncDocsRef.current.delete(Number(activeDocId));
+    const disposeWs = createReconnectingWebSocket(() => getWebSocketProcessingUrl(activeDocId), {
+      onMessage: (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'initial_state') {
+            setLiveStatus(msg.data);
+          } else if (msg.stage) {
+            setLiveStatus((prev) => ({
+              ...(prev || {}),
+              document_id: activeDocId,
+              current_stage: msg.stage,
+              overall_status: msg.status === 'failed' ? 'failed' : (msg.stage === 'completed' ? 'completed' : 'processing'),
+              sync_status: msg.data?.sync_status || prev?.sync_status || 'processing',
+              progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+              skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
+              stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
+              quality_report: msg.data?.quality_report ?? prev?.quality_report,
+              image_quality: msg.data?.image_quality ?? prev?.image_quality,
+              stages: [
+                ...(prev?.stages || []),
+                { stage: msg.stage, status: msg.status, message: msg.message, timestamp: msg.timestamp },
+              ],
+            }));
+            if (msg.stage === 'completed' || msg.status === 'failed') {
+              loadWorkspace();
+              if (msg.stage === 'completed' && msg.data?.sync_status !== 'awaiting_review') {
+                queueBrowserHandleSyncForDoc(activeDocId, msg.data?.destination_worksheet || null);
+              } else if (msg.status === 'failed') {
+                pendingBrowserSyncDocsRef.current.delete(Number(activeDocId));
+              }
             }
           }
+        } catch {
+          // ignore invalid ws payload
         }
-      } catch {
-        // ignore invalid ws payload
-      }
-    };
+      },
+    });
     return () => {
-      ws.close();
+      disposeWs();
     };
   }, [activeDocId]);
 

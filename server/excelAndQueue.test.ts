@@ -386,3 +386,66 @@ test('Excel Engineer audits Qty*Rate mismatches, builds Executive_KPI_Summary & 
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
+test('Backend stability: Cloud Run keep-alive timeouts, no-store health headers, /api 404 JSON, and WS ping/pong resilience', async () => {
+  const { createAppServer } = await import('../server.ts');
+  const { WebSocket } = await import('ws');
+
+  const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-ws-stability-'));
+  const { server, worker } = createAppServer(srvDir);
+  assert.ok(server.keepAliveTimeout >= 65_000, 'keepAliveTimeout must exceed L7 LB 60s timeout');
+  assert.ok(server.headersTimeout > server.keepAliveTimeout, 'headersTimeout must exceed keepAliveTimeout');
+
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const addr: any = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const wsBase = `ws://127.0.0.1:${addr.port}`;
+
+  try {
+    const rHealth = await fetch(`${baseUrl}/health`);
+    assert.equal(rHealth.status, 200);
+    assert.ok(String(rHealth.headers.get('cache-control') || '').includes('no-store'));
+
+    const r404 = await fetch(`${baseUrl}/api/does-not-exist-check`);
+    assert.equal(r404.status, 404);
+    const j404: any = await r404.json();
+    assert.ok(j404.detail);
+
+    // Check /api/ws/events ping/pong + abrupt terminate resilience
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBase}/api/ws/events`);
+      const timer = setTimeout(() => reject(new Error('WS events pong timeout')), 3000);
+      ws.on('open', () => ws.send('ping'));
+      ws.on('message', (data) => {
+        if (String(data) === 'pong') {
+          clearTimeout(timer);
+          ws.terminate();
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Check /api/ws/processing/:docId ping/pong + abrupt terminate resilience
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBase}/api/ws/processing/1`);
+      const timer = setTimeout(() => reject(new Error('WS processing pong timeout')), 3000);
+      ws.on('open', () => ws.send('ping'));
+      ws.on('message', (data) => {
+        if (String(data) === 'pong') {
+          clearTimeout(timer);
+          ws.terminate();
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Server remains healthy immediately after abrupt WebSocket terminations
+    const rAfter = await fetch(`${baseUrl}/health`);
+    assert.equal(rAfter.status, 200);
+  } finally {
+    await worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(srvDir, { recursive: true, force: true });
+  }
+});

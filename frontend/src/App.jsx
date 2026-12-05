@@ -120,8 +120,11 @@ export default function App() {
 
   const hasHealthRef = useRef(false);
   const healthFailuresRef = useRef(0);
+  const healthInFlightRef = useRef(false);
 
   const pollHealth = useCallback(async () => {
+    if (healthInFlightRef.current) return;
+    healthInFlightRef.current = true;
     try {
       const [h, me] = await Promise.all([
         getDetailedHealth(),
@@ -138,6 +141,7 @@ export default function App() {
       try {
         const fast = await getBasicHealth();
         if (fast?.status) {
+          hasHealthRef.current = true;
           healthFailuresRef.current = 0;
           setOffline(false);
           return;
@@ -146,17 +150,32 @@ export default function App() {
         // Handled below
       }
       healthFailuresRef.current += 1;
-      if (!hasHealthRef.current || healthFailuresRef.current >= 2) {
+      if (healthFailuresRef.current >= 2) {
         setOffline(true);
       }
+    } finally {
+      healthInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
     pollHealth();
-    const intervalMs = offline ? 5000 : 30000;
+    const intervalMs = offline ? 4000 : 25000;
     const timer = setInterval(pollHealth, intervalMs);
-    return () => clearInterval(timer);
+    const onRecoverSignal = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        pollHealth();
+      }
+    };
+    window.addEventListener('online', onRecoverSignal);
+    window.addEventListener('focus', onRecoverSignal);
+    document.addEventListener('visibilitychange', onRecoverSignal);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', onRecoverSignal);
+      window.removeEventListener('focus', onRecoverSignal);
+      document.removeEventListener('visibilitychange', onRecoverSignal);
+    };
   }, [pollHealth, offline]);
 
   const handleLogout = async () => {
@@ -263,7 +282,15 @@ export default function App() {
 
           <div className="topbar-right" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {offline ? (
-              <span className="badge badge-danger">Backend Offline</span>
+              <button
+                type="button"
+                className="badge badge-danger"
+                onClick={pollHealth}
+                style={{ cursor: 'pointer', border: '1px solid var(--danger-border)' }}
+                title="Click to retry backend connection now"
+              >
+                Backend Offline · Retry
+              </button>
             ) : onlineExcel?.connected && onlineExcel?.workbook_selected ? (
               <Link to="/excel" className="badge badge-success" style={{ textDecoration: 'none' }}>
                 Excel Online · {onlineExcel.workbook_name}

@@ -20,6 +20,7 @@ import {
   autoConnectExcel,
   downloadActiveExcel,
   getWebSocketGlobalUrl,
+  createReconnectingWebSocket,
   formatApiError,
 } from '../services/api';
 import VisualQueueDisplay from '../components/VisualQueueDisplay';
@@ -62,22 +63,22 @@ export default function DashboardPage() {
   useEffect(() => {
     loadDashboard();
     const timer = setInterval(loadDashboard, 20000);
-    let ws = null;
     let closed = false;
     let debounceTimer = null;
-    try {
-      ws = new WebSocket(getWebSocketGlobalUrl());
-      ws.onmessage = (evt) => {
+    const disposeWs = createReconnectingWebSocket(getWebSocketGlobalUrl, {
+      onMessage: (evt) => {
         try {
           const msg = JSON.parse(evt.data);
-          if (
+          const isTerminal =
+            msg?.stage === 'completed' ||
+            msg?.stage === 'error' ||
+            msg?.stage === 'cancelled' ||
             msg?.type === 'job_completed' ||
             msg?.type === 'job_failed' ||
-            msg?.type === 'excel_sync' ||
-            msg?.type === 'job_stage'
-          ) {
+            msg?.type === 'excel_sync';
+          if (isTerminal || msg?.stage || msg?.type === 'job_stage') {
             setQueueRefreshKey((k) => k + 1);
-            if (msg.type !== 'job_stage') {
+            if (isTerminal) {
               clearTimeout(debounceTimer);
               debounceTimer = setTimeout(() => {
                 if (!closed) loadDashboard();
@@ -87,17 +88,13 @@ export default function DashboardPage() {
         } catch {
           // Ignore malformed keepalive frames
         }
-      };
-    } catch {
-      // Fallback polling remains active
-    }
+      },
+    });
     return () => {
       closed = true;
       clearInterval(timer);
       clearTimeout(debounceTimer);
-      try {
-        ws?.close();
-      } catch {}
+      disposeWs();
     };
   }, []);
 

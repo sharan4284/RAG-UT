@@ -5,7 +5,8 @@ import {
 } from 'lucide-react';
 import {
   listDocuments, listJobs, getProcessingStatus, getDocumentDetails, cancelJob,
-  processDocument, getDetailedHealth, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
+  processDocument, getDetailedHealth, getWebSocketProcessingUrl, getWebSocketGlobalUrl,
+  createReconnectingWebSocket, formatApiError
 } from '../services/api';
 import VisualQueueDisplay from '../components/VisualQueueDisplay';
 
@@ -40,8 +41,6 @@ export default function LiveProcessingPage() {
   const [busy, setBusy] = useState(false);
   const [queueRefreshKey, setQueueRefreshKey] = useState(0);
   const [error, setError] = useState(null);
-  const docWsRef = useRef(null);
-  const globalWsRef = useRef(null);
 
   const selectDocument = (id) => {
     const nextId = id ? String(id) : '';
@@ -91,68 +90,65 @@ export default function LiveProcessingPage() {
 
   useEffect(() => {
     loadBase();
-    const gws = new WebSocket(getWebSocketGlobalUrl());
-    globalWsRef.current = gws;
-    gws.onopen = () => setWsConnected(true);
-    gws.onclose = () => setWsConnected(false);
-    gws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.stage) {
-          setLiveFeed((prev) => [msg, ...prev].slice(0, 30));
-        }
-      } catch {}
-    };
-    const ping = setInterval(() => {
-      if (gws.readyState === WebSocket.OPEN) gws.send('ping');
-    }, 15000);
+    const disposeGlobal = createReconnectingWebSocket(getWebSocketGlobalUrl, {
+      onOpen: () => setWsConnected(true),
+      onClose: () => setWsConnected(false),
+      onMessage: (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.stage) {
+            setLiveFeed((prev) => [msg, ...prev].slice(0, 30));
+          }
+        } catch {}
+      },
+    });
     return () => {
-      clearInterval(ping);
-      gws.close();
+      disposeGlobal();
     };
   }, []);
 
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId) return undefined;
     loadDocStatus(selectedId);
-    if (docWsRef.current) docWsRef.current.close();
-    const ws = new WebSocket(getWebSocketProcessingUrl(selectedId));
-    docWsRef.current = ws;
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === 'initial_state') {
-          setStatusData(msg.data);
-        } else if (msg.stage) {
-          setStatusData((prev) => ({
-            ...(prev || {}),
-            document_id: Number(selectedId),
-            job_id: msg.job_id || prev?.job_id,
-            overall_status: msg.stage === 'completed' ? 'completed' : (msg.status === 'failed' ? 'failed' : 'processing'),
-            current_stage: msg.stage,
-            canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || prev?.canonical_stage,
-            progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
-            skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
-            stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
-            quality_report: msg.data?.quality_report ?? prev?.quality_report,
-            image_quality: msg.data?.image_quality ?? prev?.image_quality,
-            stages: [...(prev?.stages || []), {
-              stage: msg.stage,
-              canonical_stage: msg.canonical_stage,
-              status: msg.status,
-              message: msg.message,
-              job_id: msg.job_id,
-              timestamp: msg.timestamp,
-            }],
-          }));
-          if (msg.stage === 'completed' || msg.stage === 'error') {
-            loadBase();
-            loadDocStatus(selectedId);
+    const disposeDocWs = createReconnectingWebSocket(() => getWebSocketProcessingUrl(selectedId), {
+      onMessage: (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'initial_state') {
+            setStatusData(msg.data);
+          } else if (msg.stage) {
+            setStatusData((prev) => ({
+              ...(prev || {}),
+              document_id: Number(selectedId),
+              job_id: msg.job_id || prev?.job_id,
+              overall_status: msg.stage === 'completed' ? 'completed' : (msg.status === 'failed' ? 'failed' : 'processing'),
+              current_stage: msg.stage,
+              canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || prev?.canonical_stage,
+              progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+              skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
+              stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
+              quality_report: msg.data?.quality_report ?? prev?.quality_report,
+              image_quality: msg.data?.image_quality ?? prev?.image_quality,
+              stages: [...(prev?.stages || []), {
+                stage: msg.stage,
+                canonical_stage: msg.canonical_stage,
+                status: msg.status,
+                message: msg.message,
+                job_id: msg.job_id,
+                timestamp: msg.timestamp,
+              }],
+            }));
+            if (msg.stage === 'completed' || msg.stage === 'error') {
+              loadBase();
+              loadDocStatus(selectedId);
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      },
+    });
+    return () => {
+      disposeDocWs();
     };
-    return () => ws.close();
   }, [selectedId]);
 
   const handleRerun = async () => {
