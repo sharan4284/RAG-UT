@@ -1,6 +1,6 @@
 """
-Async SQLAlchemy engine, session factory, declarative base,
-safe schema migration helper, and FastAPI dependency for database access.
+Async SQLAlchemy engine, PostgreSQL/SQLite URL normalization, connection pooling,
+declarative base, safe non-destructive migrations, and FastAPI DB dependency.
 """
 
 import asyncio
@@ -21,6 +21,19 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+def normalize_async_database_url(raw_url: str) -> str:
+    """
+    Normalizes Render/Heroku PostgreSQL URLs (`postgres://` or `postgresql://`)
+    to SQLAlchemy asyncpg (`postgresql+asyncpg://`), while preserving SQLite URLs.
+    """
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql+asyncpg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://") and "+asyncpg" not in url and "+psycopg" not in url:
+        return "postgresql+asyncpg://" + url[len("postgresql://"):]
+    return url
+
+
 def attach_sqlite_pragmas(target_engine) -> None:
     """Enables SQLite WAL journal, NORMAL sync, memory temp store & busy timeout for fast concurrent writes."""
     if not str(target_engine.url).startswith("sqlite"):
@@ -37,25 +50,54 @@ def attach_sqlite_pragmas(target_engine) -> None:
         cursor.close()
 
 
-_is_sqlite = settings.database_url.startswith("sqlite")
+DATABASE_URL = normalize_async_database_url(settings.database_url)
+_is_sqlite = DATABASE_URL.startswith("sqlite")
+_is_postgres = DATABASE_URL.startswith("postgresql")
+
 _engine_kwargs: Dict[str, Any] = {
     "echo": False,
     "future": True,
     "pool_pre_ping": True,
-    "pool_recycle": 1800,
+    "pool_recycle": settings.db_pool_recycle,
 }
 if _is_sqlite:
     _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
 else:
-    _engine_kwargs["pool_size"] = 5
-    _engine_kwargs["max_overflow"] = 10
+    _engine_kwargs["pool_size"] = max(2, settings.db_pool_size)
+    _engine_kwargs["max_overflow"] = max(2, settings.db_max_overflow)
+    _engine_kwargs["pool_timeout"] = max(5, settings.db_pool_timeout)
 
 # ── Engine ───────────────────────────────────────────────────────────────
-engine = create_async_engine(settings.database_url, **_engine_kwargs)
+engine = create_async_engine(DATABASE_URL, **_engine_kwargs)
 attach_sqlite_pragmas(engine)
 
 
-async def ensure_db_connected(max_retries: int = 3) -> bool:
+def is_postgres_backend() -> bool:
+    return _is_postgres
+
+
+def get_db_pool_stats() -> Dict[str, Any]:
+    """Returns database backend type and live connection pool telemetry for health checks."""
+    stats: Dict[str, Any] = {
+        "backend": "postgresql" if _is_postgres else ("sqlite" if _is_sqlite else "other"),
+        "pool_pre_ping": True,
+    }
+    try:
+        pool = engine.sync_engine.pool
+        if hasattr(pool, "size"):
+            stats["pool_size"] = pool.size()
+        if hasattr(pool, "checkedin"):
+            stats["checked_in"] = pool.checkedin()
+        if hasattr(pool, "checkedout"):
+            stats["checked_out"] = pool.checkedout()
+        if hasattr(pool, "overflow"):
+            stats["overflow"] = pool.overflow()
+    except Exception:
+        pass
+    return stats
+
+
+async def ensure_db_connected(max_retries: int = 4) -> bool:
     """Verifies database connectivity with bounded exponential backoff recovery."""
     delay = 0.25
     for attempt in range(max_retries):
@@ -67,8 +109,9 @@ async def ensure_db_connected(max_retries: int = 3) -> bool:
             logger.warning(f"DB health retry {attempt + 1}/{max_retries} failed: {exc}")
             if attempt + 1 < max_retries:
                 await asyncio.sleep(delay)
-                delay = min(delay * 2.0, 2.0)
+                delay = min(delay * 2.0, 2.5)
     return False
+
 
 # ── Session factory ──────────────────────────────────────────────────────
 async_session_factory = async_sessionmaker(
@@ -99,62 +142,62 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 # Expected additive columns on existing tables (non-destructive migration)
-_SQLITE_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
+_ADDITIVE_MIGRATIONS: Dict[str, List[Tuple[str, str, str]]] = {
+    # (column_name, sqlite_type, postgres_type)
     "documents": [
-        ("session_id", "VARCHAR(64) DEFAULT 'default'"),
-        ("domain", "VARCHAR(128) DEFAULT 'general_technical'"),
-        ("domain_confidence", "FLOAT DEFAULT 0.0"),
-        ("classification_summary", "TEXT"),
-        ("full_text", "TEXT"),
-        ("page_texts_json", "TEXT"),
-        ("sync_status", "VARCHAR(48) DEFAULT 'pending'"),
-        ("sync_error", "TEXT"),
-        ("last_synced_at", "DATETIME"),
-        ("content_hash", "VARCHAR(64)"),
-        ("duplicate_of_document_id", "INTEGER"),
-        ("rag_indexed", "BOOLEAN DEFAULT 0"),
-        ("rag_chunk_count", "INTEGER DEFAULT 0"),
-        ("failed_pages_json", "TEXT"),
+        ("session_id", "VARCHAR(64) DEFAULT 'default'", "VARCHAR(64) DEFAULT 'default'"),
+        ("domain", "VARCHAR(128) DEFAULT 'general_technical'", "VARCHAR(128) DEFAULT 'general_technical'"),
+        ("domain_confidence", "FLOAT DEFAULT 0.0", "DOUBLE PRECISION DEFAULT 0.0"),
+        ("classification_summary", "TEXT", "TEXT"),
+        ("full_text", "TEXT", "TEXT"),
+        ("page_texts_json", "TEXT", "TEXT"),
+        ("sync_status", "VARCHAR(48) DEFAULT 'pending'", "VARCHAR(48) DEFAULT 'pending'"),
+        ("sync_error", "TEXT", "TEXT"),
+        ("last_synced_at", "DATETIME", "TIMESTAMP"),
+        ("content_hash", "VARCHAR(64)", "VARCHAR(64)"),
+        ("duplicate_of_document_id", "INTEGER", "INTEGER"),
+        ("rag_indexed", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
+        ("rag_chunk_count", "INTEGER DEFAULT 0", "INTEGER DEFAULT 0"),
+        ("failed_pages_json", "TEXT", "TEXT"),
     ],
     "excel_workbook_connections": [
-        ("last_snapshot_json", "TEXT"),
+        ("last_snapshot_json", "TEXT", "TEXT"),
     ],
     "extracted_data": [
-        ("structured_json", "TEXT"),
-        ("validation_status", "VARCHAR(32) DEFAULT 'valid'"),
-        ("validation_note", "TEXT"),
-        ("is_approved", "BOOLEAN DEFAULT 1"),
-        ("updated_at", "DATETIME"),
+        ("structured_json", "TEXT", "TEXT"),
+        ("validation_status", "VARCHAR(32) DEFAULT 'valid'", "VARCHAR(32) DEFAULT 'valid'"),
+        ("validation_note", "TEXT", "TEXT"),
+        ("is_approved", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
+        ("updated_at", "DATETIME", "TIMESTAMP"),
     ],
     "processing_jobs": [
-        ("target_workbook_path", "VARCHAR(1024)"),
-        ("target_worksheet_name", "VARCHAR(256)"),
-        ("operating_mode", "VARCHAR(32) DEFAULT 'auto'"),
-        ("sync_status", "VARCHAR(48) DEFAULT 'pending'"),
-        ("attempts", "INTEGER DEFAULT 0"),
-        ("max_attempts", "INTEGER DEFAULT 3"),
-        ("next_retry_at", "DATETIME"),
-        ("worker_id", "VARCHAR(96)"),
-        ("heartbeat_at", "DATETIME"),
-        ("options_json", "TEXT"),
+        ("target_workbook_path", "VARCHAR(1024)", "VARCHAR(1024)"),
+        ("target_worksheet_name", "VARCHAR(256)", "VARCHAR(256)"),
+        ("operating_mode", "VARCHAR(32) DEFAULT 'auto'", "VARCHAR(32) DEFAULT 'auto'"),
+        ("sync_status", "VARCHAR(48) DEFAULT 'pending'", "VARCHAR(48) DEFAULT 'pending'"),
+        ("attempts", "INTEGER DEFAULT 0", "INTEGER DEFAULT 0"),
+        ("max_attempts", "INTEGER DEFAULT 3", "INTEGER DEFAULT 3"),
+        ("next_retry_at", "DATETIME", "TIMESTAMP"),
+        ("worker_id", "VARCHAR(96)", "VARCHAR(96)"),
+        ("heartbeat_at", "DATETIME", "TIMESTAMP"),
+        ("options_json", "TEXT", "TEXT"),
     ],
     "processing_logs": [
-        ("job_id", "VARCHAR(64)"),
-        ("metadata_json", "TEXT"),
+        ("job_id", "VARCHAR(64)", "VARCHAR(64)"),
+        ("metadata_json", "TEXT", "TEXT"),
     ],
     "user_settings": [
-        ("operating_mode", "VARCHAR(32) DEFAULT 'auto'"),
-        ("default_workbook_path", "VARCHAR(1024)"),
-        ("default_workbook_name", "VARCHAR(256)"),
-        ("default_worksheet_name", "VARCHAR(128)"),
-        ("create_missing_columns", "BOOLEAN DEFAULT 1"),
-        ("use_excel_com_when_closed", "BOOLEAN DEFAULT 0"),
-        ("excel_disconnected", "BOOLEAN DEFAULT 0"),
-        ("auto_sync_desktop", "BOOLEAN DEFAULT 1"),
-        ("auto_sync_online", "BOOLEAN DEFAULT 0"),
+        ("operating_mode", "VARCHAR(32) DEFAULT 'auto'", "VARCHAR(32) DEFAULT 'auto'"),
+        ("default_workbook_path", "VARCHAR(1024)", "VARCHAR(1024)"),
+        ("default_workbook_name", "VARCHAR(256)", "VARCHAR(256)"),
+        ("default_worksheet_name", "VARCHAR(128)", "VARCHAR(128)"),
+        ("create_missing_columns", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
+        ("use_excel_com_when_closed", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
+        ("excel_disconnected", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
+        ("auto_sync_desktop", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
+        ("auto_sync_online", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
     ],
 }
-
 
 _LEGACY_GOOGLE_TABLES = (
     "google_oauth_tokens",
@@ -209,16 +252,16 @@ def _apply_sqlite_migrations(sync_conn) -> None:
     for legacy_tbl in _LEGACY_GOOGLE_TABLES:
         sync_conn.execute(text(f"DROP TABLE IF EXISTS {legacy_tbl}"))
 
-    for table_name, columns in _SQLITE_MIGRATIONS.items():
+    for table_name, columns in _ADDITIVE_MIGRATIONS.items():
         res = sync_conn.execute(text(f"PRAGMA table_info({table_name})"))
         existing_cols = {row[1] for row in res.fetchall()}
         if not existing_cols:
             continue
-        for col_name, col_type in columns:
+        for col_name, sqlite_type, _pg_type in columns:
             if col_name not in existing_cols:
                 logger.info(f"Applying SQLite migration: ADD COLUMN {table_name}.{col_name}")
                 sync_conn.execute(
-                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sqlite_type}")
                 )
 
     _rebuild_table_without_legacy_constraints(
@@ -243,12 +286,35 @@ def _apply_sqlite_migrations(sync_conn) -> None:
     )
 
 
+def _apply_postgres_migrations(sync_conn) -> None:
+    """Safely adds newly introduced columns on PostgreSQL without dropping existing rows."""
+    for table_name, columns in _ADDITIVE_MIGRATIONS.items():
+        res = sync_conn.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = :tbl"
+            ),
+            {"tbl": table_name},
+        )
+        existing_cols = {row[0] for row in res.fetchall()}
+        if not existing_cols:
+            continue
+        for col_name, _sqlite_type, pg_type in columns:
+            if col_name not in existing_cols:
+                logger.info(f"Applying PostgreSQL migration: ADD COLUMN {table_name}.{col_name}")
+                sync_conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")
+                )
+
+
 # ── Table creation ───────────────────────────────────────────────────────
 async def create_tables() -> None:
-    """Create all tables and safely migrate existing SQLite columns."""
+    """Create all tables and safely migrate existing SQLite or PostgreSQL columns."""
     import app.models.database_models  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        if settings.database_url.startswith("sqlite"):
+        if _is_sqlite:
             await conn.run_sync(_apply_sqlite_migrations)
+        elif _is_postgres:
+            await conn.run_sync(_apply_postgres_migrations)

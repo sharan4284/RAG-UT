@@ -112,7 +112,7 @@ export default function App() {
 
   const isLocalHost =
     typeof window !== 'undefined' &&
-    ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    (['localhost', '127.0.0.1'].includes(window.location.hostname) || /\.run\.app$/i.test(window.location.hostname));
 
   const activeNav = NAV_ITEMS.find((n) => n.path === location.pathname) || NAV_ITEMS[0];
   const wbConnected = health?.connected_workbook?.connected;

@@ -486,14 +486,22 @@ export default function UploadExtractPage() {
                 {(liveStatus.sync_status || liveStatus.overall_status).replace(/_/g, ' ')}
               </span>
             </div>
-            <Link to={`/extracted-data?id=${liveStatus.document_id}`} className="btn btn-secondary btn-sm">
-              View Extracted Data
-            </Link>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <Link to={`/extracted-data?id=${liveStatus.document_id}`} className="btn btn-secondary btn-sm">
+                View Extracted Data
+              </Link>
+              <Link to="/excel-preview" className="btn btn-primary btn-sm">
+                Inspect Excel Sheet
+              </Link>
+            </div>
           </div>
 
           <div style={{ marginBottom: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 4 }}>
-              <span>Stage: {(liveStatus.current_stage || 'starting').replace(/_/g, ' ')}</span>
+              <span>
+                Stage: {(liveStatus.current_stage || 'starting').replace(/_/g, ' ')}
+                {liveStatus.processing_time_ms ? ` · ${liveStatus.processing_time_ms}ms` : ''}
+              </span>
               <strong>{liveStatus.progress_percent ?? 0}%</strong>
             </div>
             <div className="progress-track"><div className="progress-fill" style={{ width: `${liveStatus.progress_percent ?? 0}%` }} /></div>
@@ -526,7 +534,7 @@ export default function UploadExtractPage() {
                 <tr>
                   <th>Document</th>
                   <th>Size</th>
-                  <th>Pages</th>
+                  <th>Metrics</th>
                   <th>Extraction</th>
                   <th>Excel Sync</th>
                   <th style={{ textAlign: 'right' }}>Actions</th>
@@ -535,9 +543,19 @@ export default function UploadExtractPage() {
               <tbody>
                 {documents.map((d) => (
                   <tr key={d.id}>
-                    <td style={{ fontWeight: 600 }}>{d.filename}</td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{d.filename}</div>
+                      {d.signals_detected > 0 && (
+                        <span className="badge badge-warning" style={{ marginTop: 3, fontSize: '0.68rem' }}>
+                          {d.signals_detected} Railway Signal(s) · Review Required
+                        </span>
+                      )}
+                    </td>
                     <td>{(d.file_size / 1024).toFixed(1)} KB</td>
-                    <td>{d.page_count || 1}</td>
+                    <td style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
+                      {d.page_count || 1}p · {d.records_extracted ?? 0} rec
+                      {d.processing_time_ms ? ` · ${Math.round(d.processing_time_ms)}ms` : ''}
+                    </td>
                     <td><span className={`badge badge-${d.status}`}>{d.status}</span></td>
                     <td><span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span></td>
                     <td>

@@ -100,6 +100,7 @@ class DocumentProcessor:
         operating_mode: Optional[str] = None,
         pdf_password: Optional[str] = None,
         target_fields: Optional[List[str]] = None,
+        re_raise_transient: bool = False,
     ) -> Dict[str, Any]:
         start_time = time.time()
         document = (await db_session.execute(select(Document).where(Document.id == document_id))).scalar_one_or_none()
@@ -243,100 +244,128 @@ class DocumentProcessor:
                 await self._step(db_session, job, document_id, "reading", "completed", 12, f"Opened PDF ({page_count} page(s))")
                 await self._step(db_session, job, document_id, "ocr", "running", 14, f"Parsing & running OCR across {page_count} PDF page(s)")
                 progress_stride = max(1, page_count // 12)
-                for p_idx in range(page_count):
-                    if p_idx == 0 or p_idx == page_count - 1 or (p_idx % progress_stride == 0):
-                        await self._check_cancelled(db_session, job)
-                    try:
-                        p_res = await asyncio.to_thread(
-                            self.parser.parse_pdf_page, file_path, images_dir, p_idx, pdf_password
-                        )
-                    except PDFPasswordRequiredError:
-                        raise
-                    except Exception as page_exc:
-                        failed_pages.append({"page": p_idx + 1, "error": str(page_exc)})
-                        text_pages.append({
-                            "page": p_idx + 1,
-                            "text": "",
-                            "is_scanned": True,
-                            "ocr_engine": "failed",
-                            "word_count": 0,
-                            "preview_path": "",
-                            "error": str(page_exc),
-                        })
-                        continue
+                fitz_handle = None
+                plumber_handle = None
+                try:
+                    from app.services.document_parser import HAS_PYMUPDF, HAS_PDFPLUMBER, fitz as _fitz, pdfplumber as _pdfplumber
+                    if HAS_PYMUPDF and _fitz is not None:
+                        fitz_handle = _fitz.open(str(file_path))
+                        if fitz_handle.is_encrypted and not fitz_handle.authenticate(pdf_password or ""):
+                            raise PDFPasswordRequiredError("PDF is password-protected.")
+                    if HAS_PDFPLUMBER and _pdfplumber is not None:
+                        try:
+                            plumber_handle = _pdfplumber.open(str(file_path), password=pdf_password or "")
+                        except Exception:
+                            plumber_handle = None
 
-                    tp = p_res["text_page"]
-                    if not (tp.get("text") or "").strip():
-                        failed_pages.append({"page": p_idx + 1, "error": "Blank page or zero extractable text"})
-                    text_pages.append(tp)
-                    tables.extend(p_res["tables"])
-                    extracted_images.extend(p_res["extracted_images"])
-                    if (p_idx + 1) % 5 == 0:
-                        gc.collect()
-                        if sys.platform.startswith("linux"):
-                            try:
-                                ctypes.CDLL("libc.so.6").malloc_trim(0)
-                            except Exception:
-                                pass
+                    for p_idx in range(page_count):
+                        if p_idx == 0 or p_idx == page_count - 1 or (p_idx % progress_stride == 0):
+                            await self._check_cancelled(db_session, job)
+                        try:
+                            p_res = await asyncio.to_thread(
+                                self.parser.parse_pdf_page,
+                                file_path,
+                                images_dir,
+                                p_idx,
+                                pdf_password,
+                                fitz_handle,
+                                plumber_handle,
+                            )
+                        except PDFPasswordRequiredError:
+                            raise
+                        except Exception as page_exc:
+                            failed_pages.append({"page": p_idx + 1, "error": str(page_exc)})
+                            text_pages.append({
+                                "page": p_idx + 1,
+                                "text": "",
+                                "is_scanned": True,
+                                "ocr_engine": "failed",
+                                "word_count": 0,
+                                "preview_path": "",
+                                "error": str(page_exc),
+                            })
+                            continue
 
-                    pct = 15 + int(((p_idx + 1) / max(page_count, 1)) * 16)
-                    mode_tag = f"OCR ({tp['ocr_engine']})" if tp["is_scanned"] else "Selectable PDF text"
-                    if page_count <= 8 or (p_idx % progress_stride == 0) or p_idx == page_count - 1:
-                        await self._step(
-                            db_session, job, document_id, "ocr", "running", pct,
-                            f"Page {p_idx + 1}/{page_count}: {mode_tag} ({len(p_res['tables'])} table(s))",
-                        )
+                        tp = p_res["text_page"]
+                        if not (tp.get("text") or "").strip():
+                            failed_pages.append({"page": p_idx + 1, "error": "Blank page or zero extractable text"})
+                        text_pages.append(tp)
+                        tables.extend(p_res["tables"])
+                        extracted_images.extend(p_res["extracted_images"])
+                        if (p_idx + 1) % 5 == 0:
+                            gc.collect()
+                            if sys.platform.startswith("linux"):
+                                try:
+                                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                                except Exception:
+                                    pass
 
-                    # Incremental batch flush during multi-page processing if standalone table batch is ready & workbook connected!
-                    if (
-                        eff_mode == "auto"
-                        and dest_path
-                        and not sep_mode
-                        and page_count >= 2
-                        and p_res["tables"]
-                    ):
-                        early_tab = (worksheet_name or (active_conn.default_worksheet if active_conn else None) or (user_cfg.default_worksheet_name if user_cfg else None) or "Sheet1")
-                        early_recs = []
-                        for t_obj in p_res["tables"]:
-                            early_recs.extend(self.extractor._extract_from_table(t_obj["headers"], t_obj["rows"], tp.get("page", p_idx + 1)))
-                        valid_early = [r for r in self.extractor.validate_records(early_recs) if r.get("validation_status") != "needs_review"]
-                        if valid_early:
-                            early_payload = self._to_excel_payload(valid_early, document.filename)
-                            try:
-                                e_res = await excel_dispatch(
-                                    sid_scope,
-                                    "update_workbook",
-                                    {
-                                        "file_path": dest_path,
-                                        "worksheet_name": early_tab,
-                                        "records": early_payload,
-                                        "column_mapping": None,
-                                        "duplicate_handling": dup_mode,
-                                        "create_missing_columns": create_cols,
-                                        "force_incompatible_columns": False,
-                                        "approved_paths": all_approved_paths,
-                                    },
-                                    ExcelAutomationEngine.update_workbook_records,
-                                    file_path_str=dest_path,
-                                    worksheet_name=early_tab,
-                                    records_to_insert=early_payload,
-                                    column_mapping=None,
-                                    duplicate_handling=dup_mode,
-                                    create_missing_columns=create_cols,
-                                    force_incompatible_columns=False,
-                                    approved_paths=all_approved_paths,
-                                )
-                                if e_res.get("verified") and e_res.get("status") != "awaiting_approval":
-                                    streamed_rows_added += int(e_res.get("rows_added", 0))
-                                    streamed_rows_updated += int(e_res.get("rows_updated", 0))
-                                    streamed_excel_result = e_res
-                                    await self._step(
-                                        db_session, job, document_id, "excel_writing", "running", pct,
-                                        f"Streamed Page {p_idx + 1} validated table to Excel (+{e_res['rows_added']} rows saved)",
-                                        e_res,
+                        pct = 15 + int(((p_idx + 1) / max(page_count, 1)) * 16)
+                        mode_tag = f"OCR ({tp['ocr_engine']})" if tp["is_scanned"] else "Selectable PDF text"
+                        if page_count <= 8 or (p_idx % progress_stride == 0) or p_idx == page_count - 1:
+                            await self._step(
+                                db_session, job, document_id, "ocr", "running", pct,
+                                f"Page {p_idx + 1}/{page_count}: {mode_tag} ({len(p_res['tables'])} table(s))",
+                            )
+
+                        # Incremental batch flush during multi-page processing if standalone table batch is ready & workbook connected!
+                        if (
+                            eff_mode == "auto"
+                            and dest_path
+                            and not sep_mode
+                            and page_count >= 2
+                            and p_res["tables"]
+                        ):
+                            early_tab = (worksheet_name or (active_conn.default_worksheet if active_conn else None) or (user_cfg.default_worksheet_name if user_cfg else None) or "Sheet1")
+                            early_recs = []
+                            for t_obj in p_res["tables"]:
+                                early_recs.extend(self.extractor._extract_from_table(t_obj["headers"], t_obj["rows"], tp.get("page", p_idx + 1)))
+                            valid_early = [r for r in self.extractor.validate_records(early_recs) if r.get("validation_status") != "needs_review"]
+                            if valid_early:
+                                early_payload = self._to_excel_payload(valid_early, document.filename)
+                                try:
+                                    e_res = await excel_dispatch(
+                                        sid_scope,
+                                        "update_workbook",
+                                        {
+                                            "file_path": dest_path,
+                                            "worksheet_name": early_tab,
+                                            "records": early_payload,
+                                            "column_mapping": None,
+                                            "duplicate_handling": dup_mode,
+                                            "create_missing_columns": create_cols,
+                                            "force_incompatible_columns": False,
+                                            "approved_paths": all_approved_paths,
+                                        },
+                                        ExcelAutomationEngine.update_workbook_records,
+                                        file_path_str=dest_path,
+                                        worksheet_name=early_tab,
+                                        records_to_insert=early_payload,
+                                        column_mapping=None,
+                                        duplicate_handling=dup_mode,
+                                        create_missing_columns=create_cols,
+                                        force_incompatible_columns=False,
+                                        approved_paths=all_approved_paths,
                                     )
-                            except Exception as stream_err:
-                                logger.debug(f"Early table stream deferred to final write: {stream_err}")
+                                    if e_res.get("verified") and e_res.get("status") != "awaiting_approval":
+                                        streamed_rows_added += int(e_res.get("rows_added", 0))
+                                        streamed_rows_updated += int(e_res.get("rows_updated", 0))
+                                        streamed_excel_result = e_res
+                                        await self._step(
+                                            db_session, job, document_id, "excel_writing", "running", pct,
+                                            f"Streamed Page {p_idx + 1} validated table to Excel (+{e_res['rows_added']} rows saved)",
+                                            e_res,
+                                        )
+                                except Exception as stream_err:
+                                    logger.debug(f"Early table stream deferred to final write: {stream_err}")
+                finally:
+                    if fitz_handle is not None:
+                        fitz_handle.close()
+                    if plumber_handle is not None:
+                        try:
+                            plumber_handle.close()
+                        except Exception:
+                            pass
 
                 tables = self.parser.stitch_multipage_tables(tables)
             else:
@@ -404,11 +433,12 @@ class DocumentProcessor:
                 pno = int(img_info.get("page_number", 1))
                 seen_pages_vision.add(pno)
                 img_p = Path(img_info["image_path"])
+                orig_img_p = Path(img_info.get("original_image_path") or img_info["image_path"])
                 cv_res = await asyncio.to_thread(self.diagram_analyzer.analyze_image, str(img_p))
                 page_txt_hint = next((tp["text"] for tp in text_pages if tp.get("page") == pno), "")
 
                 vision_res = await self.vision_service.analyze_page_or_diagram(
-                    img_p, ocr_context=page_txt_hint, page_number=pno
+                    orig_img_p, ocr_context=page_txt_hint, page_number=pno
                 )
                 provider = vision_res.get("provider", "local_cv_ocr")
 
@@ -421,24 +451,25 @@ class DocumentProcessor:
                     cv_res["needs_review"] = cv_res["confidence"] < 0.72 or bool(structured.get("uncertain_fields"))
                     self._merge_vision_structured_findings(structured, pno, tables, vision_signals)
 
-                fname = img_info.get("filename") or img_p.name
+                fname = img_info.get("filename") or orig_img_p.name
                 image_url = f"/outputs/doc_{document_id}/images/{fname}"
 
-                # Dedicated Railway Signal CV + Multimodal Vision analysis (Phase 4 & 5)
+                # Dedicated Railway Signal CV analysis on UNALTERED original RGB image (preserves true HSV colors)
                 if await asyncio.to_thread(
                     RailwaySignalAnalyzer.should_analyze,
                     document.filename,
                     "",
                     page_txt_hint or full_text,
-                    img_p,
+                    orig_img_p,
                 ):
                     sig_records = await RailwaySignalAnalyzer.analyze_image(
-                        image_path=img_p,
+                        image_path=orig_img_p,
                         document_id=document_id,
                         image_filename=document.filename,
                         image_reference=image_url,
                         vision_service=self.vision_service,
                         ocr_hint=page_txt_hint,
+                        skip_redundant_ocr=bool(img_info.get("ocr_already_run") and page_txt_hint.strip()),
                     )
                     for sr in sig_records:
                         detected_railway_signals.append(sr)
@@ -1076,6 +1107,13 @@ class DocumentProcessor:
 
         except Exception as e:
             logger.error(f"Processing failed for doc #{document_id}: {e}", exc_info=True)
+            is_permanent = any(
+                tok in str(e).lower()
+                for tok in ("password", "unsupported", "corrupted", "not found", "cancelled")
+            )
+            if re_raise_transient and not is_permanent:
+                await db_session.rollback()
+                raise
             document.status = "failed"
             document.sync_status = "failed"
             document.sync_error = str(e)

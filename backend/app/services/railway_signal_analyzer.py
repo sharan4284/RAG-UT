@@ -445,11 +445,16 @@ class RailwaySignalAnalyzer:
 
             if illuminated:
                 ordered_lit = sorted(illuminated, key=lambda x: (x["cy"], x["cx"]))
-                seen_cols: List[str] = []
-                for l in ordered_lit:
-                    if l["color"] not in seen_cols:
-                        seen_cols.append(l["color"])
-                visible_color = " + ".join(seen_cols)
+                lit_colors = [l["color"] for l in ordered_lit]
+                yellow_count = sum(1 for c in lit_colors if c == "YELLOW")
+                if yellow_count >= 2 and all(c == "YELLOW" for c in lit_colors):
+                    visible_color = "DOUBLE YELLOW"
+                else:
+                    seen_cols: List[str] = []
+                    for c in lit_colors:
+                        if c not in seen_cols:
+                            seen_cols.append(c)
+                    visible_color = " + ".join(seen_cols)
                 illum_status = "ILLUMINATED"
                 avg_conf = sum(l["confidence"] for l in illuminated) / len(illuminated)
                 active_count = len(illuminated)
@@ -474,7 +479,9 @@ class RailwaySignalAnalyzer:
                 active_count = len(ls)
 
             aspect_count = max(len(ls), active_count)
-            if aspect_count >= 3:
+            if visible_color == "WHITE" and aspect_count >= 2:
+                sig_type = "SHUNT_SIGNAL"
+            elif aspect_count >= 3:
                 sig_type = "MULTI_ASPECT_SIGNAL"
             elif aspect_count == 2:
                 sig_type = "TWO_ASPECT_SIGNAL"
@@ -496,6 +503,40 @@ class RailwaySignalAnalyzer:
                 "cy": round(sum(l["cy"] for l in ls) / len(ls), 1),
             })
         return heads
+
+    @staticmethod
+    def _detect_signal_boards(hsv: np.ndarray, w: int, h: int) -> List[Dict[str, Any]]:
+        """Detects rectangular/diamond railway caution, speed-limit, and whistle boards."""
+        frame_area = float(max(1, w * h))
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        # Yellow caution/speed boards or red/white stop/whistle boards
+        board_mask = (((h_ch >= 14) & (h_ch <= 34) & (s_ch >= 80) & (v_ch >= 110)) |
+                      (((h_ch <= 12) | (h_ch >= 168)) & (s_ch >= 85) & (v_ch >= 100))).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        board_mask = cv2.morphologyEx(board_mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(board_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boards: List[Dict[str, Any]] = []
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < max(450.0, frame_area * 0.005) or area > frame_area * 0.45:
+                continue
+            peri = cv2.arcLength(cnt, True)
+            if peri <= 0:
+                continue
+            approx = cv2.approxPolyDP(cnt, 0.04 * peri, True)
+            if len(approx) in (3, 4):
+                x, y, bw, bh = cv2.boundingRect(approx)
+                aspect = bw / float(max(1, bh))
+                if 0.4 <= aspect <= 3.2:
+                    roi_h = h_ch[y:y + bh, x:x + bw]
+                    med_h = float(np.median(roi_h)) if roi_h.size else 22.0
+                    b_color = "YELLOW" if 14 <= med_h <= 34 else "RED"
+                    boards.append({
+                        "shape": "TRIANGLE_BOARD" if len(approx) == 3 else "RECT_OR_DIAMOND_BOARD",
+                        "color": b_color,
+                        "bbox": [int(x), int(y), int(bw), int(bh)],
+                    })
+        return boards[:6]
 
     @classmethod
     def should_analyze(
@@ -531,9 +572,10 @@ class RailwaySignalAnalyzer:
         image_reference: str,
         vision_service: Optional[VisionService] = None,
         ocr_hint: str = "",
+        skip_redundant_ocr: bool = False,
     ) -> List[Dict[str, Any]]:
         """
-        Runs full CV + OCR + optional Multimodal Vision analysis on one image.
+        Runs full local OpenCV + OCR analysis on one image (zero external AI APIs).
         Always returns >= 1 Phase 5 record with verification_status='REVIEW_REQUIRED'.
         """
         ts = datetime.now(timezone.utc).isoformat()
@@ -564,6 +606,7 @@ class RailwaySignalAnalyzer:
 
         housings = cls._detect_housings(hsv, w_img, h_img)
         circles = cls._detect_candidate_circles(color_bgr, hsv)
+        detected_boards = cls._detect_signal_boards(hsv, w_img, h_img)
 
         inspected_lenses: List[Dict[str, Any]] = []
         for cx, cy, r in circles:
@@ -575,7 +618,6 @@ class RailwaySignalAnalyzer:
             if lens is not None:
                 inspected_lenses.append(lens)
 
-        # Keep lenses with real chromatic color; only retain non-chromatic housing blobs if no colored signal lens was found
         chromatic_lenses = [l for l in inspected_lenses if l["color"] != "UNKNOWN"]
         if chromatic_lenses:
             valid_lenses = chromatic_lenses
@@ -586,15 +628,16 @@ class RailwaySignalAnalyzer:
             ]
         heads = cls._group_into_heads(valid_lenses, housings)
 
-        # OCR pass for mast plate / schematic IDs (strict non-fabrication)
+        # OCR pass for mast plate / board labels (reuse upstream OCR when already performed)
         ocr_text = ocr_hint or ""
-        try:
-            ocr_res = OCRService().extract_text_and_boxes(ocr_bgr)
-            raw_ocr = (ocr_res.get("text") or "").strip()
-            if raw_ocr:
-                ocr_text = f"{raw_ocr}\n{ocr_text}".strip()
-        except Exception as ocr_exc:
-            logger.debug(f"Railway signal OCR pass note: {ocr_exc}")
+        if not skip_redundant_ocr or not ocr_text.strip():
+            try:
+                ocr_res = OCRService().extract_text_and_boxes(ocr_bgr)
+                raw_ocr = (ocr_res.get("text") or "").strip()
+                if raw_ocr:
+                    ocr_text = f"{raw_ocr}\n{ocr_text}".strip()
+            except Exception as ocr_exc:
+                logger.debug(f"Railway signal OCR pass note: {ocr_exc}")
 
         matched_ids: List[str] = []
         for m in SpecializedDomainExtractor.SIGNAL_ID_REGEX.finditer(ocr_text):
@@ -602,21 +645,23 @@ class RailwaySignalAnalyzer:
             if tok and tok not in matched_ids:
                 matched_ids.append(tok)
 
-        # Optional Multimodal AI Vision cross-check
         vision_heads: List[Dict[str, Any]] = []
-        vision_provider = "local_cv"
-        if vision_service and vision_service.is_configured():
-            cv_hint = "; ".join(
-                f"Head#{hd['signal_head_number']}: {hd['visible_light_color']} ({hd['illumination_status']}, pos={hd['light_position']}, aspects={hd['number_of_visible_aspects']})"
-                for hd in heads
-            ) or "No clear illuminated circular lens detected by CV."
-            vis = await vision_service.analyze_railway_signal_image(
-                image_path=image_path,
-                ocr_context=ocr_text,
-                cv_summary=cv_hint,
-            )
-            vision_heads = vis.get("signal_heads") or []
-            vision_provider = vis.get("provider", "local_cv")
+        vision_provider = "local_cv_opencv"
+        if not heads and detected_boards:
+            for b_idx, bd in enumerate(detected_boards, start=1):
+                bx, by, bw, bh = bd["bbox"]
+                heads.append({
+                    "signal_head_number": b_idx,
+                    "signal_type": "SIGNAL_BOARD",
+                    "visible_light_color": bd["color"],
+                    "illumination_status": "REFLECTIVE_BOARD",
+                    "light_position": bd["shape"],
+                    "number_of_visible_aspects": 1,
+                    "confidence_score": 0.72,
+                    "lenses": [{"cx": bx + bw / 2.0, "cy": by + bh / 2.0, "r": max(bw, bh) / 2.0, "color": bd["color"], "illumination": "REFLECTIVE_BOARD"}],
+                    "cx": bx + bw / 2.0,
+                    "cy": by + bh / 2.0,
+                })
 
         records: List[Dict[str, Any]] = []
 

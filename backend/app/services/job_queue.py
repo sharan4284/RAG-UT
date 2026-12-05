@@ -216,11 +216,63 @@ class PersistentWorkerManager:
         except Exception:
             pass
 
+    async def recover_stale_heartbeats(self) -> int:
+        """Recovers jobs whose worker heartbeat went stale (crashed/OOM-killed Render worker)."""
+        settings = get_settings()
+        stale_cutoff = datetime.now() - timedelta(seconds=max(30, int(settings.worker_heartbeat_timeout_sec or 90)))
+        recovered = 0
+        try:
+            async with _db_mod.async_session_factory() as db:
+                stale_jobs = (
+                    await db.execute(
+                        select(ProcessingJob).where(
+                            ProcessingJob.status.in_(["running", "processing"]),
+                            ProcessingJob.worker_id != self.worker_id,
+                            ProcessingJob.heartbeat_at.is_not(None),
+                            ProcessingJob.heartbeat_at < stale_cutoff,
+                        )
+                    )
+                ).scalars().all()
+                now = datetime.now()
+                for job in stale_jobs:
+                    doc = (await db.execute(select(Document).where(Document.id == job.document_id))).scalar_one_or_none()
+                    if (job.attempts or 0) >= (job.max_attempts or 3):
+                        job.status = "failed"
+                        job.current_stage = "failed"
+                        job.error_message = "Worker heartbeat timed out after max retries."
+                        if doc:
+                            doc.status = "failed"
+                    else:
+                        job.status = "retrying"
+                        job.current_stage = "queued_recovered"
+                        job.next_retry_at = now
+                        job.error_message = "Recovered automatically after stale worker heartbeat."
+                        if doc:
+                            doc.status = "queued"
+                        recovered += 1
+                if stale_jobs:
+                    await db.commit()
+        except Exception as exc:
+            logger.debug(f"Stale heartbeat sweep note: {exc}")
+        return recovered
+
     async def _heartbeat_loop(self) -> None:
+        sweep_tick = 0
         while not self._stop_event.is_set():
             try:
                 await asyncio.sleep(10.0)
                 await self._write_heartbeat("running" if self._active_job_id else "idle")
+                if self._active_job_id:
+                    async with _db_mod.async_session_factory() as db:
+                        active = (
+                            await db.execute(select(ProcessingJob).where(ProcessingJob.id == self._active_job_id))
+                        ).scalar_one_or_none()
+                        if active and active.status in ("running", "processing"):
+                            active.heartbeat_at = datetime.now()
+                            await db.commit()
+                sweep_tick += 1
+                if sweep_tick % 3 == 0:
+                    await self.recover_stale_heartbeats()
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -239,6 +291,9 @@ class PersistentWorkerManager:
                     .order_by(ProcessingJob.created_at.asc())
                     .limit(5)
                 )
+                # Use atomic row locking on PostgreSQL so multi-worker Render deployments never double-claim
+                if _db_mod.is_postgres_backend():
+                    stmt = stmt.with_for_update(skip_locked=True)
                 candidates = (await db.execute(stmt)).scalars().all()
                 for job in candidates:
                     if job.next_retry_at and job.next_retry_at.replace(tzinfo=None) > now:
@@ -290,11 +345,7 @@ class PersistentWorkerManager:
 
         try:
             settings = get_settings()
-            vision_service = VisionService(
-                gemini_api_key=settings.gemini_api_key,
-                openai_api_key=settings.openai_api_key,
-                preferred_provider=settings.vision_provider,
-            )
+            vision_service = VisionService(preferred_provider="local_cv_ocr")
             diagram_analyzer = DiagramAnalyzer(preferred_ocr_engine=settings.ocr_engine)
             extractor = InformationExtractor()
             processor = DocumentProcessor(
@@ -313,6 +364,7 @@ class PersistentWorkerManager:
                         operating_mode=job.operating_mode,
                         pdf_password=pwd,
                         target_fields=opts.get("target_fields"),
+                        re_raise_transient=True,
                     )
                     self._jobs_processed += 1
         except Exception as exc:

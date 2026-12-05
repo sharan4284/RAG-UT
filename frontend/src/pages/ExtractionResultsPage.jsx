@@ -63,6 +63,9 @@ export default function ExtractionResultsPage() {
       setStructuredJson(sjson);
       setDiagrams(diags);
       setRailwaySignals(sigRes?.signals || []);
+      if ((sigRes?.signals || []).length > 0 && (tbls || []).length === 0) {
+        setTab('signals');
+      }
       setSignalEdits({});
       setRagContext(ragCtx);
       setRagQueryResult(null);
@@ -519,18 +522,107 @@ export default function ExtractionResultsPage() {
             )}
 
             {tab === 'signals' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 540, overflowY: 'auto' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 620, overflowY: 'auto' }}>
                 {railwaySignals.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                     <div className="alerts alert-warning" style={{ marginBottom: 4 }}>
                       <AlertTriangle size={15} />
                       <span>
-                        <strong>Railway Signal Safety Notice:</strong> Computer-vision signal readings require human verification (<code>REVIEW_REQUIRED</code>) and must not be relied upon for train movement authority.
+                        <strong>Railway Signal Safety Notice:</strong> Local computer-vision signal readings require human verification (<code>REVIEW_REQUIRED</code>) and must not be relied upon for train movement authority.
                       </span>
                     </div>
+
+                    {/* Preserved Original Signal Image with Interactive SVG Lens & Head Bounding Box Overlay */}
+                    {railwaySignals[0]?.image_url && (
+                      <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: '#0F172A' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, color: '#E2E8F0', fontSize: '0.78rem' }}>
+                          <span><strong>Preserved Original Image — Local CV Detection Overlay</strong></span>
+                          <span style={{ fontFamily: 'monospace', color: '#94A3B8' }}>
+                            {railwaySignals[0].image_width || 0}×{railwaySignals[0].image_height || 0}px · {railwaySignals.length} head(s)
+                          </span>
+                        </div>
+                        <div style={{ position: 'relative', width: '100%', maxHeight: 280, display: 'flex', justifyContent: 'center', overflow: 'hidden', borderRadius: 6, background: '#020617' }}>
+                          <div style={{ position: 'relative', display: 'inline-block', maxHeight: 280 }}>
+                            <img
+                              src={railwaySignals[0].image_url}
+                              alt="Railway Signal Detection"
+                              style={{ display: 'block', maxHeight: 280, maxWidth: '100%', width: 'auto', height: 'auto' }}
+                            />
+                            {railwaySignals[0].image_width > 0 && railwaySignals[0].image_height > 0 && (
+                              <svg
+                                viewBox={`0 0 ${railwaySignals[0].image_width} ${railwaySignals[0].image_height}`}
+                                style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
+                              >
+                                {railwaySignals.map((sig) => {
+                                  const strokeCol = sig.visible_light_color?.includes('RED')
+                                    ? '#EF4444'
+                                    : sig.visible_light_color?.includes('GREEN')
+                                      ? '#10B981'
+                                      : sig.visible_light_color?.includes('YELLOW')
+                                        ? '#F59E0B'
+                                        : '#38BDF8';
+                                  return (
+                                    <g key={sig.id}>
+                                      {sig.bbox && (
+                                        <rect
+                                          x={sig.bbox.x}
+                                          y={sig.bbox.y}
+                                          width={sig.bbox.w}
+                                          height={sig.bbox.h}
+                                          fill="none"
+                                          stroke={strokeCol}
+                                          strokeWidth="3"
+                                          strokeDasharray="6 3"
+                                        />
+                                      )}
+                                      {(sig.detected_lenses || []).map((lens, li) => (
+                                        <g key={li}>
+                                          <circle
+                                            cx={lens.cx}
+                                            cy={lens.cy}
+                                            r={Math.max(8, lens.r + 3)}
+                                            fill="none"
+                                            stroke="#FFFFFF"
+                                            strokeWidth="2.5"
+                                          />
+                                          <text
+                                            x={lens.cx + Math.max(10, lens.r + 6)}
+                                            y={Math.max(18, lens.cy + 4)}
+                                            fill="#FFFFFF"
+                                            fontSize="14"
+                                            fontWeight="700"
+                                            fontFamily="monospace"
+                                          >
+                                            {lens.color} ({Math.round((lens.confidence || 0) * 100)}%)
+                                          </text>
+                                        </g>
+                                      ))}
+                                      {(sig.detected_boards || []).map((brd, bi) => (
+                                        <rect
+                                          key={`b-${bi}`}
+                                          x={brd.x}
+                                          y={brd.y}
+                                          width={brd.w}
+                                          height={brd.h}
+                                          fill="none"
+                                          stroke="#FACC15"
+                                          strokeWidth="3"
+                                        />
+                                      ))}
+                                    </g>
+                                  );
+                                })}
+                              </svg>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {railwaySignals.map((sig) => {
                       const sed = signalEdits[sig.id] || {};
                       const colorVal = (sed.visible_light_color ?? sig.visible_light_color ?? 'UNKNOWN').toUpperCase();
+                      const confPct = Math.round((sig.confidence_score || 0) * 100);
                       const colorBadgeCls = colorVal.includes('RED')
                         ? 'badge-danger'
                         : colorVal.includes('GREEN')
@@ -539,8 +631,8 @@ export default function ExtractionResultsPage() {
                             ? 'badge-warning'
                             : 'badge-neutral';
                       return (
-                        <div key={sig.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'rgba(255,255,255,0.75)' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                        <div key={sig.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'rgba(255,255,255,0.85)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               <strong>Head #{sig.signal_head_number || 1}</strong>
                               <span className={`badge ${colorBadgeCls}`}>{colorVal}</span>
@@ -551,10 +643,28 @@ export default function ExtractionResultsPage() {
                                 {sig.verification_status}
                               </span>
                             </div>
-                            <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                              {sig.signal_type} · {sig.number_of_visible_aspects ?? 0} aspect(s) · {Math.round((sig.confidence_score || 0) * 100)}% confidence
+                            <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>
+                              {sig.signal_type} · {sig.number_of_visible_aspects ?? 0} aspect(s) · {confPct}% conf
                             </span>
                           </div>
+
+                          {/* Visual Confidence Meter */}
+                          <div style={{ marginBottom: 10 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: 3 }}>
+                              <span>Local CV Confidence</span>
+                              <strong>{confPct}% {confPct < 75 ? '— Low confidence: inspect closely' : '— High confidence (still requires operator sign-off)'}</strong>
+                            </div>
+                            <div className="progress-track" style={{ height: 6 }}>
+                              <div
+                                className="progress-fill"
+                                style={{
+                                  width: `${confPct}%`,
+                                  background: confPct >= 80 ? 'var(--success)' : confPct >= 60 ? 'var(--warning)' : 'var(--danger)',
+                                }}
+                              />
+                            </div>
+                          </div>
+
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8, marginBottom: 10 }}>
                             <div>
                               <label className="field-label" style={{ fontSize: '0.7rem' }}>Signal ID</label>
@@ -597,7 +707,7 @@ export default function ExtractionResultsPage() {
                           </div>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                             <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                              {sig.extracted_text ? `Text: ${sig.extracted_text.slice(0, 120)}` : 'No mast text detected'}
+                              {sig.extracted_text ? `Text: ${sig.extracted_text.slice(0, 120)}` : `${(sig.detected_boards || []).length} board(s) · No mast text detected`}
                             </span>
                             <div style={{ display: 'flex', gap: 6 }}>
                               <button
@@ -605,7 +715,7 @@ export default function ExtractionResultsPage() {
                                 onClick={async () => {
                                   try {
                                     await verifyRailwaySignal(sig.id, { ...sed, verification_status: 'VERIFIED' });
-                                    setBanner({ type: 'success', text: `Signal Head #${sig.signal_head_number || 1} verified by operator.` });
+                                    setBanner({ type: 'success', text: `Signal Head #${sig.signal_head_number || 1} verified by operator and synced to Excel.` });
                                     await loadAll(selectedId);
                                   } catch (err) {
                                     setBanner({ type: 'danger', text: formatApiError(err) });

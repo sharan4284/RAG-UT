@@ -151,9 +151,12 @@ class OCRService:
         if deskew:
             work = self._deskew(work)
 
-        # Mild edge-preserving noise suppression + CLAHE contrast normalization
+        # Apply bilateral denoising selectively only when local variance indicates scan noise
         try:
-            work = cv2.bilateralFilter(work, d=5, sigmaColor=25, sigmaSpace=25)
+            gray_check = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY) if len(work.shape) == 3 else work
+            contrast_std = float(np.std(gray_check))
+            if contrast_std < 52.0:
+                work = cv2.bilateralFilter(work, d=5, sigmaColor=25, sigmaSpace=25)
         except Exception:
             pass
 

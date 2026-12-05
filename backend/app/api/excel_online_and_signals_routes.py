@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -288,7 +288,37 @@ async def get_excel_online_auth_url(request: Request, response: Response):
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+def _oauth_callback_html(success: bool, frontend_base: str, error_msg: str = "") -> HTMLResponse:
+    import html as _html
+    safe_err = _html.escape(error_msg or "")
+    fallback_url = (
+        f"{frontend_base}/excel?online_connected=1"
+        if success
+        else f"{frontend_base}/excel?online_error={quote(error_msg[:220])}"
+    )
+    payload = json.dumps(
+        {"type": "OAUTH_AUTH_SUCCESS", "provider": "microsoft_excel_online"}
+        if success
+        else {"type": "OAUTH_AUTH_ERROR", "provider": "microsoft_excel_online", "error": error_msg[:220]}
+    )
+    body = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Microsoft Excel Online OAuth</title></head>
+<body style="font-family:Inter,system-ui,sans-serif;padding:32px;color:#0F172A;background:#F8FAFC;">
+  <p>{"Microsoft Excel Online connected. Closing window..." if success else f"Authentication failed: {safe_err}"}</p>
+  <script>
+    if (window.opener) {{
+      window.opener.postMessage({payload}, '*');
+      window.close();
+    }} else {{
+      window.location.href = {json.dumps(fallback_url)};
+    }}
+  </script>
+</body></html>"""
+    return HTMLResponse(content=body, status_code=200)
+
+
 @online_signals_router.get("/excel/online/callback")
+@online_signals_router.get("/excel/online/callback/")
 async def excel_online_oauth_callback(
     request: Request,
     response: Response,
@@ -301,19 +331,17 @@ async def excel_online_oauth_callback(
     settings = get_settings()
     frontend_base = (settings.frontend_url or "http://localhost:5173").rstrip("/")
     if error:
-        msg = quote(error_description or error)
-        return RedirectResponse(url=f"{frontend_base}/excel?online_error={msg}", status_code=302)
+        return _oauth_callback_html(False, frontend_base, error_description or error)
     if not code or not state:
-        return RedirectResponse(url=f"{frontend_base}/excel?online_error=Missing+OAuth+authorization+code", status_code=302)
+        return _oauth_callback_html(False, frontend_base, "Missing OAuth authorization code")
 
     sid = get_session_id(request, response)
     svc = ExcelOnlineService()
     try:
         await svc.exchange_code_for_tokens(db=db, code=code, state=state, fallback_session_id=sid)
-        return RedirectResponse(url=f"{frontend_base}/excel?online_connected=1", status_code=302)
+        return _oauth_callback_html(True, frontend_base)
     except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError, Exception) as exc:
-        msg = quote(str(exc)[:220])
-        return RedirectResponse(url=f"{frontend_base}/excel?online_error={msg}", status_code=302)
+        return _oauth_callback_html(False, frontend_base, str(exc))
 
 
 @online_signals_router.post("/excel/online/disconnect")
@@ -424,6 +452,25 @@ async def list_online_worksheets(
     try:
         sheets = await svc.list_worksheets(db, conn, item_id=item_id)
         return {"worksheets": sheets}
+    except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except ExcelOnlineAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@online_signals_router.get("/excel/online/worksheets/{worksheet_name}/headers")
+async def discover_online_worksheet_headers(
+    worksheet_name: str,
+    request: Request,
+    response: Response,
+    item_id: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    sid = get_session_id(request, response)
+    conn = await _require_online_conn(db, sid)
+    svc = ExcelOnlineService()
+    try:
+        return await svc.discover_worksheet_headers(db, conn, worksheet_name=worksheet_name, item_id=item_id)
     except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError) as exc:
         raise HTTPException(status_code=401, detail=str(exc))
     except ExcelOnlineAPIError as exc:

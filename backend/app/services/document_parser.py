@@ -112,10 +112,12 @@ class MultiFormatDocumentParser:
         images_dir: Path,
         page_index: int,
         password: Optional[str] = None,
+        fitz_doc: Optional[Any] = None,
+        plumber_pdf: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Parses ONE PDF page incrementally (designed to be called via asyncio.to_thread
-        inside large multi-page pipelines so the event loop stays 100% responsive!).
+        Parses ONE PDF page incrementally. Accepts pre-opened fitz/pdfplumber handles so
+        multi-page documents open the PDF once instead of twice per page.
         """
         images_dir.mkdir(parents=True, exist_ok=True)
         page_no = page_index + 1
@@ -124,46 +126,55 @@ class MultiFormatDocumentParser:
 
         # 1. pdfplumber table extraction (bordered first, then validated text-aligned fallback)
         if HAS_PDFPLUMBER:
+            own_plumber = None
             try:
-                with pdfplumber.open(str(file_path), password=password or "") as plumber_pdf:
-                    if page_index < len(plumber_pdf.pages):
-                        p_page = plumber_pdf.pages[page_index]
-                        bordered = p_page.extract_tables() or []
-                        for ext_tab in bordered:
+                active_plumber = plumber_pdf
+                if active_plumber is None:
+                    own_plumber = pdfplumber.open(str(file_path), password=password or "")
+                    active_plumber = own_plumber
+                if page_index < len(active_plumber.pages):
+                    p_page = active_plumber.pages[page_index]
+                    bordered = p_page.extract_tables() or []
+                    for ext_tab in bordered:
+                        cleaned = self._clean_table_matrix(ext_tab)
+                        if cleaned and not self._looks_like_kv_box(cleaned):
+                            headers, rows = cleaned
+                            page_tables.append({
+                                "page": page_no,
+                                "headers": headers,
+                                "rows": rows,
+                                "extraction_method": "pdfplumber_lines",
+                                "confidence": 0.95,
+                            })
+
+                    if not page_tables:
+                        text_tabs = p_page.extract_tables({
+                            "vertical_strategy": "text",
+                            "horizontal_strategy": "text",
+                            "snap_y_tolerance": 4,
+                            "intersection_x_tolerance": 5,
+                        }) or []
+                        for ext_tab in text_tabs:
                             cleaned = self._clean_table_matrix(ext_tab)
-                            if cleaned and not self._looks_like_kv_box(cleaned):
+                            if cleaned and self._is_valid_borderless_table(cleaned):
                                 headers, rows = cleaned
                                 page_tables.append({
                                     "page": page_no,
                                     "headers": headers,
                                     "rows": rows,
-                                    "extraction_method": "pdfplumber_lines",
-                                    "confidence": 0.95,
+                                    "extraction_method": "pdfplumber_text",
+                                    "confidence": 0.89,
                                 })
-
-                        # Text/whitespace aligned table fallback for unseen borderless statements/reports
-                        if not page_tables:
-                            text_tabs = p_page.extract_tables({
-                                "vertical_strategy": "text",
-                                "horizontal_strategy": "text",
-                                "snap_y_tolerance": 4,
-                                "intersection_x_tolerance": 5,
-                            }) or []
-                            for ext_tab in text_tabs:
-                                cleaned = self._clean_table_matrix(ext_tab)
-                                if cleaned and self._is_valid_borderless_table(cleaned):
-                                    headers, rows = cleaned
-                                    page_tables.append({
-                                        "page": page_no,
-                                        "headers": headers,
-                                        "rows": rows,
-                                        "extraction_method": "pdfplumber_text",
-                                        "confidence": 0.89,
-                                    })
             except Exception as e:
                 logger.debug(f"pdfplumber page {page_no} note: {e}")
+            finally:
+                if own_plumber is not None:
+                    try:
+                        own_plumber.close()
+                    except Exception:
+                        pass
 
-        # 2. PyMuPDF digital text, rendering, OCR fallback & diagram extraction
+        # 2. PyMuPDF digital text, adaptive-DPI rendering, OCR fallback & diagram extraction
         raw_text = ""
         is_scanned = False
         ocr_engine_used = "native_pdf"
@@ -171,112 +182,114 @@ class MultiFormatDocumentParser:
         preview_path = images_dir / f"page_{page_no}.png"
 
         if HAS_PYMUPDF:
-            doc_pdf = fitz.open(str(file_path))
-            if doc_pdf.is_encrypted and not doc_pdf.authenticate(password or ""):
-                doc_pdf.close()
-                raise PDFPasswordRequiredError("PDF is password-protected.")
-            page = doc_pdf[page_index]
-            raw_text = (page.get_text("text") or "").strip()
+            own_fitz = None
+            doc_pdf = fitz_doc
+            if doc_pdf is None:
+                own_fitz = fitz.open(str(file_path))
+                if own_fitz.is_encrypted and not own_fitz.authenticate(password or ""):
+                    own_fitz.close()
+                    raise PDFPasswordRequiredError("PDF is password-protected.")
+                doc_pdf = own_fitz
+            try:
+                page = doc_pdf[page_index]
+                raw_text = (page.get_text("text") or "").strip()
+                is_scanned = len(raw_text) < 40
 
-            # Render crisp 140-DPI page preview for faster OCR & thumbnail generation
-            pix = page.get_pixmap(dpi=140)
-            pix.save(str(preview_path))
-            pix = None
+                # Adaptive DPI: fast 105-DPI thumbnail for clean digital pages; crisp 150-DPI when OCR is required
+                render_dpi = 150 if is_scanned else 105
+                pix = page.get_pixmap(dpi=render_dpi)
+                pix.save(str(preview_path))
+                pix = None
 
-            # Fallback PyMuPDF table detection if pdfplumber found nothing
-            if not page_tables:
-                try:
-                    tabs = page.find_tables()
-                    if tabs and tabs.tables:
-                        for tab in tabs.tables:
-                            cleaned = self._clean_table_matrix(tab.extract())
-                            if cleaned and not self._looks_like_kv_box(cleaned):
-                                headers, rows = cleaned
+                if not page_tables:
+                    try:
+                        tabs = page.find_tables()
+                        if tabs and tabs.tables:
+                            for tab in tabs.tables:
+                                cleaned = self._clean_table_matrix(tab.extract())
+                                if cleaned and not self._looks_like_kv_box(cleaned):
+                                    headers, rows = cleaned
+                                    page_tables.append({
+                                        "page": page_no,
+                                        "headers": headers,
+                                        "rows": rows,
+                                        "extraction_method": "pymupdf",
+                                        "confidence": 0.91,
+                                    })
+                    except Exception:
+                        pass
+
+                final_text = raw_text
+                if is_scanned:
+                    ocr_res = self.ocr.extract_text_and_boxes(preview_path, preprocess=True, deskew=True)
+                    if ocr_res.get("text"):
+                        final_text = ocr_res["text"]
+                        ocr_engine_used = ocr_res.get("engine", "ocr")
+                        ocr_boxes = ocr_res.get("boxes", [])
+                        if not page_tables and ocr_boxes:
+                            rebuilt = self.ocr.reconstruct_table_from_boxes(ocr_boxes)
+                            if rebuilt:
                                 page_tables.append({
                                     "page": page_no,
-                                    "headers": headers,
-                                    "rows": rows,
-                                    "extraction_method": "pymupdf",
-                                    "confidence": 0.91,
+                                    "headers": rebuilt["headers"],
+                                    "rows": rebuilt["rows"],
+                                    "extraction_method": f"ocr_{ocr_engine_used}",
+                                    "confidence": 0.85,
                                 })
-                except Exception:
-                    pass
-
-            # Scanned page OCR
-            is_scanned = len(raw_text) < 40
-            final_text = raw_text
-            if is_scanned:
-                ocr_res = self.ocr.extract_text_and_boxes(preview_path, preprocess=True, deskew=True)
-                if ocr_res.get("text"):
-                    final_text = ocr_res["text"]
-                    ocr_engine_used = ocr_res.get("engine", "ocr")
-                    ocr_boxes = ocr_res.get("boxes", [])
-                    if not page_tables and ocr_boxes:
-                        rebuilt = self.ocr.reconstruct_table_from_boxes(ocr_boxes)
-                        if rebuilt:
+                else:
+                    if not page_tables:
+                        words = page.get_text("words") or []
+                        ws_table = self._reconstruct_table_from_pdf_words(words)
+                        if ws_table:
                             page_tables.append({
                                 "page": page_no,
-                                "headers": rebuilt["headers"],
-                                "rows": rebuilt["rows"],
-                                "extraction_method": f"ocr_{ocr_engine_used}",
-                                "confidence": 0.85,
+                                "headers": ws_table["headers"],
+                                "rows": ws_table["rows"],
+                                "extraction_method": "pymupdf_layout_grid",
+                                "confidence": 0.88,
                             })
-            else:
-                # Hybrid whitespace table recovery from PyMuPDF words if line-tables still empty
-                if not page_tables:
-                    words = page.get_text("words") or []
-                    ws_table = self._reconstruct_table_from_pdf_words(words)
-                    if ws_table:
-                        page_tables.append({
-                            "page": page_no,
-                            "headers": ws_table["headers"],
-                            "rows": ws_table["rows"],
-                            "extraction_method": "pymupdf_layout_grid",
-                            "confidence": 0.88,
-                        })
 
-            # Extract raster embedded diagrams on page
-            raster_cnt = 0
-            for img_idx, img_info in enumerate(page.get_images(full=True)):
-                try:
-                    xref = img_info[0]
-                    base_img = doc_pdf.extract_image(xref)
-                    w_img, h_img = base_img.get("width", 0), base_img.get("height", 0)
-                    if w_img < 45 or h_img < 45:
-                        continue
-                    # Skip full-page scan background image if page text was already OCR'd and no diagram cue,
-                    # UNLESS it contains graphic regions (analyzed by DiagramAnalyzer cleanly)
-                    img_ext = base_img.get("ext", "png")
-                    img_file = images_dir / f"diagram_p{page_no}_{img_idx + 1}.{img_ext}"
-                    img_file.write_bytes(base_img["image"])
-                    raster_cnt += 1
-                    page_images.append({
-                        "page_number": page_no,
-                        "image_path": str(img_file),
-                        "filename": img_file.name,
-                        "index": img_idx + 1,
-                    })
-                except Exception:
-                    pass
-
-            # Vector drawing diagram detection (CAD/signalling/flowcharts drawn via paths)
-            if raster_cnt == 0:
-                try:
-                    drawings = page.get_drawings() or []
-                    non_trivial = [d for d in drawings if len(d.get("items", [])) >= 1]
-                    if (is_scanned and len(ocr_boxes) >= 3) or (len(non_trivial) >= 16 and not page_tables):
-                        diag_copy = images_dir / f"diagram_p{page_no}_vector.png"
-                        diag_copy.write_bytes(preview_path.read_bytes())
+                raster_cnt = 0
+                for img_idx, img_info in enumerate(page.get_images(full=True)):
+                    try:
+                        xref = img_info[0]
+                        base_img = doc_pdf.extract_image(xref)
+                        w_img, h_img = base_img.get("width", 0), base_img.get("height", 0)
+                        if w_img < 45 or h_img < 45:
+                            continue
+                        img_ext = base_img.get("ext", "png")
+                        img_file = images_dir / f"diagram_p{page_no}_{img_idx + 1}.{img_ext}"
+                        img_file.write_bytes(base_img["image"])
+                        raster_cnt += 1
                         page_images.append({
                             "page_number": page_no,
-                            "image_path": str(diag_copy),
-                            "filename": diag_copy.name,
-                            "index": 1,
+                            "image_path": str(img_file),
+                            "original_image_path": str(img_file),
+                            "filename": img_file.name,
+                            "index": img_idx + 1,
                         })
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
-            doc_pdf.close()
+                if raster_cnt == 0:
+                    try:
+                        drawings = page.get_drawings() or []
+                        non_trivial = [d for d in drawings if len(d.get("items", [])) >= 1]
+                        if (is_scanned and len(ocr_boxes) >= 3) or (len(non_trivial) >= 16 and not page_tables):
+                            diag_copy = images_dir / f"diagram_p{page_no}_vector.png"
+                            diag_copy.write_bytes(preview_path.read_bytes())
+                            page_images.append({
+                                "page_number": page_no,
+                                "image_path": str(diag_copy),
+                                "original_image_path": str(diag_copy),
+                                "filename": diag_copy.name,
+                                "index": 1,
+                            })
+                    except Exception:
+                        pass
+            finally:
+                if own_fitz is not None:
+                    own_fitz.close()
         else:
             final_text = ""
 
@@ -351,11 +364,38 @@ class MultiFormatDocumentParser:
             meta = self.inspect_pdf_metadata(file_path, password=password)
             pcount = meta["page_count"]
             text_pages, tables, images = [], [], []
-            for p_idx in range(pcount):
-                res = self.parse_pdf_page(file_path, images_dir, p_idx, password=password)
-                text_pages.append(res["text_page"])
-                tables.extend(res["tables"])
-                images.extend(res["extracted_images"])
+            fitz_handle = None
+            plumber_handle = None
+            try:
+                if HAS_PYMUPDF:
+                    fitz_handle = fitz.open(str(file_path))
+                    if fitz_handle.is_encrypted and not fitz_handle.authenticate(password or ""):
+                        raise PDFPasswordRequiredError("PDF is password-protected.")
+                if HAS_PDFPLUMBER:
+                    try:
+                        plumber_handle = pdfplumber.open(str(file_path), password=password or "")
+                    except Exception:
+                        plumber_handle = None
+                for p_idx in range(pcount):
+                    res = self.parse_pdf_page(
+                        file_path,
+                        images_dir,
+                        p_idx,
+                        password=password,
+                        fitz_doc=fitz_handle,
+                        plumber_pdf=plumber_handle,
+                    )
+                    text_pages.append(res["text_page"])
+                    tables.extend(res["tables"])
+                    images.extend(res["extracted_images"])
+            finally:
+                if fitz_handle is not None:
+                    fitz_handle.close()
+                if plumber_handle is not None:
+                    try:
+                        plumber_handle.close()
+                    except Exception:
+                        pass
             tables = self.stitch_multipage_tables(tables)
             return {
                 "page_count": pcount,
@@ -868,8 +908,10 @@ class MultiFormatDocumentParser:
             extracted_images.append({
                 "page_number": page_no,
                 "image_path": str(diag_path),
-                "filename": diag_path.name,
+                "original_image_path": str(preview_path),
+                "filename": preview_path.name,
                 "index": 1,
+                "ocr_already_run": True,
             })
 
         return {

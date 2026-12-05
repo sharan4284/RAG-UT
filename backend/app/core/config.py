@@ -26,24 +26,22 @@ class Settings(BaseSettings):
     chroma_dir: str = str(BACKEND_DIR / "chroma_db")
     database_url: str = f"sqlite+aiosqlite:///{(BACKEND_DIR / 'app.db').as_posix()}"
 
-    gemini_api_key: str = ""
-    openai_api_key: str = ""
-    vision_provider: str = "auto"
+    vision_provider: str = "local_cv_ocr"
     ocr_engine: str = "auto"
     embedding_model: str = "all-MiniLM-L6-v2"
     excel_agent_url: str = ""
     default_operating_mode: str = "auto"
 
     max_upload_size: int = 104_857_600
-    app_title: str = "Document-to-Excel Intelligence & Automation"
-    app_description: str = "Automated PDF & Image OCR, table & signal extraction directly into Microsoft Excel."
-    app_version: str = "4.0.0"
+    app_title: str = "RAG UT — Document, Railway Signal & Excel Automation"
+    app_description: str = "Local open-source RAG extraction, railway signal recognition, and automatic Microsoft Excel automation."
+    app_version: str = "5.0.0"
 
     # Security, CORS & Multi-User Production Settings
     secret_key: str = os.environ.get("EXCELFLOW_SECRET_KEY", "")
     allowed_origins: str = os.environ.get("ALLOWED_ORIGINS", "")
     allowed_origin_regex: str = os.environ.get(
-        "ALLOWED_ORIGIN_REGEX", r"^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$"
+        "ALLOWED_ORIGIN_REGEX", r"^https://[a-zA-Z0-9-]+\.(vercel\.app|run\.app|tmp\.now)$"
     )
     public_api_url: str = os.environ.get("PUBLIC_API_URL", "")
     access_token_exp_minutes: int = 120
@@ -51,11 +49,19 @@ class Settings(BaseSettings):
     rate_limit_auth_per_min: int = 40
     rate_limit_upload_per_min: int = 60
 
+    # PostgreSQL Connection Pooling
+    db_pool_size: int = int(os.environ.get("DB_POOL_SIZE", "8"))
+    db_max_overflow: int = int(os.environ.get("DB_MAX_OVERFLOW", "12"))
+    db_pool_timeout: int = int(os.environ.get("DB_POOL_TIMEOUT", "30"))
+    db_pool_recycle: int = int(os.environ.get("DB_POOL_RECYCLE", "1800"))
+
     # Persistent Background Queue / Worker & Optional Redis Broker
     redis_url: str = os.environ.get("REDIS_URL", "")
-    worker_poll_interval_sec: float = float(os.environ.get("WORKER_POLL_INTERVAL_SEC", "1.5"))
+    worker_concurrency: int = int(os.environ.get("WORKER_CONCURRENCY", "1"))
+    worker_poll_interval_sec: float = float(os.environ.get("WORKER_POLL_INTERVAL_SEC", "1.2"))
+    worker_heartbeat_timeout_sec: int = int(os.environ.get("WORKER_HEARTBEAT_TIMEOUT_SEC", "90"))
 
-    # Optional Microsoft Graph API (Excel Online / OneDrive OAuth 2.0)
+    # Microsoft Graph API (Excel Online / OneDrive / SharePoint OAuth 2.0)
     microsoft_client_id: str = os.environ.get("MICROSOFT_CLIENT_ID", "")
     microsoft_client_secret: str = os.environ.get("MICROSOFT_CLIENT_SECRET", "")
     microsoft_tenant_id: str = os.environ.get("MICROSOFT_TENANT_ID", "common")

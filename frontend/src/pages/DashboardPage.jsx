@@ -94,7 +94,7 @@ export default function DashboardPage() {
       {/* Microsoft Excel Connection Card */}
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
-          <div>
+          <div style={{ minWidth: 0, flex: '1 1 260px', maxWidth: '100%' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <FileSpreadsheet size={18} color="var(--primary)" />
               <span style={{ fontWeight: 600, fontSize: '0.98rem' }}>Microsoft Excel Connection</span>
@@ -114,7 +114,7 @@ export default function DashboardPage() {
               <span>Last Saved: <strong style={{ color: 'var(--text-primary)' }}>{data?.last_saved_at ? new Date(data.last_saved_at).toLocaleString() : 'Never saved yet'}</strong></span>
             </div>
             {data?.workbook_path && (
-              <div style={{ marginTop: 4, fontSize: '0.76rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>
+              <div style={{ marginTop: 4, fontSize: '0.76rem', color: 'var(--text-muted)', fontFamily: 'monospace', overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
                 {data.workbook_path}
               </div>
             )}

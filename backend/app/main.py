@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import get_settings
-from app.core.database import create_tables, ensure_db_connected
+from app.core.database import create_tables, ensure_db_connected, get_db_pool_stats
 from app.api.routes import router as api_router
 from app.api.cloud_agent_routes import cloud_router
 from app.api.excel_online_and_signals_routes import online_signals_router
@@ -136,6 +136,7 @@ async def readiness_check(response: Response):
         "ready": ready,
         "status": "ready" if ready else "degraded",
         "database": "CONNECTED" if db_ok else "ERROR",
+        "database_pool": get_db_pool_stats(),
         "rag_engine": rag.get("status"),
         "worker": worker_info,
         "version": settings.app_version,

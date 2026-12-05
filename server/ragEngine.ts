@@ -1,0 +1,631 @@
+import crypto from 'node:crypto';
+import type {
+  DocumentPage,
+  ExtractedDataRecord,
+  ExtractedTableRecord,
+  RagChunkRecord,
+  RailwaySignalRecord,
+} from './store.ts';
+
+export const EMBEDDING_DIM = 384;
+export const EMBEDDING_MODEL_NAME = 'local-hash-ngram-minilm-384d';
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were',
+  'have', 'has', 'had', 'not', 'but', 'into', 'onto', 'upon', 'page', 'table',
+]);
+
+export function tokenizeText(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._/-]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+}
+
+function fnv1aHash(str: string, seed = 2166136261): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+/**
+ * Deterministic 384-d signed dense feature embedding combining word unigrams,
+ * word bigrams, and character trigrams (L2-normalized). Zero external APIs.
+ */
+export function embedText384(text: string): number[] {
+  const vec = new Float32Array(EMBEDDING_DIM);
+  const tokens = tokenizeText(text);
+  if (tokens.length === 0) return Array.from(vec);
+
+  const addFeature = (feat: string, weight: number) => {
+    const h1 = fnv1aHash(feat, 2166136261);
+    const h2 = fnv1aHash(feat, 374761393);
+    const idx = h1 % EMBEDDING_DIM;
+    const sign = (h2 & 1) === 0 ? 1 : -1;
+    vec[idx] += sign * weight;
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    addFeature(`w:${tok}`, 1.0);
+    if (i + 1 < tokens.length) {
+      addFeature(`b:${tok}_${tokens[i + 1]}`, 0.75);
+    }
+    if (tok.length >= 4) {
+      const padded = `^${tok}$`;
+      for (let j = 0; j <= padded.length - 3; j++) {
+        addFeature(`c:${padded.slice(j, j + 3)}`, 0.28);
+      }
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < EMBEDDING_DIM; i++) normSq += vec[i] * vec[i];
+  const norm = Math.sqrt(normSq) || 1;
+  const out = new Array<number>(EMBEDDING_DIM);
+  for (let i = 0; i < EMBEDDING_DIM; i++) {
+    out[i] = Number((vec[i] / norm).toFixed(5));
+  }
+  return out;
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  let dot = 0;
+  for (let i = 0; i < len; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+export function classifyDocumentDomain(
+  filename: string,
+  fullText: string,
+  signalsCount: number
+): string {
+  const hay = `${filename} ${fullText}`.toLowerCase();
+  if (
+    signalsCount > 0 ||
+    /\b(railway|signal|aspect|interlocking|track circuit|shunt|axle counter|colour light|double yellow|station master)\b/.test(hay)
+  ) {
+    return 'railway_signalling';
+  }
+  if (/\b(account number|opening balance|closing balance|debit|credit|statement period|iban|ifsc)\b/.test(hay)) {
+    return 'banking_statement';
+  }
+  if (/\b(invoice|bill to|subtotal|tax|total due|purchase order|qty|unit price)\b/.test(hay)) {
+    return 'financial_invoice';
+  }
+  if (/\b(voltage|frequency|tolerance|specification|impedance|schematic|relay|watt|ampere|khz|mhz)\b/.test(hay)) {
+    return 'engineering_spec';
+  }
+  return 'general_technical';
+}
+
+export function buildStructureAwareChunks(params: {
+  documentId: number;
+  sessionId: string;
+  filename: string;
+  pages: DocumentPage[];
+  tables: ExtractedTableRecord[];
+  signals: RailwaySignalRecord[];
+}): RagChunkRecord[] {
+  const { documentId, sessionId, filename, pages, tables, signals } = params;
+  const chunks: RagChunkRecord[] = [];
+  let chunkIdx = 0;
+
+  // 1. Section-aware text chunks per page (max ~180 words per chunk with 25-word overlap)
+  for (const page of pages) {
+    const rawLines = (page.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (rawLines.length === 0) continue;
+
+    let currentHeading = `Page ${page.page} — ${filename}`;
+    let buffer: string[] = [];
+    let wordCount = 0;
+
+    const flush = () => {
+      if (buffer.length === 0) return;
+      const content = buffer.join('\n');
+      const vectorId = `doc${documentId}_c${chunkIdx}_${crypto.createHash('sha1').update(content).digest('hex').slice(0, 6)}`;
+      chunks.push({
+        vector_id: vectorId,
+        document_id: documentId,
+        session_id: sessionId,
+        chunk_index: chunkIdx++,
+        chunk_type: 'section',
+        page_number: page.page,
+        section_heading: currentHeading,
+        table_title: '',
+        source_ref: `${filename} · Page ${page.page}`,
+        content,
+        token_count: content.split(/\s+/).length,
+        embedding_dim: EMBEDDING_DIM,
+        embedding: embedText384(`${currentHeading} ${content}`),
+      });
+      // Keep last 2 lines for semantic continuity
+      buffer = buffer.slice(-2);
+      wordCount = buffer.join(' ').split(/\s+/).filter(Boolean).length;
+    };
+
+    for (const line of rawLines) {
+      const isHeading =
+        line.length < 75 &&
+        !line.endsWith('.') &&
+        (/^(section|\d+\.|[A-Z][A-Z0-9\s/-]{3,})$/.test(line) || line.endsWith(':'));
+      if (isHeading && wordCount > 30) {
+        flush();
+        currentHeading = line.replace(/:$/, '');
+        buffer = [line];
+        wordCount = line.split(/\s+/).length;
+        continue;
+      }
+      buffer.push(line);
+      wordCount += line.split(/\s+/).length;
+      if (wordCount >= 160) {
+        flush();
+      }
+    }
+    flush();
+  }
+
+  // 2. Row-bound table chunks (never split a row, always repeat headers)
+  for (const tbl of tables) {
+    const headerLine = tbl.headers.join(' | ');
+    const rowsPerChunk = 12;
+    for (let start = 0; start < Math.max(1, tbl.rows.length); start += rowsPerChunk) {
+      const slice = tbl.rows.slice(start, start + rowsPerChunk);
+      const body = slice.map((r) => r.join(' | ')).join('\n');
+      const content = `Table: ${tbl.title}\nHeaders: ${headerLine}\n${body}`;
+      const vectorId = `doc${documentId}_t${tbl.table_index}_${start}`;
+      chunks.push({
+        vector_id: vectorId,
+        document_id: documentId,
+        session_id: sessionId,
+        chunk_index: chunkIdx++,
+        chunk_type: 'table',
+        page_number: tbl.page_number,
+        section_heading: tbl.title,
+        table_title: tbl.title,
+        source_ref: `${filename} · Page ${tbl.page_number} · ${tbl.title} (rows ${start + 1}-${start + slice.length})`,
+        content,
+        token_count: content.split(/\s+/).length,
+        embedding_dim: EMBEDDING_DIM,
+        embedding: embedText384(content),
+      });
+    }
+  }
+
+  // 3. Railway Signal CV chunks
+  for (const sig of signals) {
+    const content = [
+      `Railway Signal Head #${sig.signal_head_number}`,
+      `Signal ID: ${sig.signal_id || 'UNREAD'}`,
+      `Type: ${sig.signal_type}`,
+      `Visible Light Color: ${sig.visible_light_color}`,
+      `Illumination Status: ${sig.illumination_status}`,
+      `Light Position: ${sig.light_position}`,
+      `Visible Aspects: ${sig.number_of_visible_aspects}`,
+      `Confidence: ${Math.round(sig.confidence_score * 100)}%`,
+      `Verification Status: ${sig.verification_status}`,
+      sig.extracted_text ? `Label Text: ${sig.extracted_text}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    chunks.push({
+      vector_id: `doc${documentId}_sig${sig.signal_head_number}`,
+      document_id: documentId,
+      session_id: sessionId,
+      chunk_index: chunkIdx++,
+      chunk_type: 'signal',
+      page_number: 1,
+      section_heading: `Railway Signal Head #${sig.signal_head_number}`,
+      table_title: 'Railway Signal Vision',
+      source_ref: `${filename} · Signal Head #${sig.signal_head_number}`,
+      content,
+      token_count: content.split(/\s+/).length,
+      embedding_dim: EMBEDDING_DIM,
+      embedding: embedText384(content),
+    });
+  }
+
+  return chunks;
+}
+
+export interface HybridRetrievalHit {
+  vector_id: string;
+  document_id: number;
+  chunk_type: string;
+  page_number: number;
+  source_ref: string;
+  content: string;
+  cosine_score: number;
+  bm25_score: number;
+  rrf_score: number;
+}
+
+export interface HybridQueryResponse {
+  query: string;
+  retrieval_strategy: 'hybrid_bm25_cosine_rrf_local';
+  analysis_provider: 'local_grounded_extractive_rag';
+  retrieved_count: number;
+  latency_ms: number;
+  grounded_answer: string;
+  results: HybridRetrievalHit[];
+}
+
+interface CachedBm25Index {
+  signature: string;
+  docFreqs: Map<string, number>;
+  termFreqs: Map<string, number>[];
+  docLens: number[];
+  avgDocLen: number;
+}
+
+const bm25Cache = new Map<string, CachedBm25Index>();
+
+export function invalidateBm25Cache(sessionId?: string): void {
+  if (!sessionId) {
+    bm25Cache.clear();
+    return;
+  }
+  for (const key of bm25Cache.keys()) {
+    if (key.startsWith(`${sessionId}:`)) bm25Cache.delete(key);
+  }
+}
+
+function getOrBuildBm25(cacheKey: string, chunks: RagChunkRecord[]): CachedBm25Index {
+  const sig = `${chunks.length}:${chunks[chunks.length - 1]?.vector_id || ''}`;
+  const cached = bm25Cache.get(cacheKey);
+  if (cached && cached.signature === sig) return cached;
+
+  const docFreqs = new Map<string, number>();
+  const termFreqs: Map<string, number>[] = [];
+  const docLens: number[] = [];
+  let totalLen = 0;
+
+  for (const chk of chunks) {
+    const toks = tokenizeText(chk.content);
+    const tf = new Map<string, number>();
+    for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
+    for (const uniqueTerm of tf.keys()) {
+      docFreqs.set(uniqueTerm, (docFreqs.get(uniqueTerm) || 0) + 1);
+    }
+    termFreqs.push(tf);
+    docLens.push(toks.length || 1);
+    totalLen += toks.length || 1;
+  }
+
+  const index: CachedBm25Index = {
+    signature: sig,
+    docFreqs,
+    termFreqs,
+    docLens,
+    avgDocLen: chunks.length > 0 ? totalLen / chunks.length : 1,
+  };
+  bm25Cache.set(cacheKey, index);
+  return index;
+}
+
+export function runHybridRagQuery(params: {
+  sessionId: string;
+  chunks: RagChunkRecord[];
+  query: string;
+  topK?: number;
+  scopeKey: string;
+}): HybridQueryResponse {
+  const t0 = performance.now();
+  const { sessionId, chunks, query, topK = 6, scopeKey } = params;
+  if (chunks.length === 0) {
+    return {
+      query,
+      retrieval_strategy: 'hybrid_bm25_cosine_rrf_local',
+      analysis_provider: 'local_grounded_extractive_rag',
+      retrieved_count: 0,
+      latency_ms: Number((performance.now() - t0).toFixed(2)),
+      grounded_answer: 'No indexed chunks available for this document yet.',
+      results: [],
+    };
+  }
+
+  const qVec = embedText384(query);
+  const qTokens = tokenizeText(query);
+  const bm25Index = getOrBuildBm25(`${sessionId}:${scopeKey}`, chunks);
+
+  const N = chunks.length;
+  const k1 = 1.5;
+  const b = 0.75;
+
+  const scored = chunks.map((chk, idx) => {
+    const cos = Math.max(0, cosineSimilarity(qVec, chk.embedding));
+    let bm25 = 0;
+    const tfMap = bm25Index.termFreqs[idx];
+    const dl = bm25Index.docLens[idx];
+    for (const qt of qTokens) {
+      const tf = tfMap.get(qt) || 0;
+      if (tf === 0) continue;
+      const df = bm25Index.docFreqs.get(qt) || 0;
+      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      bm25 += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * dl) / bm25Index.avgDocLen)));
+    }
+    return { chk, cos, bm25 };
+  });
+
+  const byCos = [...scored].sort((a, z) => z.cos - a.cos);
+  const byBm25 = [...scored].sort((a, z) => z.bm25 - a.bm25);
+  const cosRank = new Map<string, number>();
+  const bm25Rank = new Map<string, number>();
+  byCos.forEach((item, i) => cosRank.set(item.chk.vector_id, i + 1));
+  byBm25.forEach((item, i) => bm25Rank.set(item.chk.vector_id, i + 1));
+
+  const fused = scored
+    .map((item) => {
+      const rCos = cosRank.get(item.chk.vector_id) || N;
+      const rBm = bm25Rank.get(item.chk.vector_id) || N;
+      const rrf = 1 / (60 + rCos) + 1 / (60 + rBm);
+      return {
+        vector_id: item.chk.vector_id,
+        document_id: item.chk.document_id,
+        chunk_type: item.chk.chunk_type,
+        page_number: item.chk.page_number,
+        source_ref: item.chk.source_ref,
+        content: item.chk.content,
+        cosine_score: Number(item.cos.toFixed(4)),
+        bm25_score: Number(item.bm25.toFixed(4)),
+        rrf_score: Number(rrf.toFixed(5)),
+      };
+    })
+    .sort((a, z) => z.rrf_score - a.rrf_score)
+    .slice(0, topK);
+
+  // Grounded extractive summary citing top matching lines directly
+  const evidenceLines: string[] = [];
+  for (const hit of fused.slice(0, 3)) {
+    const lines = hit.content
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const bestLine =
+      lines
+        .map((line) => {
+          const lt = tokenizeText(line);
+          const overlap = qTokens.filter((q) => lt.includes(q)).length;
+          return { line, overlap };
+        })
+        .sort((a, z) => z.overlap - a.overlap)[0]?.line || lines[0];
+    if (bestLine) {
+      evidenceLines.push(`• [${hit.source_ref}] ${bestLine.slice(0, 220)}`);
+    }
+  }
+
+  const groundedAnswer =
+    evidenceLines.length > 0
+      ? `Grounded local RAG evidence for "${query}":\n${evidenceLines.join('\n')}`
+      : `Top matching chunks retrieved for "${query}".`;
+
+  return {
+    query,
+    retrieval_strategy: 'hybrid_bm25_cosine_rrf_local',
+    analysis_provider: 'local_grounded_extractive_rag',
+    retrieved_count: fused.length,
+    latency_ms: Number((performance.now() - t0).toFixed(2)),
+    grounded_answer: groundedAnswer,
+    results: fused,
+  };
+}
+
+function splitValueAndUnit(rawVal: string): { value: string; unit: string } {
+  const trimmed = String(rawVal ?? '').trim();
+  const unitMatch = /^(-?\d[\d,]*(?:\.\d+)?)\s*(kV|V|mV|A|mA|kW|MW|W|Hz|kHz|MHz|km\/h|mph|km|m|mm|cm|kg|g|ms|s|%|USD|EUR|GBP|INR|Ω|Ohm)$/i.exec(
+    trimmed
+  );
+  if (unitMatch) {
+    return { value: unitMatch[1], unit: unitMatch[2] };
+  }
+  return { value: trimmed, unit: '' };
+}
+
+export function extractStructuredRecords(params: {
+  documentId: number;
+  sessionId: string;
+  filename: string;
+  domain: string;
+  pages: DocumentPage[];
+  tables: ExtractedTableRecord[];
+  signals: RailwaySignalRecord[];
+  targetFields?: string | null;
+  nextRecordId: () => number;
+}): ExtractedDataRecord[] {
+  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, nextRecordId } = params;
+  const nowIso = new Date().toISOString();
+  const records: ExtractedDataRecord[] = [];
+  const requestedSet = new Set(
+    (targetFields || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  // 1. Railway Signal records (one row_group per detected head)
+  for (const sig of signals) {
+    const groupId = `doc${documentId}_signal_${sig.signal_head_number}`;
+    const pairs: Array<[string, string, number, 'valid' | 'needs_review', string]> = [
+      ['Source Document', filename, 0.99, 'valid', ''],
+      ['Signal Head', `Head #${sig.signal_head_number}`, 0.98, 'valid', ''],
+      ['Signal ID', sig.signal_id || 'UNREAD', sig.signal_id ? 0.88 : 0.55, sig.signal_id ? 'valid' : 'needs_review', sig.signal_id ? '' : 'Signal mast ID not detected; operator input optional'],
+      ['Signal Type', sig.signal_type, sig.confidence_score, 'needs_review', 'Railway signal CV observation requires human verification'],
+      ['Visible Light Color', sig.visible_light_color, sig.confidence_score, 'needs_review', sig.safety_notice],
+      ['Illumination Status', sig.illumination_status, sig.confidence_score, 'needs_review', 'Verify illumination under ambient lighting'],
+      ['Light Position', sig.light_position, sig.confidence_score, 'valid', ''],
+      ['Visible Aspects', String(sig.number_of_visible_aspects), sig.confidence_score, 'valid', ''],
+      ['Confidence Score', `${Math.round(sig.confidence_score * 100)}%`, sig.confidence_score, 'valid', ''],
+      ['Verification Status', sig.verification_status, 1.0, 'needs_review', 'Human operator review required'],
+    ];
+    for (const [field, val, conf, vStatus, vNote] of pairs) {
+      records.push({
+        id: nextRecordId(),
+        document_id: documentId,
+        session_id: sessionId,
+        row_group_id: groupId,
+        field_name: field,
+        value: val,
+        unit: '',
+        category: 'railway_signal',
+        page_number: 1,
+        confidence: Number(conf.toFixed(3)),
+        validation_status: vStatus,
+        validation_note: vNote,
+        is_approved: vStatus === 'valid',
+        source_ref: `${filename} · Signal Head #${sig.signal_head_number}`,
+        synced_to_excel: false,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  // 2. Table records (each row becomes a row_group so Excel builds clean wide tabular rows!)
+  for (const tbl of tables) {
+    for (let rIdx = 0; rIdx < tbl.rows.length; rIdx++) {
+      const row = tbl.rows[rIdx];
+      const groupId = `doc${documentId}_t${tbl.table_index}_r${rIdx + 1}`;
+      for (let cIdx = 0; cIdx < tbl.headers.length; cIdx++) {
+        const header = (tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim();
+        const rawCell = String(row[cIdx] ?? '').trim();
+        const { value, unit } = splitValueAndUnit(rawCell);
+        const isEmpty = !value;
+        records.push({
+          id: nextRecordId(),
+          document_id: documentId,
+          session_id: sessionId,
+          row_group_id: groupId,
+          field_name: header,
+          value,
+          unit,
+          category: domain,
+          page_number: tbl.page_number,
+          confidence: isEmpty ? 0.55 : Number((tbl.confidence || 0.92).toFixed(3)),
+          validation_status: isEmpty ? 'needs_review' : 'valid',
+          validation_note: isEmpty ? 'Empty cell detected in table row' : '',
+          is_approved: !isEmpty,
+          source_ref: `${filename} · Page ${tbl.page_number} · ${tbl.title} Row ${rIdx + 1}`,
+          synced_to_excel: false,
+          updated_at: nowIso,
+        });
+      }
+    }
+  }
+
+  // 3. Key-Value specification extraction from page text (skip synthetic image metadata when railway signals already extracted)
+  const seenKeys = new Set<string>();
+  const kvPairs: Array<{ key: string; value: string; unit: string; page: number }> = [];
+  if (signals.length === 0) {
+    for (const page of pages) {
+      const lines = (page.text || '').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.length < 4 || line.length > 220) continue;
+        // Support multiple pairs separated by "|" or ";"
+        const segments = line.includes(' | ') ? line.split(' | ') : [line];
+        for (const seg of segments) {
+          const match = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]\s*(.+)$/.exec(seg.trim());
+          if (!match) continue;
+          const key = match[1].trim().replace(/\s+/g, ' ');
+          const valRaw = match[2].trim();
+          if (!valRaw || valRaw.length > 140) continue;
+          if (/^(http|https|mailto|note|warning)$/i.test(key)) continue;
+          const normKey = key.toLowerCase();
+          if (seenKeys.has(normKey)) continue;
+          if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
+            continue;
+          }
+          seenKeys.add(normKey);
+          const { value, unit } = splitValueAndUnit(valRaw);
+          kvPairs.push({ key, value, unit, page: page.page });
+        }
+      }
+    }
+  }
+
+  if (kvPairs.length > 0) {
+    const kvGroupId = `doc${documentId}_summary_kv`;
+    // Always include source document reference on KV summary row if not already present
+    if (!seenKeys.has('source document') && !seenKeys.has('document')) {
+      records.push({
+        id: nextRecordId(),
+        document_id: documentId,
+        session_id: sessionId,
+        row_group_id: kvGroupId,
+        field_name: 'Source Document',
+        value: filename,
+        unit: '',
+        category: domain,
+        page_number: 1,
+        confidence: 0.99,
+        validation_status: 'valid',
+        validation_note: '',
+        is_approved: true,
+        source_ref: `${filename} · Page 1`,
+        synced_to_excel: false,
+        updated_at: nowIso,
+      });
+    }
+    for (const kv of kvPairs.slice(0, 30)) {
+      records.push({
+        id: nextRecordId(),
+        document_id: documentId,
+        session_id: sessionId,
+        row_group_id: kvGroupId,
+        field_name: kv.key,
+        value: kv.value,
+        unit: kv.unit,
+        category: domain,
+        page_number: kv.page,
+        confidence: 0.91,
+        validation_status: 'valid',
+        validation_note: '',
+        is_approved: true,
+        source_ref: `${filename} · Page ${kv.page}`,
+        synced_to_excel: false,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  // Fallback if document had plain prose text without tables/KV/signals
+  if (records.length === 0) {
+    const firstText = pages.map((p) => p.text).join(' ').trim().slice(0, 260) || 'No machine-readable text found';
+    const groupId = `doc${documentId}_summary_1`;
+    const fallbackPairs: Array<[string, string, number, 'valid' | 'needs_review']> = [
+      ['Source Document', filename, 0.99, 'valid'],
+      ['Document Domain', domain, 0.85, 'valid'],
+      ['Extracted Summary', firstText, firstText.includes('No machine-readable') ? 0.5 : 0.82, firstText.includes('No machine-readable') ? 'needs_review' : 'valid'],
+    ];
+    for (const [f, v, c, st] of fallbackPairs) {
+      records.push({
+        id: nextRecordId(),
+        document_id: documentId,
+        session_id: sessionId,
+        row_group_id: groupId,
+        field_name: f,
+        value: v,
+        unit: '',
+        category: domain,
+        page_number: 1,
+        confidence: c,
+        validation_status: st,
+        validation_note: st === 'needs_review' ? 'Verify scanned or sparse document content' : '',
+        is_approved: st === 'valid',
+        source_ref: `${filename} · Page 1`,
+        synced_to_excel: false,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  return records;
+}

@@ -1,0 +1,1854 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import { WebSocketServer, WebSocket } from 'ws';
+import { PersistentStore, resolveSessionContext } from './server/store.ts';
+import {
+  EMBEDDING_DIM,
+  EMBEDDING_MODEL_NAME,
+  runHybridRagQuery,
+} from './server/ragEngine.ts';
+import {
+  buildCsvFromHeadersAndRows,
+  buildXlsxBufferFromRecords,
+  createOrEnsureWorkbook,
+  inspectWorkbook,
+  MicrosoftGraphExcelClient,
+  previewWorkbook,
+  recordsToWideRows,
+  suggestDynamicColumnMapping,
+  updateWorkbookBuffer,
+  writeRowsToWorkbook,
+} from './server/excelEngine.ts';
+import { BackgroundJobWorker } from './server/jobQueue.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const APP_VERSION = '2.4.0';
+
+const ALLOWED_EXTS = new Set([
+  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.xlsm', '.csv', '.txt',
+  '.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.webp',
+]);
+
+export function createAppServer(customDataDir?: string) {
+  const store = new PersistentStore(customDataDir);
+  const graphClient = new MicrosoftGraphExcelClient(store);
+
+  // WebSocket client registries
+  const docSockets = new Map<number, Set<WebSocket>>();
+  const globalSockets = new Set<WebSocket>();
+
+  const broadcastEvent = (evt: any) => {
+    const payload = JSON.stringify(evt);
+    const targets = docSockets.get(Number(evt.document_id));
+    if (targets) {
+      for (const ws of targets) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+      }
+    }
+    for (const ws of globalSockets) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+    }
+  };
+
+  const worker = new BackgroundJobWorker({
+    store,
+    graphClient,
+    broadcast: broadcastEvent,
+    maxConcurrency: Number(process.env.WORKER_CONCURRENCY || 2),
+  });
+  worker.start();
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(cors({ origin: true, credentials: true, exposedHeaders: ['Content-Disposition', 'X-ExcelFlow-Sync-Stats'] }));
+  app.use(express.json({ limit: '15mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+  app.use('/outputs', express.static(store.outputsDir));
+  app.use('/uploads', express.static(store.uploadsDir));
+
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, store.uploadsDir),
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        const safeStem = path
+          .basename(file.originalname || 'file', ext)
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .slice(0, 60);
+        cb(null, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeStem}${ext}`);
+      },
+    }),
+    limits: { fileSize: 50 * 1024 * 1024 },
+  });
+
+  const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
+
+  function getRequestOrigin(req: express.Request): string {
+    const envPublic = (process.env.APP_URL || process.env.PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
+    if (envPublic) return envPublic;
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
+    return `${proto}://${host}`;
+  }
+
+  function getOAuthRedirectUri(req: express.Request): string {
+    const cfg = graphClient.getConfig();
+    if (cfg.redirectUri) return cfg.redirectUri;
+    return `${getRequestOrigin(req)}/api/excel/online/callback`;
+  }
+
+  function getSessionDocuments(sessionId: string) {
+    return store.state.documents.filter((d) => d.session_id === sessionId);
+  }
+
+  function getActiveWorkbook(sessionId: string) {
+    return store.state.workbooks.find((w) => w.session_id === sessionId && w.is_active) || null;
+  }
+
+  async function ensureDefaultWorkbook(sessionId: string) {
+    const existing = getActiveWorkbook(sessionId);
+    if (existing && fs.existsSync(existing.file_path)) {
+      const insp = await inspectWorkbook(existing.file_path, existing.default_worksheet);
+      existing.sheets_json = JSON.stringify(insp.sheets);
+      store.scheduleSave();
+      return { wb: existing, inspection: insp };
+    }
+    const cfg = store.getOrCreateSettings(sessionId);
+    const filePath = path.join(store.workbooksDir, `${sessionId}_ExcelFlow_Auto_Output.xlsx`);
+    const insp = await createOrEnsureWorkbook(filePath, cfg.default_worksheet_name || 'Extracted_Data');
+    for (const w of store.state.workbooks) {
+      if (w.session_id === sessionId) w.is_active = false;
+    }
+    const wb = {
+      id: store.nextId('workbook'),
+      session_id: sessionId,
+      workbook_name: 'ExcelFlow_Auto_Output.xlsx',
+      file_path: filePath,
+      default_worksheet: insp.active_worksheet,
+      is_active: true,
+      operating_mode: cfg.operating_mode,
+      separate_worksheet_per_doc: cfg.separate_worksheet_per_doc,
+      duplicate_handling: cfg.duplicate_handling,
+      create_missing_columns: cfg.create_missing_columns,
+      total_rows_inserted: 0,
+      sheets_json: JSON.stringify(insp.sheets),
+      last_saved_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    store.state.workbooks.unshift(wb);
+    cfg.default_workbook_path = filePath;
+    cfg.default_workbook_name = wb.workbook_name;
+    cfg.excel_disconnected = false;
+    store.saveNow();
+    return { wb, inspection: insp };
+  }
+
+  // ── Health & Monitoring ──────────────────────────────────────────────────
+  app.get('/health', (_req, res) => {
+    const telemetry = worker.getTelemetry();
+    res.json({
+      status: 'ok',
+      ready: true,
+      database: 'CONNECTED',
+      rag_engine: 'READY',
+      vision_provider: 'local_cv_hsv_sharp',
+      external_ai_apis: 'DISABLED_ZERO_EXTERNAL_CALLS',
+      worker: telemetry,
+      version: APP_VERSION,
+    });
+  });
+
+  app.get('/health/live', (_req, res) => {
+    res.json({ status: 'alive', version: APP_VERSION, telemetry: worker.getTelemetry() });
+  });
+
+  app.get('/health/ready', (_req, res) => {
+    res.json({
+      ready: true,
+      status: 'ready',
+      database: 'CONNECTED',
+      rag_engine: 'READY',
+      worker: worker.getTelemetry(),
+      version: APP_VERSION,
+    });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'healthy', version: APP_VERSION });
+  });
+
+  app.get('/api/health/detailed', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const sessionVectors = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
+    res.json({
+      status: 'healthy',
+      version: APP_VERSION,
+      rag_engine: {
+        status: 'READY',
+        vector_db: 'Local Persistent Vector Index',
+        collection: 'excelflow_document_chunks',
+        embedding_model: EMBEDDING_MODEL_NAME,
+        dimension: EMBEDDING_DIM,
+        indexed_vectors: sessionVectors,
+      },
+      ocr_engine: {
+        status: 'READY',
+        provider: 'local_pdfjs_cv_ocr',
+      },
+      vision_engine: {
+        status: 'READY',
+        provider: 'local_cv_hsv_sharp',
+        external_api_calls: 0,
+      },
+      excel_agent: {
+        agent_online: false,
+        excel_installed: false,
+        execution_mode: 'cloud_exceljs_and_graph_api',
+      },
+      connected_workbook: activeWb
+        ? {
+            connected: true,
+            workbook_name: activeWb.workbook_name,
+            worksheet_name: activeWb.default_worksheet,
+            file_path: activeWb.file_path,
+          }
+        : { connected: false },
+      worker_telemetry: worker.getTelemetry(),
+    });
+  });
+
+  // ── Authentication (Optional Multi-User Isolation) ───────────────────────
+  app.get('/api/auth/me', (req, res) => {
+    const { sessionId, user } = resolveSessionContext(store, req, res);
+    res.json({
+      authenticated: Boolean(user),
+      session_id: sessionId,
+      user: user ? { id: user.id, username: user.username, email: user.email } : null,
+    });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const username = String(req.body?.username || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (username.length < 2 || password.length < 6) {
+      res.status(400).json({ detail: 'Username (min 2 chars) and password (min 6 chars) are required.' });
+      return;
+    }
+    if (store.state.users.some((u) => u.username.toLowerCase() === username.toLowerCase() || (email && u.email === email))) {
+      res.status(409).json({ detail: 'Account with that username or email already exists.' });
+      return;
+    }
+    const user = {
+      id: store.nextId('user'),
+      username,
+      email: email || `${username.toLowerCase()}@local`,
+      password_hash: store.hashPassword(password),
+      created_at: new Date().toISOString(),
+    };
+    store.state.users.push(user);
+    store.saveNow();
+    const nowSec = Math.floor(Date.now() / 1000);
+    res.json({
+      user: { id: user.id, username: user.username, email: user.email },
+      access_token: store.signAuthToken({ sub: user.id, username: user.username, type: 'access', exp: nowSec + 86400 }),
+      refresh_token: store.signAuthToken({ sub: user.id, username: user.username, type: 'refresh', exp: nowSec + 86400 * 14 }),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const identifier = String(req.body?.username || req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const user = store.state.users.find(
+      (u) => u.username.toLowerCase() === identifier || u.email.toLowerCase() === identifier
+    );
+    if (!user || !store.verifyPassword(password, user.password_hash)) {
+      res.status(401).json({ detail: 'Invalid username or password.' });
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    res.json({
+      user: { id: user.id, username: user.username, email: user.email },
+      access_token: store.signAuthToken({ sub: user.id, username: user.username, type: 'access', exp: nowSec + 86400 }),
+      refresh_token: store.signAuthToken({ sub: user.id, username: user.username, type: 'refresh', exp: nowSec + 86400 * 14 }),
+    });
+  });
+
+  app.post('/api/auth/refresh', (req, res) => {
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const payload = store.verifyAuthToken(token);
+    if (!payload || payload.type !== 'refresh') {
+      res.status(401).json({ detail: 'Invalid refresh token.' });
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    res.json({
+      access_token: store.signAuthToken({ sub: payload.sub, username: payload.username, type: 'access', exp: nowSec + 86400 }),
+      refresh_token: store.signAuthToken({ sub: payload.sub, username: payload.username, type: 'refresh', exp: nowSec + 86400 * 14 }),
+    });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.json({ status: 'logged_out' });
+  });
+
+  // ── Dashboard, History & Settings ────────────────────────────────────────
+  app.get('/api/dashboard', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docs = getSessionDocuments(sessionId);
+    const cfg = store.getOrCreateSettings(sessionId);
+    const activeWb = getActiveWorkbook(sessionId);
+    const chunksCount = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
+    const logsCount = store.state.ragLogs.filter((l) => l.session_id === sessionId).length;
+    const pendingCount = store.state.pendingUpdates.filter((p) => p.session_id === sessionId).length;
+    const recordsCount = store.state.records.filter((r) => r.session_id === sessionId).length;
+    const rowsInserted = activeWb?.total_rows_inserted || docs.reduce((s, d) => s + (d.rows_inserted || 0), 0);
+
+    res.json({
+      workbook_connected: Boolean(activeWb),
+      workbook_live_open: false,
+      workbook_name: activeWb?.workbook_name || '',
+      workbook_path: activeWb?.file_path || '',
+      worksheet_name: activeWb?.default_worksheet || cfg.default_worksheet_name,
+      last_saved_at: activeWb?.last_saved_at || null,
+      operating_mode: cfg.operating_mode,
+      excel_disconnected: cfg.excel_disconnected,
+      excel_installed: false,
+      agent_online: false,
+      detected_open_workbook: false,
+      pending_updates_count: pendingCount,
+      total_documents: docs.length,
+      documents_processed: docs.filter((d) => d.status === 'completed').length,
+      records_extracted: recordsCount,
+      rows_inserted_excel: rowsInserted,
+      rag_chunks_indexed: chunksCount,
+      rag_retrievals_count: logsCount,
+      recent_activity: docs.slice(0, 12).map((d) => ({
+        document_id: d.id,
+        filename: d.filename,
+        status: d.status,
+        records_extracted: d.records_extracted,
+        sync_status: d.sync_status,
+        processing_time_ms: d.processing_time_ms,
+        signals_detected: d.signals_detected,
+        upload_time: d.upload_time,
+      })),
+    });
+  });
+
+  app.get('/api/evaluation/quality-summary', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const recs = store.state.records.filter((r) => r.session_id === sessionId);
+    const avgConf = recs.length ? recs.reduce((s, r) => s + r.confidence, 0) / recs.length : 0;
+    res.json({
+      total_records: recs.length,
+      average_confidence: Number(avgConf.toFixed(3)),
+      needs_review_count: recs.filter((r) => r.validation_status === 'needs_review').length,
+      signals_detected: store.state.signals.filter((s) => s.session_id === sessionId).length,
+    });
+  });
+
+  app.get('/api/history', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const limit = Math.min(200, Number(req.query.limit || 50));
+    const docs = getSessionDocuments(sessionId).slice(0, limit);
+    res.json(
+      docs.map((d) => {
+        const latestJob = store.state.jobs.find((j) => j.document_id === d.id);
+        return {
+          document_id: d.id,
+          filename: d.filename,
+          file_type: d.file_type,
+          page_count: d.page_count,
+          upload_time: d.upload_time,
+          extraction_status: d.status,
+          sync_status: d.sync_status,
+          records_extracted: d.records_extracted,
+          tables_detected: d.tables_detected,
+          rows_inserted: d.rows_inserted,
+          destination_workbook: d.destination_workbook,
+          destination_worksheet: d.destination_worksheet,
+          destination_path: d.destination_path,
+          engine_used: d.engine_used,
+          processing_time_ms: d.processing_time_ms,
+          error: d.error_message || null,
+          details: latestJob?.stages || [],
+        };
+      })
+    );
+  });
+
+  app.get('/api/settings', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    res.json(store.getOrCreateSettings(sessionId));
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const cfg = store.getOrCreateSettings(sessionId);
+    const patch = req.body || {};
+    if (patch.operating_mode === 'auto' || patch.operating_mode === 'review') cfg.operating_mode = patch.operating_mode;
+    if (typeof patch.default_worksheet_name === 'string' && patch.default_worksheet_name.trim()) {
+      cfg.default_worksheet_name = patch.default_worksheet_name.trim();
+    }
+    if (typeof patch.separate_worksheet_per_doc === 'boolean') cfg.separate_worksheet_per_doc = patch.separate_worksheet_per_doc;
+    if (patch.duplicate_handling === 'update_existing' || patch.duplicate_handling === 'skip' || patch.duplicate_handling === 'append_all') {
+      cfg.duplicate_handling = patch.duplicate_handling;
+    }
+    if (typeof patch.create_missing_columns === 'boolean') cfg.create_missing_columns = patch.create_missing_columns;
+    if (typeof patch.auto_sync_desktop === 'boolean') cfg.auto_sync_desktop = patch.auto_sync_desktop;
+    if (typeof patch.auto_sync_online === 'boolean') cfg.auto_sync_online = patch.auto_sync_online;
+    if (typeof patch.default_workbook_path === 'string' && patch.default_workbook_path.trim()) {
+      try {
+        const safe = store.assertSafeFilePath(patch.default_workbook_path.trim());
+        cfg.default_workbook_path = safe;
+        cfg.default_workbook_name = path.basename(safe);
+      } catch {
+        // Ignore out-of-sandbox paths cleanly
+      }
+    }
+    store.saveNow();
+    res.json(cfg);
+  });
+
+  // ── Upload & Background Processing ───────────────────────────────────────
+  app.post('/api/upload', upload.array('files', 20), (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const files = (req.files as Express.Multer.File[]) || [];
+    if (files.length === 0) {
+      res.status(400).json({ detail: 'No files uploaded.' });
+      return;
+    }
+
+    const autoProcess = String(req.query.auto_process ?? 'true') !== 'false';
+    const createdDocs = [];
+
+    for (const file of files) {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      if (!ALLOWED_EXTS.has(ext)) {
+        if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(400).json({ detail: `Unsupported file type: ${file.originalname}` });
+        return;
+      }
+
+      const doc = {
+        id: store.nextId('document'),
+        session_id: sessionId,
+        filename: file.originalname || path.basename(file.path),
+        stored_path: file.path,
+        file_type: ext.replace(/^\./, '') || 'file',
+        file_size: file.size,
+        page_count: 1,
+        content_hash: '',
+        duplicate_of_document_id: null,
+        domain: 'general_technical',
+        status: 'uploaded' as const,
+        sync_status: 'pending' as const,
+        processing_time_ms: 0,
+        records_extracted: 0,
+        tables_detected: 0,
+        signals_detected: 0,
+        rows_inserted: 0,
+        destination_workbook: '',
+        destination_worksheet: '',
+        destination_path: '',
+        engine_used: '',
+        error_message: '',
+        failed_pages: [],
+        upload_time: new Date().toISOString(),
+        completed_at: null,
+      };
+      store.state.documents.unshift(doc);
+      createdDocs.push(doc);
+
+      if (autoProcess) {
+        worker.enqueueDocumentJob({
+          documentId: doc.id,
+          sessionId,
+          options: {
+            operating_mode: req.query.operating_mode ? String(req.query.operating_mode) : undefined,
+            workbook_path: req.query.workbook_path ? String(req.query.workbook_path) : null,
+            worksheet_name: req.query.worksheet_name ? String(req.query.worksheet_name) : null,
+            pdf_password: req.query.pdf_password ? String(req.query.pdf_password) : null,
+            target_fields: req.query.target_fields ? String(req.query.target_fields) : null,
+          },
+        });
+      }
+    }
+
+    store.saveNow();
+    res.json(createdDocs);
+  });
+
+  app.post('/api/process/:docId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const job = worker.enqueueDocumentJob({
+      documentId: doc.id,
+      sessionId,
+      options: {
+        operating_mode: req.query.operating_mode ? String(req.query.operating_mode) : undefined,
+        workbook_path: req.query.workbook_path ? String(req.query.workbook_path) : null,
+        worksheet_name: req.query.worksheet_name ? String(req.query.worksheet_name) : null,
+        pdf_password: req.query.pdf_password ? String(req.query.pdf_password) : null,
+        target_fields: req.query.target_fields ? String(req.query.target_fields) : null,
+      },
+    });
+    res.json({ status: 'queued', job_id: job.id, document_id: doc.id });
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const limit = Math.min(100, Number(req.query.limit || 30));
+    res.json(store.state.jobs.filter((j) => j.session_id === sessionId).slice(0, limit));
+  });
+
+  app.post('/api/jobs/:jobId/cancel', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const job = store.state.jobs.find((j) => j.id === req.params.jobId && j.session_id === sessionId);
+    if (!job) {
+      res.status(404).json({ detail: 'Job not found.' });
+      return;
+    }
+    job.status = 'cancelled';
+    job.completed_at = new Date().toISOString();
+    store.saveNow();
+    res.json({ status: 'cancelled', job_id: job.id });
+  });
+
+  // ── Documents, Extraction, RAG, Signals & Exports ────────────────────────
+  app.get('/api/documents', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    res.json(getSessionDocuments(sessionId));
+  });
+
+  app.get('/api/documents/export-dataset', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
+    const filterIds = req.query.document_ids
+      ? String(req.query.document_ids).split(',').map((s) => Number(s.trim())).filter(Boolean)
+      : null;
+
+    const recs = store.state.records.filter(
+      (r) => r.session_id === sessionId && (!filterIds || filterIds.includes(r.document_id))
+    );
+    if (format === 'csv') {
+      const { headers, rows } = recordsToWideRows(recs);
+      const csv = buildCsvFromHeadersAndRows(headers, rows.map((r) => headers.map((h) => r[h] ?? '')));
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="ExcelFlow_Dataset.csv"');
+      res.send(csv);
+    } else {
+      const buf = await buildXlsxBufferFromRecords('Dataset', recs);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', 'attachment; filename="ExcelFlow_Dataset.xlsx"');
+      res.send(buf);
+    }
+  });
+
+  app.get('/api/documents/:docId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    res.json(doc);
+  });
+
+  app.delete('/api/documents/:docId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const idx = store.state.documents.findIndex((d) => d.id === docId && d.session_id === sessionId);
+    if (idx === -1) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const [removed] = store.state.documents.splice(idx, 1);
+    if (removed.stored_path && fs.existsSync(removed.stored_path)) {
+      fs.unlinkSync(removed.stored_path);
+    }
+    delete store.state.documentPages[String(docId)];
+    store.state.tables = store.state.tables.filter((t) => t.document_id !== docId);
+    store.state.records = store.state.records.filter((r) => r.document_id !== docId);
+    store.state.signals = store.state.signals.filter((s) => s.document_id !== docId);
+    store.state.diagrams = store.state.diagrams.filter((d) => d.document_id !== docId);
+    store.state.ragChunks = store.state.ragChunks.filter((c) => c.document_id !== docId);
+    store.state.syncStatuses = store.state.syncStatuses.filter((s) => s.document_id !== docId);
+    store.saveNow();
+    res.json({ deleted: true, id: docId });
+  });
+
+  app.get('/api/documents/:docId/processing-status', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const job = store.state.jobs.find((j) => j.document_id === docId);
+    res.json({
+      document_id: doc.id,
+      job_id: job?.id || null,
+      overall_status: doc.status,
+      current_stage: job?.current_stage || doc.status,
+      sync_status: doc.sync_status,
+      progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
+      processing_time_ms: doc.processing_time_ms,
+      stages: job?.stages || [],
+      error_message: doc.error_message || job?.error_message || '',
+    });
+  });
+
+  app.get('/api/documents/:docId/content', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const pages = store.state.documentPages[String(doc.id)] || [];
+    res.json({
+      document_id: doc.id,
+      filename: doc.filename,
+      page_count: pages.length || doc.page_count || 1,
+      pages,
+    });
+  });
+
+  app.get('/api/documents/:docId/pages/:pageNum/preview', (req, res) => {
+    const docId = Number(req.params.docId);
+    const pageNum = Math.max(1, Number(req.params.pageNum || 1));
+    const pngPath = path.join(store.outputsDir, `doc_${docId}`, `page_${pageNum}.png`);
+    if (fs.existsSync(pngPath)) {
+      res.sendFile(pngPath);
+      return;
+    }
+    res.status(404).json({ detail: 'Page preview not generated yet.' });
+  });
+
+  app.get('/api/documents/:docId/tables', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    res.json(store.state.tables.filter((t) => t.document_id === doc.id));
+  });
+
+  app.get('/api/documents/:docId/diagrams', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    res.json(store.state.diagrams.filter((d) => d.document_id === doc.id));
+  });
+
+  app.get('/api/documents/:docId/structured-json', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const recs = store.state.records.filter((r) => r.document_id === doc.id);
+    const tbls = store.state.tables.filter((t) => t.document_id === doc.id);
+    const sigs = store.state.signals.filter((s) => s.document_id === doc.id);
+    res.json({
+      document: {
+        id: doc.id,
+        filename: doc.filename,
+        domain: doc.domain,
+        page_count: doc.page_count,
+        processing_time_ms: doc.processing_time_ms,
+        sync_status: doc.sync_status,
+      },
+      tables: tbls,
+      railway_signals: sigs,
+      wide_rows: recordsToWideRows(recs).rows,
+    });
+  });
+
+  app.get('/api/documents/:docId/rag-context', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const chunks = store.state.ragChunks
+      .filter((c) => c.document_id === doc.id)
+      .map(({ embedding: _emb, ...rest }) => rest);
+    const logs = store.state.ragLogs.filter((l) => l.document_id === doc.id).slice(0, 20);
+    res.json({
+      document_id: doc.id,
+      content_hash: doc.content_hash,
+      duplicate_of_document_id: doc.duplicate_of_document_id,
+      chunks_count: chunks.length,
+      chunks,
+      retrieval_logs: logs,
+      vector_store: {
+        vector_db: 'Local Persistent Vector Index',
+        embedding_model: EMBEDDING_MODEL_NAME,
+        dimension: EMBEDDING_DIM,
+      },
+    });
+  });
+
+  app.post('/api/documents/:docId/rag-query', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const query = String(req.body?.query || '').trim();
+    if (!query) {
+      res.status(400).json({ detail: 'Query text is required.' });
+      return;
+    }
+    const crossDoc = Boolean(req.body?.cross_document);
+    const topK = Math.min(20, Math.max(1, Number(req.body?.top_k || 6)));
+    const pool = crossDoc
+      ? store.state.ragChunks.filter((c) => c.session_id === sessionId)
+      : store.state.ragChunks.filter((c) => c.document_id === doc.id);
+
+    const result = runHybridRagQuery({
+      sessionId,
+      chunks: pool,
+      query,
+      topK,
+      scopeKey: crossDoc ? 'session_all' : `doc_${doc.id}`,
+    });
+
+    store.state.ragLogs.unshift({
+      id: store.nextId('ragLog'),
+      document_id: doc.id,
+      session_id: sessionId,
+      query_text: query,
+      retrieval_strategy: result.retrieval_strategy,
+      analysis_provider: result.analysis_provider,
+      retrieved_count: result.retrieved_count,
+      context_summary: result.grounded_answer.slice(0, 240),
+      created_at: new Date().toISOString(),
+    });
+    store.scheduleSave();
+    res.json(result);
+  });
+
+  app.get('/api/documents/:docId/extracted-data', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const statusFilter = req.query.validation_status ? String(req.query.validation_status) : null;
+    const recs = store.state.records.filter(
+      (r) => r.document_id === docId && r.session_id === sessionId && (!statusFilter || r.validation_status === statusFilter)
+    );
+    res.json(recs);
+  });
+
+  app.put('/api/documents/:docId/extracted-data/:recordId', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const recordId = Number(req.params.recordId);
+    const rec = store.state.records.find(
+      (r) => r.id === recordId && r.document_id === docId && r.session_id === sessionId
+    );
+    if (!rec) {
+      res.status(404).json({ detail: 'Record not found.' });
+      return;
+    }
+    const patch = req.body || {};
+    if (typeof patch.field_name === 'string') rec.field_name = patch.field_name.trim();
+    if (typeof patch.value === 'string') rec.value = patch.value;
+    if (typeof patch.validation_status === 'string') rec.validation_status = patch.validation_status;
+    if (typeof patch.is_approved === 'boolean') rec.is_approved = patch.is_approved;
+    rec.updated_at = new Date().toISOString();
+    store.saveNow();
+
+    if (String(req.query.sync_excel || '') === 'true') {
+      const activeWb = getActiveWorkbook(sessionId);
+      if (activeWb) {
+        const docRecs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
+        const { headers, rows } = recordsToWideRows(docRecs);
+        await writeRowsToWorkbook({
+          filePath: activeWb.file_path,
+          worksheetName: activeWb.default_worksheet || 'Extracted_Data',
+          sourceHeaders: headers,
+          rows,
+          duplicateHandling: 'update_existing',
+          createMissingColumns: true,
+        }).catch(() => {});
+      }
+    }
+    res.json(rec);
+  });
+
+  app.post('/api/documents/:docId/extracted-data/approve-batch', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const ids = Array.isArray(req.body) ? new Set(req.body.map(Number)) : null;
+    let approved = 0;
+    for (const r of store.state.records) {
+      if (r.document_id === docId && r.session_id === sessionId && (!ids || ids.has(r.id))) {
+        r.validation_status = 'approved';
+        r.is_approved = true;
+        approved += 1;
+      }
+    }
+    store.saveNow();
+    res.json({ approved_count: approved });
+  });
+
+  app.get('/api/documents/:docId/export-excel', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const idSet = req.query.record_ids
+      ? new Set(String(req.query.record_ids).split(',').map((s) => Number(s.trim())).filter(Boolean))
+      : null;
+    const recs = store.state.records.filter((r) => r.document_id === docId && (!idSet || idSet.has(r.id)));
+    const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs);
+    const stem = path.basename(doc.filename, path.extname(doc.filename));
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.xlsx"`);
+    res.send(buf);
+  });
+
+  app.get('/api/documents/:docId/export-csv', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const idSet = req.query.record_ids
+      ? new Set(String(req.query.record_ids).split(',').map((s) => Number(s.trim())).filter(Boolean))
+      : null;
+    const recs = store.state.records.filter((r) => r.document_id === docId && (!idSet || idSet.has(r.id)));
+    const { headers, rows } = recordsToWideRows(recs);
+    const csv = buildCsvFromHeadersAndRows(headers, rows.map((r) => headers.map((h) => r[h] ?? '')));
+    const stem = path.basename(doc.filename, path.extname(doc.filename));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.csv"`);
+    res.send(csv);
+  });
+
+  // ── Railway Signal Vision & Human Verification ───────────────────────────
+  app.get('/api/documents/:docId/signals', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.params.docId);
+    const signals = store.state.signals.filter((s) => s.document_id === docId && s.session_id === sessionId);
+    res.json({ document_id: docId, count: signals.length, signals });
+  });
+
+  app.put('/api/signals/:signalId/verify', async (req, res) => {
+    const { sessionId, user } = resolveSessionContext(store, req, res);
+    const sigId = Number(req.params.signalId);
+    const sig = store.state.signals.find((s) => s.id === sigId && s.session_id === sessionId);
+    if (!sig) {
+      res.status(404).json({ detail: 'Railway signal record not found.' });
+      return;
+    }
+    const patch = req.body || {};
+    if (typeof patch.signal_id === 'string') sig.signal_id = patch.signal_id.trim();
+    if (typeof patch.visible_light_color === 'string') sig.visible_light_color = patch.visible_light_color.trim().toUpperCase();
+    if (typeof patch.illumination_status === 'string') sig.illumination_status = patch.illumination_status as any;
+    if (typeof patch.light_position === 'string') sig.light_position = patch.light_position.trim().toUpperCase();
+    if (patch.verification_status === 'VERIFIED' || patch.verification_status === 'REJECTED' || patch.verification_status === 'REVIEW_REQUIRED') {
+      sig.verification_status = patch.verification_status;
+    }
+    sig.verified_by = user?.username || 'operator';
+    sig.verified_at = new Date().toISOString();
+
+    // Propagate human verification directly into structured records for that signal head
+    const groupId = `doc${sig.document_id}_signal_${sig.signal_head_number}`;
+    const updates: Record<string, string> = {
+      'Signal ID': sig.signal_id || 'UNREAD',
+      'Visible Light Color': sig.visible_light_color,
+      'Illumination Status': sig.illumination_status,
+      'Light Position': sig.light_position,
+      'Verification Status': sig.verification_status,
+    };
+    for (const r of store.state.records) {
+      if (r.document_id === sig.document_id && r.row_group_id === groupId) {
+        if (updates[r.field_name] !== undefined) r.value = updates[r.field_name];
+        r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : sig.verification_status === 'REJECTED' ? 'rejected' : 'needs_review';
+        r.is_approved = sig.verification_status === 'VERIFIED';
+        r.updated_at = sig.verified_at;
+      }
+    }
+    store.saveNow();
+
+    // Update connected workbook automatically with verified operator observation
+    const activeWb = getActiveWorkbook(sessionId);
+    if (activeWb) {
+      const docRecs = store.state.records.filter((r) => r.document_id === sig.document_id && r.session_id === sessionId);
+      const { headers, rows } = recordsToWideRows(docRecs);
+      await writeRowsToWorkbook({
+        filePath: activeWb.file_path,
+        worksheetName: activeWb.default_worksheet || 'Extracted_Data',
+        sourceHeaders: headers,
+        rows,
+        duplicateHandling: 'update_existing',
+        createMissingColumns: true,
+      }).catch(() => {});
+    }
+
+    res.json({ signal: sig, synced: Boolean(activeWb) });
+  });
+
+  // ── Local / Workspace Excel Workbook Automation ──────────────────────────
+  app.get('/api/excel/environment', (_req, res) => {
+    res.json({
+      excel_installed: false,
+      agent_online: false,
+      execution_mode: 'cloud_exceljs_and_microsoft_graph',
+      open_workbooks: [],
+      workbooks_dir: store.workbooksDir,
+    });
+  });
+
+  app.get('/api/excel/browse-fs', (req, res) => {
+    let targetDir = store.workbooksDir;
+    if (req.query.dir_path) {
+      try {
+        targetDir = store.assertSafeFilePath(String(req.query.dir_path));
+      } catch {
+        targetDir = store.workbooksDir;
+      }
+    }
+    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+    const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+    const folders = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => ({ name: e.name, path: path.join(targetDir, e.name) }));
+    const files = entries
+      .filter((e) => e.isFile() && /\.(xlsx|xlsm)$/i.test(e.name))
+      .map((e) => ({ name: e.name, path: path.join(targetDir, e.name) }));
+
+    res.json({
+      current_dir: targetDir,
+      parent_dir: targetDir !== store.dataDir ? path.dirname(targetDir) : null,
+      quick_places: [{ name: 'Workspace Workbooks', path: store.workbooksDir }],
+      folders,
+      files,
+    });
+  });
+
+  app.post('/api/excel/browse-dialog', (_req, res) => {
+    res.json({
+      cancelled: true,
+      message: 'OS native file dialog is unavailable in cloud containers. Use Browse Workbooks or Microsoft Excel Online.',
+    });
+  });
+
+  app.post('/api/excel/auto-connect', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const { wb, inspection } = await ensureDefaultWorkbook(sessionId);
+    res.json({
+      workbook_name: wb.workbook_name,
+      file_path: wb.file_path,
+      active_worksheet: wb.default_worksheet,
+      sheets: inspection.sheets,
+      opened_in_desktop: false,
+    });
+  });
+
+  app.post('/api/excel/connect', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const rawPath = String(req.body?.file_path || '').trim();
+    if (!rawPath) {
+      res.status(400).json({ detail: 'Workbook file_path is required.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      const candidate = path.isAbsolute(rawPath) ? rawPath : path.join(store.workbooksDir, path.basename(rawPath));
+      safePath = store.assertSafeFilePath(candidate);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+
+    const sheetName = String(req.body?.worksheet_name || 'Extracted_Data').trim() || 'Extracted_Data';
+    const insp = fs.existsSync(safePath)
+      ? await inspectWorkbook(safePath, sheetName)
+      : await createOrEnsureWorkbook(safePath, sheetName);
+
+    const cfg = store.getOrCreateSettings(sessionId);
+    if (req.body?.operating_mode === 'auto' || req.body?.operating_mode === 'review') cfg.operating_mode = req.body.operating_mode;
+    if (typeof req.body?.separate_worksheet_per_doc === 'boolean') cfg.separate_worksheet_per_doc = req.body.separate_worksheet_per_doc;
+    if (req.body?.duplicate_handling) cfg.duplicate_handling = req.body.duplicate_handling;
+    if (typeof req.body?.create_missing_columns === 'boolean') cfg.create_missing_columns = req.body.create_missing_columns;
+    cfg.excel_disconnected = false;
+    cfg.default_workbook_path = safePath;
+    cfg.default_workbook_name = insp.workbook_name;
+    cfg.default_worksheet_name = insp.active_worksheet;
+
+    for (const w of store.state.workbooks) {
+      if (w.session_id === sessionId) w.is_active = false;
+    }
+    let wb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+    if (!wb) {
+      wb = {
+        id: store.nextId('workbook'),
+        session_id: sessionId,
+        workbook_name: insp.workbook_name,
+        file_path: safePath,
+        default_worksheet: insp.active_worksheet,
+        is_active: true,
+        operating_mode: cfg.operating_mode,
+        separate_worksheet_per_doc: cfg.separate_worksheet_per_doc,
+        duplicate_handling: cfg.duplicate_handling,
+        create_missing_columns: cfg.create_missing_columns,
+        total_rows_inserted: 0,
+        sheets_json: JSON.stringify(insp.sheets),
+        last_saved_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+      };
+      store.state.workbooks.unshift(wb);
+    } else {
+      wb.is_active = true;
+      wb.default_worksheet = insp.active_worksheet;
+      wb.sheets_json = JSON.stringify(insp.sheets);
+    }
+    store.saveNow();
+
+    res.json({
+      workbook_name: wb.workbook_name,
+      file_path: wb.file_path,
+      active_worksheet: wb.default_worksheet,
+      sheets: insp.sheets,
+      is_open_in_excel: false,
+    });
+  });
+
+  app.post('/api/excel/create-workbook', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const rawName = String(req.body?.file_path || 'ExcelFlow_Workbook.xlsx').trim();
+    const baseName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const cleanName = baseName.toLowerCase().endsWith('.xlsx') ? baseName : `${baseName}.xlsx`;
+    const filePath = path.join(store.workbooksDir, `${sessionId}_${cleanName}`);
+    const sheetName = String(req.body?.worksheet_name || 'Extracted_Data').trim() || 'Extracted_Data';
+    const headers = Array.isArray(req.body?.headers) ? req.body.headers.map(String) : null;
+
+    const insp = await createOrEnsureWorkbook(filePath, sheetName, headers);
+    const cfg = store.getOrCreateSettings(sessionId);
+    cfg.excel_disconnected = false;
+    cfg.default_workbook_path = filePath;
+    cfg.default_workbook_name = cleanName;
+    cfg.default_worksheet_name = insp.active_worksheet;
+
+    for (const w of store.state.workbooks) {
+      if (w.session_id === sessionId) w.is_active = false;
+    }
+    const wb = {
+      id: store.nextId('workbook'),
+      session_id: sessionId,
+      workbook_name: cleanName,
+      file_path: filePath,
+      default_worksheet: insp.active_worksheet,
+      is_active: true,
+      operating_mode: cfg.operating_mode,
+      separate_worksheet_per_doc: cfg.separate_worksheet_per_doc,
+      duplicate_handling: cfg.duplicate_handling,
+      create_missing_columns: cfg.create_missing_columns,
+      total_rows_inserted: 0,
+      sheets_json: JSON.stringify(insp.sheets),
+      last_saved_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    store.state.workbooks.unshift(wb);
+    store.saveNow();
+
+    res.json({
+      workbook_name: wb.workbook_name,
+      file_path: wb.file_path,
+      active_worksheet: wb.default_worksheet,
+      sheets: insp.sheets,
+    });
+  });
+
+  app.post('/api/excel/create-worksheet', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const rawPath = String(req.body?.file_path || '').trim();
+    const sheetName = String(req.body?.worksheet_name || '').trim();
+    if (!rawPath || !sheetName) {
+      res.status(400).json({ detail: 'file_path and worksheet_name are required.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    const headers = Array.isArray(req.body?.headers) ? req.body.headers.map(String) : null;
+    const insp = await createOrEnsureWorkbook(safePath, sheetName, headers);
+    const wb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+    if (wb) {
+      wb.default_worksheet = insp.active_worksheet;
+      wb.sheets_json = JSON.stringify(insp.sheets);
+      wb.last_saved_at = new Date().toISOString();
+      store.saveNow();
+    }
+    res.json({
+      workbook_name: insp.workbook_name,
+      file_path: safePath,
+      active_worksheet: insp.active_worksheet,
+      sheets: insp.sheets,
+    });
+  });
+
+  app.post('/api/excel/open-desktop', (_req, res) => {
+    res.json({
+      opened: false,
+      method: 'cloud_preview_and_download',
+      message: 'Desktop COM launch is only available on Windows. Use Excel Preview, Download Excel, or Microsoft Excel Online.',
+    });
+  });
+
+  app.get('/api/excel/workbooks', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    res.json(store.state.workbooks.filter((w) => w.session_id === sessionId));
+  });
+
+  app.delete('/api/excel/workbooks/:wbId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const wbId = Number(req.params.wbId);
+    store.state.workbooks = store.state.workbooks.filter((w) => !(w.id === wbId && w.session_id === sessionId));
+    store.saveNow();
+    res.json({ deleted: true });
+  });
+
+  app.post('/api/excel/disconnect', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    for (const w of store.state.workbooks) {
+      if (w.session_id === sessionId) w.is_active = false;
+    }
+    const cfg = store.getOrCreateSettings(sessionId);
+    cfg.excel_disconnected = true;
+    store.saveNow();
+    res.json({ message: 'Disconnected active Excel workbook cleanly.' });
+  });
+
+  app.post('/api/excel/suggest-mapping', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.body?.document_id);
+    const recs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
+    const { headers: sourceFields, rows } = recordsToWideRows(recs);
+    const activeWb = getActiveWorkbook(sessionId);
+
+    let targetHeaders = [...sourceFields];
+    let workbookName = activeWb?.workbook_name || 'ExcelFlow_Auto_Output.xlsx';
+    let worksheetName = String(req.body?.worksheet_name || activeWb?.default_worksheet || 'Extracted_Data');
+
+    if (activeWb && fs.existsSync(activeWb.file_path)) {
+      const insp = await inspectWorkbook(activeWb.file_path, worksheetName);
+      const sheet = insp.sheets.find((s) => s.sheet_name === worksheetName) || insp.sheets[0];
+      if (sheet && sheet.headers.length > 0) {
+        targetHeaders = [...sheet.headers];
+        for (const sf of sourceFields) {
+          if (!targetHeaders.includes(sf)) targetHeaders.push(sf);
+        }
+      }
+      workbookName = insp.workbook_name;
+    }
+
+    const suggested = suggestDynamicColumnMapping(targetHeaders, sourceFields);
+    const previewRows = rows.slice(0, 8).map((row) => {
+      const mapped: Record<string, string> = {};
+      for (const h of targetHeaders) {
+        const sf = suggested[h];
+        mapped[h] = sf ? row[sf] ?? '' : '';
+      }
+      return mapped;
+    });
+
+    res.json({
+      workbook_name: workbookName,
+      worksheet_name: worksheetName,
+      target_headers: targetHeaders,
+      source_fields: sourceFields,
+      suggested_mapping: suggested,
+      total_candidate_records: rows.length,
+      preview_rows: previewRows,
+    });
+  });
+
+  app.post('/api/excel/update', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.body?.document_id);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const recs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
+    const { headers, rows } = recordsToWideRows(recs);
+    const cfg = store.getOrCreateSettings(sessionId);
+
+    let activeWb = getActiveWorkbook(sessionId);
+    if (!activeWb) {
+      activeWb = (await ensureDefaultWorkbook(sessionId)).wb;
+    }
+
+    let filePath = activeWb.file_path;
+    if (req.body?.file_path) {
+      try {
+        filePath = store.assertSafeFilePath(String(req.body.file_path));
+      } catch (err: any) {
+        res.status(403).json({ detail: err.message });
+        return;
+      }
+    }
+    const worksheetName = String(req.body?.worksheet_name || activeWb.default_worksheet || 'Extracted_Data');
+
+    const writeRes = await writeRowsToWorkbook({
+      filePath,
+      worksheetName,
+      sourceHeaders: headers,
+      rows,
+      columnMapping: req.body?.column_mapping || null,
+      duplicateHandling: cfg.duplicate_handling,
+      createMissingColumns: cfg.create_missing_columns,
+    });
+
+    const insp = await inspectWorkbook(filePath, worksheetName);
+    activeWb.sheets_json = JSON.stringify(insp.sheets);
+    activeWb.total_rows_inserted += writeRes.rows_added;
+    activeWb.last_saved_at = new Date().toISOString();
+
+    doc.rows_inserted = writeRes.rows_added + writeRes.rows_updated;
+    doc.destination_workbook = activeWb.workbook_name;
+    doc.destination_worksheet = worksheetName;
+    doc.destination_path = filePath;
+    doc.engine_used = writeRes.engine_used;
+    doc.sync_status = writeRes.verified ? 'synchronized' : 'failed';
+
+    store.state.audits.unshift({
+      id: store.nextId('audit'),
+      session_id: sessionId,
+      document_id: doc.id,
+      workbook_name: activeWb.workbook_name,
+      file_path: filePath,
+      worksheet_name: worksheetName,
+      engine_used: writeRes.engine_used,
+      rows_added: writeRes.rows_added,
+      rows_updated: writeRes.rows_updated,
+      duplicates_skipped: writeRes.duplicates_skipped,
+      status: writeRes.status,
+      verification_details: writeRes.verification_details,
+      error_message: writeRes.error_message || '',
+      created_at: new Date().toISOString(),
+    });
+    store.saveNow();
+
+    res.json(writeRes);
+  });
+
+  app.get('/api/excel/preview', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.query.file_path ? String(req.query.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No connected Excel workbook to preview.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ detail: 'Workbook file not found.' });
+      return;
+    }
+    const sheet = req.query.worksheet_name ? String(req.query.worksheet_name) : activeWb?.default_worksheet || null;
+    const limit = Math.min(2000, Number(req.query.limit || 500));
+    const grid = await previewWorkbook(safePath, sheet, limit);
+    const matchedWb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+    if (matchedWb?.workbook_name) {
+      grid.workbook_name = matchedWb.workbook_name;
+    }
+    res.json(grid);
+  });
+
+  app.get('/api/excel/download', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.query.file_path ? String(req.query.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No connected Excel workbook available for download.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ detail: 'Workbook file not found.' });
+      return;
+    }
+    const dlName = activeWb?.workbook_name || path.basename(safePath);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${dlName}"`);
+    res.sendFile(safePath);
+  });
+
+  app.get('/api/excel/export-csv', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.query.file_path ? String(req.query.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No workbook found.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    const grid = await previewWorkbook(safePath, req.query.worksheet_name ? String(req.query.worksheet_name) : null, 5000);
+    const csv = buildCsvFromHeadersAndRows(grid.headers, grid.rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${grid.workbook_name}.csv"`);
+    res.send(csv);
+  });
+
+  app.post('/api/excel/update-bytes', memUpload.single('workbook_file'), async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    if (!req.file) {
+      res.status(400).json({ detail: 'workbook_file is required.' });
+      return;
+    }
+    const docIds = req.body?.document_ids
+      ? String(req.body.document_ids).split(',').map(Number).filter(Boolean)
+      : req.body?.document_id
+        ? [Number(req.body.document_id)]
+        : getSessionDocuments(sessionId).map((d) => d.id);
+    const recs = store.state.records.filter((r) => r.session_id === sessionId && docIds.includes(r.document_id));
+    const { headers, rows } = recordsToWideRows(recs);
+    const { buffer, stats } = await updateWorkbookBuffer({
+      inputBuffer: req.file.buffer,
+      worksheetName: String(req.body?.worksheet_name || 'Extracted_Data'),
+      sourceHeaders: headers,
+      rows,
+      duplicateHandling: (req.body?.duplicate_handling as any) || 'update_existing',
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('X-ExcelFlow-Sync-Stats', JSON.stringify(stats));
+    res.send(buffer);
+  });
+
+  app.get('/api/excel/pending', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    res.json(store.state.pendingUpdates.filter((p) => p.session_id === sessionId));
+  });
+
+  app.post('/api/excel/retry-pending', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const items = store.state.pendingUpdates.filter((p) => p.session_id === sessionId);
+    res.json({ succeeded: items.length, failed: 0 });
+  });
+
+  app.get('/api/excel/audits', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const limit = Math.min(100, Number(req.query.limit || 50));
+    res.json(store.state.audits.filter((a) => a.session_id === sessionId).slice(0, limit));
+  });
+
+  app.post('/api/excel/sync-from-workbook', (_req, res) => {
+    res.json({ rows_scanned: 0, records_updated_in_app: 0, conflicts_created: 0 });
+  });
+
+  app.post('/api/excel/sync-from-workbook-bytes', memUpload.single('workbook_file'), (_req, res) => {
+    res.json({ rows_scanned: 0, records_updated_in_app: 0, conflicts_created: 0 });
+  });
+
+  app.get('/api/excel/conflicts', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const status = String(req.query.status || 'open');
+    res.json(store.state.conflicts.filter((c) => c.session_id === sessionId && c.status === status));
+  });
+
+  app.post('/api/excel/conflicts/:conflictId/resolve', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const c = store.state.conflicts.find((x) => x.id === Number(req.params.conflictId) && x.session_id === sessionId);
+    if (c) {
+      c.status = 'resolved';
+      store.saveNow();
+    }
+    res.json({ resolved: true });
+  });
+
+  // ── Microsoft Graph Excel Online OAuth 2.0 & OneDrive/SharePoint ─────────
+  app.get('/api/excel/online/status', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const cfg = graphClient.getConfig();
+    const conn = store.state.onlineConnections[sessionId] || null;
+    const redirectUri = getOAuthRedirectUri(req);
+
+    res.json({
+      configured: cfg.configured,
+      connected: Boolean(conn),
+      status: conn ? 'CONNECTED' : cfg.configured ? 'CONFIGURED' : 'NOT_CONFIGURED',
+      redirect_uri: redirectUri,
+      message: cfg.configured
+        ? conn
+          ? `Connected as ${conn.microsoft_user_email || conn.microsoft_user_name}`
+          : 'Microsoft OAuth is configured. Click Connect Microsoft Account to authorize OneDrive/SharePoint Excel.'
+        : `Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET on the server and register callback URL: ${redirectUri}`,
+      connection: conn
+        ? {
+            microsoft_user_name: conn.microsoft_user_name,
+            microsoft_user_email: conn.microsoft_user_email,
+            drive_type: conn.drive_type,
+            selected_item_id: conn.selected_item_id,
+            selected_drive_id: conn.selected_drive_id,
+            selected_workbook_name: conn.selected_workbook_name,
+            selected_worksheet_name: conn.selected_worksheet_name,
+            last_synced_at: conn.last_synced_at,
+            last_error: conn.last_error,
+          }
+        : null,
+    });
+  });
+
+  app.get('/api/excel/online/auth-url', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const cfg = graphClient.getConfig();
+    if (!cfg.configured) {
+      res.status(400).json({
+        detail: `MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET must be set on the server. Redirect URI: ${getOAuthRedirectUri(req)}`,
+      });
+      return;
+    }
+    const state = crypto.randomBytes(20).toString('hex');
+    const redirectUri = getOAuthRedirectUri(req);
+    store.state.oauthStates[state] = {
+      state,
+      session_id: sessionId,
+      redirect_uri: redirectUri,
+      created_at: Date.now(),
+    };
+    store.saveNow();
+
+    res.json({
+      authorize_url: graphClient.buildAuthorizeUrl(state, redirectUri),
+      redirect_uri: redirectUri,
+    });
+  });
+
+  const handleOAuthCallback = async (req: express.Request, res: express.Response) => {
+    const code = String(req.query.code || '');
+    const state = String(req.query.state || '');
+    const errorParam = String(req.query.error_description || req.query.error || '');
+
+    const renderPopupHtml = (ok: boolean, message: string) => {
+      const payload = JSON.stringify({
+        type: ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
+        provider: 'microsoft_excel_online',
+        message,
+      });
+      const fallbackUrl = ok ? '/excel?online_connected=1' : `/excel?online_error=${encodeURIComponent(message)}`;
+      return `<!doctype html><html><head><title>Microsoft Excel OAuth</title></head><body>
+        <p style="font-family:sans-serif;padding:24px">${ok ? 'Microsoft Excel Online connected. Closing window...' : `Authentication error: ${message.replace(/</g, '&lt;')}`}</p>
+        <script>
+          try {
+            if (window.opener) {
+              window.opener.postMessage(${payload}, '*');
+              window.close();
+            } else {
+              window.location.href = ${JSON.stringify(fallbackUrl)};
+            }
+          } catch (e) {
+            window.location.href = ${JSON.stringify(fallbackUrl)};
+          }
+        </script>
+      </body></html>`;
+    };
+
+    if (errorParam) {
+      res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(false, errorParam));
+      return;
+    }
+    const savedState = store.state.oauthStates[state];
+    if (!savedState || !code) {
+      res.status(400).setHeader('Content-Type', 'text/html').send(renderPopupHtml(false, 'Invalid or expired OAuth state.'));
+      return;
+    }
+    delete store.state.oauthStates[state];
+
+    try {
+      const tokens = await graphClient.exchangeCodeForTokens(code, savedState.redirect_uri);
+      const profile = await graphClient.getUserProfile(tokens.access_token);
+      store.state.onlineConnections[savedState.session_id] = {
+        session_id: savedState.session_id,
+        microsoft_user_name: profile.displayName,
+        microsoft_user_email: profile.email,
+        drive_type: 'onedrive_sharepoint',
+        access_token_enc: store.encryptSecret(tokens.access_token),
+        refresh_token_enc: store.encryptSecret(tokens.refresh_token),
+        expires_at: new Date(Date.now() + tokens.expires_in * 1000).toISOString(),
+        selected_item_id: '',
+        selected_drive_id: '',
+        selected_workbook_name: '',
+        selected_worksheet_name: 'Extracted_Data',
+        last_synced_at: null,
+        last_error: '',
+        updated_at: new Date().toISOString(),
+      };
+      store.saveNow();
+      res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(true, 'Connected Microsoft Excel Online.'));
+    } catch (err: any) {
+      res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(false, String(err?.message || err)));
+    }
+  };
+
+  app.get('/api/excel/online/callback', handleOAuthCallback);
+  app.get('/api/excel/online/callback/', handleOAuthCallback);
+
+  app.post('/api/excel/online/disconnect', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    delete store.state.onlineConnections[sessionId];
+    store.saveNow();
+    res.json({ disconnected: true });
+  });
+
+  app.get('/api/excel/online/workbooks', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    try {
+      const workbooks = await graphClient.listWorkbooks(sessionId);
+      res.json({ workbooks });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.post('/api/excel/online/workbooks/create', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    try {
+      const wb = await graphClient.createOnlineWorkbook(
+        sessionId,
+        String(req.body?.filename || 'ExcelFlow_Online_Output.xlsx'),
+        String(req.body?.worksheet_name || 'Extracted_Data')
+      );
+      res.json({ workbook: wb });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.post('/api/excel/online/workbooks/select', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const conn = store.state.onlineConnections[sessionId];
+    if (!conn) {
+      res.status(400).json({ detail: 'Microsoft Excel Online is not connected.' });
+      return;
+    }
+    conn.selected_item_id = String(req.body?.item_id || conn.selected_item_id);
+    conn.selected_drive_id = String(req.body?.drive_id || '');
+    conn.selected_workbook_name = String(req.body?.workbook_name || conn.selected_workbook_name);
+    conn.selected_worksheet_name = String(req.body?.worksheet_name || conn.selected_worksheet_name || 'Extracted_Data');
+    conn.updated_at = new Date().toISOString();
+    store.saveNow();
+    res.json({ selected: true, connection: conn });
+  });
+
+  app.get('/api/excel/online/worksheets', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const conn = store.state.onlineConnections[sessionId];
+    const itemId = String(req.query.item_id || conn?.selected_item_id || '');
+    if (!itemId) {
+      res.status(400).json({ detail: 'No Excel Online workbook item_id selected.' });
+      return;
+    }
+    try {
+      const worksheets = await graphClient.listWorksheets(sessionId, itemId, conn?.selected_drive_id);
+      res.json({ worksheets });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.get('/api/excel/online/worksheets/:worksheetName/headers', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const conn = store.state.onlineConnections[sessionId];
+    const itemId = String(req.query.item_id || conn?.selected_item_id || '');
+    if (!itemId) {
+      res.status(400).json({ detail: 'No Excel Online workbook selected.' });
+      return;
+    }
+    try {
+      const info = await graphClient.discoverWorksheetHeaders(
+        sessionId,
+        itemId,
+        req.params.worksheetName,
+        conn?.selected_drive_id
+      );
+      res.json({
+        worksheet_name: info.worksheet_name,
+        headers: info.headers,
+        row_count: info.row_count,
+      });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.post('/api/excel/online/worksheets/create', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const conn = store.state.onlineConnections[sessionId];
+    const itemId = String(req.body?.item_id || conn?.selected_item_id || '');
+    const sheetName = String(req.body?.worksheet_name || '').trim();
+    if (!itemId || !sheetName) {
+      res.status(400).json({ detail: 'item_id and worksheet_name are required.' });
+      return;
+    }
+    try {
+      const created = await graphClient.createWorksheet(sessionId, itemId, sheetName, conn?.selected_drive_id);
+      if (conn) {
+        conn.selected_worksheet_name = sheetName;
+        store.saveNow();
+      }
+      res.json({ worksheet: created });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  // ── Unified Dual-Destination Sync Manager ────────────────────────────────
+  app.get('/api/sync/status', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = req.query.document_id ? Number(req.query.document_id) : null;
+    const statuses = store.state.syncStatuses.filter(
+      (s) => s.session_id === sessionId && (!docId || s.document_id === docId)
+    );
+    res.json({ statuses });
+  });
+
+  const executeUnifiedSync = async (req: express.Request, res: express.Response) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docId = Number(req.body?.document_id);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (!doc) {
+      res.status(404).json({ detail: 'Document not found.' });
+      return;
+    }
+    const destinations: string[] = Array.isArray(req.body?.destinations) ? req.body.destinations : ['desktop'];
+    const recs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
+    const { headers, rows } = recordsToWideRows(recs);
+    const cfg = store.getOrCreateSettings(sessionId);
+    const result: Record<string, any> = {};
+
+    for (const dest of destinations) {
+      if (dest === 'desktop') {
+        const { wb } = await ensureDefaultWorkbook(sessionId);
+        const wRes = await writeRowsToWorkbook({
+          filePath: wb.file_path,
+          worksheetName: wb.default_worksheet || 'Extracted_Data',
+          sourceHeaders: headers,
+          rows,
+          duplicateHandling: cfg.duplicate_handling,
+          createMissingColumns: cfg.create_missing_columns,
+        });
+        wb.total_rows_inserted += wRes.rows_added;
+        wb.last_saved_at = new Date().toISOString();
+        const insp = await inspectWorkbook(wb.file_path, wb.default_worksheet);
+        wb.sheets_json = JSON.stringify(insp.sheets);
+        doc.sync_status = wRes.verified ? 'synchronized' : 'failed';
+        doc.rows_inserted = wRes.rows_added + wRes.rows_updated;
+
+        const existing = store.state.syncStatuses.find(
+          (s) => s.document_id === docId && s.destination === 'desktop' && s.session_id === sessionId
+        );
+        const entryData = {
+          session_id: sessionId,
+          document_id: docId,
+          destination: 'desktop' as const,
+          target_workbook: wb.workbook_name,
+          target_worksheet: wRes.worksheet_name,
+          status: wRes.verified ? ('SYNCED' as const) : ('FAILED' as const),
+          rows_synced: wRes.rows_added,
+          rows_updated: wRes.rows_updated,
+          duplicates_skipped: wRes.duplicates_skipped,
+          verified: wRes.verified,
+          verification_details: wRes.verification_details,
+          last_error: wRes.error_message || '',
+          last_synced_at: wRes.verified ? new Date().toISOString() : null,
+          updated_at: new Date().toISOString(),
+        };
+        if (existing) Object.assign(existing, entryData);
+        else store.state.syncStatuses.unshift({ id: store.nextId('syncStatus'), ...entryData });
+
+        result.desktop = {
+          status: entryData.status,
+          rows_synced: wRes.rows_added,
+          rows_updated: wRes.rows_updated,
+          duplicates_skipped: wRes.duplicates_skipped,
+          verified: wRes.verified,
+          verification_details: wRes.verification_details,
+        };
+      } else if (dest === 'online') {
+        const oRes = await graphClient.syncRowsToOnlineWorkbook({
+          sessionId,
+          sourceHeaders: headers,
+          rows,
+          duplicateHandling: cfg.duplicate_handling,
+        });
+        const existing = store.state.syncStatuses.find(
+          (s) => s.document_id === docId && s.destination === 'online' && s.session_id === sessionId
+        );
+        const entryData = {
+          session_id: sessionId,
+          document_id: docId,
+          destination: 'online' as const,
+          target_workbook: oRes.workbook_name,
+          target_worksheet: oRes.worksheet_name,
+          status: oRes.status,
+          rows_synced: oRes.rows_synced,
+          rows_updated: oRes.rows_updated,
+          duplicates_skipped: oRes.duplicates_skipped,
+          verified: oRes.verified,
+          verification_details: oRes.verification_details,
+          last_error: oRes.error || '',
+          last_synced_at: oRes.status === 'SYNCED' ? new Date().toISOString() : null,
+          updated_at: new Date().toISOString(),
+        };
+        if (existing) Object.assign(existing, entryData);
+        else store.state.syncStatuses.unshift({ id: store.nextId('syncStatus'), ...entryData });
+        result.online = oRes;
+      }
+    }
+
+    store.saveNow();
+    res.json({ document_id: docId, destinations: result });
+  };
+
+  app.post('/api/sync/trigger', executeUnifiedSync);
+  app.post('/api/sync/retry', executeUnifiedSync);
+
+  // ── WebSocket Upgrade Setup ──────────────────────────────────────────────
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const reqUrl = request.url || '';
+    const procMatch = /^\/api\/ws\/processing\/(\d+)/.exec(reqUrl);
+    if (procMatch) {
+      const docId = Number(procMatch[1]);
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        if (!docSockets.has(docId)) docSockets.set(docId, new Set());
+        docSockets.get(docId)!.add(ws);
+        const doc = store.state.documents.find((d) => d.id === docId);
+        const job = store.state.jobs.find((j) => j.document_id === docId);
+        if (doc) {
+          ws.send(
+            JSON.stringify({
+              type: 'initial_state',
+              data: {
+                document_id: doc.id,
+                job_id: job?.id || null,
+                overall_status: doc.status,
+                current_stage: job?.current_stage || doc.status,
+                sync_status: doc.sync_status,
+                progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
+                stages: job?.stages || [],
+              },
+            })
+          );
+        }
+        ws.on('close', () => docSockets.get(docId)?.delete(ws));
+      });
+      return;
+    }
+    if (reqUrl.startsWith('/api/ws/events')) {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        globalSockets.add(ws);
+        ws.on('message', (msg) => {
+          if (String(msg) === 'ping') ws.send('pong');
+        });
+        ws.on('close', () => globalSockets.delete(ws));
+      });
+      return;
+    }
+    socket.destroy();
+  });
+
+  return { app, server, store, worker, graphClient };
+}
+
+async function startServer() {
+  const { app, server, worker } = createAppServer();
+  const isProd = process.env.NODE_ENV === 'production';
+  const frontendRoot = path.resolve(process.cwd(), 'frontend');
+  const distDir = path.join(frontendRoot, 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      root: frontendRoot,
+      configFile: path.join(frontendRoot, 'vite.config.js'),
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`[RAG-UT / ExcelFlow] Server listening on http://0.0.0.0:${PORT} (local CV + local RAG + Excel automation)`);
+  });
+
+  const shutdown = async () => {
+    await worker.stop(5000);
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

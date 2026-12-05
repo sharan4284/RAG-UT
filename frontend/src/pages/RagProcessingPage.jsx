@@ -147,7 +147,7 @@ export default function RagProcessingPage() {
               Open in Extracted Data
             </Link>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(225px, 1fr))', gap: 10 }}>
             {CANONICAL_STAGES.map((st) => {
               const info = completedStages.get(st);
               const badgeCls = !info
@@ -158,10 +158,10 @@ export default function RagProcessingPage() {
                 ? 'badge-danger'
                 : 'badge-warning';
               return (
-                <div key={st} style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--glass-border)', background: 'var(--bg-subtle)', fontSize: '0.78rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                    <strong style={{ fontFamily: 'monospace', fontSize: '0.72rem' }}>{st.toUpperCase()}</strong>
-                    <span className={`badge ${badgeCls}`}>
+                <div key={st} style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--glass-border)', background: 'var(--bg-subtle)', fontSize: '0.78rem', overflow: 'hidden', minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ fontFamily: 'monospace', fontSize: '0.71rem', wordBreak: 'break-word' }}>{st.toUpperCase()}</strong>
+                    <span className={`badge ${badgeCls}`} style={{ flexShrink: 0 }}>
                       {info?.status === 'completed' ? <CheckCircle2 size={10} /> : info?.status === 'failed' ? <AlertCircle size={10} /> : <Clock size={10} />}
                       {info?.status || 'pending'}
                     </span>

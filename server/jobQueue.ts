@@ -1,0 +1,629 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import type {
+  PersistentStore,
+  ProcessingJobRecord,
+  RailwaySignalRecord,
+  UnifiedSyncStatusRecord,
+} from './store.ts';
+import { parseUploadedDocument } from './documentParser.ts';
+import {
+  buildStructureAwareChunks,
+  classifyDocumentDomain,
+  extractStructuredRecords,
+  invalidateBm25Cache,
+  runHybridRagQuery,
+} from './ragEngine.ts';
+import {
+  createOrEnsureWorkbook,
+  inspectWorkbook,
+  MicrosoftGraphExcelClient,
+  recordsToWideRows,
+  writeRowsToWorkbook,
+} from './excelEngine.ts';
+
+export type StageBroadcastFn = (event: {
+  document_id: number;
+  job_id: string;
+  stage: string;
+  status: 'running' | 'completed' | 'failed' | 'needs_review';
+  message: string;
+  timestamp: string;
+  data?: Record<string, unknown>;
+}) => void;
+
+export class BackgroundJobWorker {
+  private readonly store: PersistentStore;
+  private readonly graphClient: MicrosoftGraphExcelClient;
+  private readonly broadcast: StageBroadcastFn;
+  private running = false;
+  private shuttingDown = false;
+  private activeCount = 0;
+  private readonly maxConcurrency: number;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private recoveredJobsCount = 0;
+  private startedAt = Date.now();
+  private customStepHook?: (job: ProcessingJobRecord) => Promise<void>;
+
+  constructor(params: {
+    store: PersistentStore;
+    graphClient: MicrosoftGraphExcelClient;
+    broadcast?: StageBroadcastFn;
+    maxConcurrency?: number;
+    customStepHook?: (job: ProcessingJobRecord) => Promise<void>;
+  }) {
+    this.store = params.store;
+    this.graphClient = params.graphClient;
+    this.broadcast = params.broadcast || (() => {});
+    this.maxConcurrency = params.maxConcurrency || 2;
+    this.customStepHook = params.customStepHook;
+  }
+
+  public start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.shuttingDown = false;
+    this.startedAt = Date.now();
+    this.recoveredJobsCount = this.store.recoverInterruptedJobs();
+    this.pollTimer = setInterval(() => {
+      this.drainQueue();
+    }, 150);
+    this.drainQueue();
+  }
+
+  public async stop(timeoutMs = 5000): Promise<void> {
+    this.shuttingDown = true;
+    this.running = false;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (this.activeCount > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    this.store.saveNow();
+  }
+
+  public getTelemetry() {
+    const mem = process.memoryUsage();
+    const queued = this.store.state.jobs.filter((j) => j.status === 'queued').length;
+    const processing = this.store.state.jobs.filter((j) => j.status === 'processing').length;
+    return {
+      status: this.running ? 'RUNNING' : 'STOPPED',
+      queue_backend: 'persistent_disk_queue',
+      concurrency: this.maxConcurrency,
+      active_jobs: this.activeCount,
+      queued_jobs: queued,
+      processing_jobs: processing,
+      recovered_jobs: this.recoveredJobsCount,
+      uptime_seconds: Math.floor((Date.now() - this.startedAt) / 1000),
+      memory_mb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+    };
+  }
+
+  public enqueueDocumentJob(params: {
+    documentId: number;
+    sessionId: string;
+    options?: ProcessingJobRecord['options'];
+    idempotencyKey?: string;
+  }): ProcessingJobRecord {
+    const { documentId, sessionId, options = {} } = params;
+    const idemKey =
+      params.idempotencyKey ||
+      crypto.createHash('sha1').update(`${sessionId}:${documentId}:${JSON.stringify(options)}`).digest('hex');
+
+    const existingActive = this.store.state.jobs.find(
+      (j) =>
+        j.document_id === documentId &&
+        j.session_id === sessionId &&
+        (j.status === 'queued' || j.status === 'processing')
+    );
+    if (existingActive) return existingActive;
+
+    const nowIso = new Date().toISOString();
+    const job: ProcessingJobRecord = {
+      id: `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      document_id: documentId,
+      session_id: sessionId,
+      status: 'queued',
+      current_stage: 'uploaded',
+      sync_status: 'queued',
+      progress_percent: 5,
+      attempts: 0,
+      max_attempts: 3,
+      idempotency_key: idemKey,
+      options,
+      stages: [
+        {
+          stage: 'uploaded',
+          status: 'completed',
+          message: 'Document persisted to storage and queued for background RAG + Excel pipeline.',
+          job_id: '',
+          timestamp: nowIso,
+        },
+      ],
+      error_message: '',
+      created_at: nowIso,
+      started_at: null,
+      heartbeat_at: nowIso,
+      completed_at: null,
+    };
+    job.stages[0].job_id = job.id;
+
+    const doc = this.store.state.documents.find((d) => d.id === documentId);
+    if (doc) {
+      doc.status = 'queued';
+      doc.sync_status = 'queued';
+    }
+    this.store.state.jobs.unshift(job);
+    this.store.saveNow();
+    this.drainQueue();
+    return job;
+  }
+
+  public async waitForJob(jobId: string, timeoutMs = 30000): Promise<ProcessingJobRecord | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const job = this.store.state.jobs.find((j) => j.id === jobId);
+      if (!job) return undefined;
+      if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+        return job;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return this.store.state.jobs.find((j) => j.id === jobId);
+  }
+
+  private drainQueue(): void {
+    if (this.shuttingDown) return;
+    while (this.activeCount < this.maxConcurrency) {
+      const next = [...this.store.state.jobs]
+        .reverse()
+        .find((j) => j.status === 'queued');
+      if (!next) break;
+      next.status = 'processing';
+      next.attempts += 1;
+      next.started_at = next.started_at || new Date().toISOString();
+      next.heartbeat_at = new Date().toISOString();
+      this.store.saveNow();
+      this.activeCount += 1;
+
+      this.executeJob(next)
+        .catch(() => {})
+        .finally(() => {
+          this.activeCount -= 1;
+          this.drainQueue();
+        });
+    }
+  }
+
+  private recordStage(
+    job: ProcessingJobRecord,
+    stage: string,
+    status: 'running' | 'completed' | 'failed' | 'needs_review',
+    message: string,
+    progressPercent: number,
+    syncStatus?: string
+  ): void {
+    const ts = new Date().toISOString();
+    job.current_stage = stage;
+    job.progress_percent = progressPercent;
+    job.heartbeat_at = ts;
+    if (syncStatus) job.sync_status = syncStatus;
+    job.stages.push({ stage, status, message, job_id: job.id, timestamp: ts });
+    this.store.scheduleSave();
+    this.broadcast({
+      document_id: job.document_id,
+      job_id: job.id,
+      stage,
+      status,
+      message,
+      timestamp: ts,
+      data: {
+        progress_percent: progressPercent,
+        sync_status: job.sync_status,
+      },
+    });
+  }
+
+  private upsertSyncStatus(rec: Omit<UnifiedSyncStatusRecord, 'id' | 'updated_at'>): UnifiedSyncStatusRecord {
+    const nowIso = new Date().toISOString();
+    const existing = this.store.state.syncStatuses.find(
+      (s) => s.document_id === rec.document_id && s.destination === rec.destination && s.session_id === rec.session_id
+    );
+    if (existing) {
+      Object.assign(existing, rec, { updated_at: nowIso });
+      this.store.scheduleSave();
+      return existing;
+    }
+    const created: UnifiedSyncStatusRecord = {
+      id: this.store.nextId('syncStatus'),
+      ...rec,
+      updated_at: nowIso,
+    };
+    this.store.state.syncStatuses.unshift(created);
+    this.store.scheduleSave();
+    return created;
+  }
+
+  private async executeJob(job: ProcessingJobRecord): Promise<void> {
+    const t0 = performance.now();
+    const doc = this.store.state.documents.find((d) => d.id === job.document_id);
+    if (!doc) {
+      job.status = 'failed';
+      job.error_message = 'Document record not found.';
+      this.store.saveNow();
+      return;
+    }
+    doc.status = 'processing';
+    doc.sync_status = 'processing';
+    doc.error_message = '';
+
+    try {
+      if (this.customStepHook) {
+        await this.customStepHook(job);
+      }
+
+      this.recordStage(job, 'validating', 'completed', `Validated ${doc.filename} (${(doc.file_size / 1024).toFixed(1)} KB).`, 10);
+      this.recordStage(job, 'reading', 'running', `Parsing ${doc.file_type.toUpperCase()} structure locally...`, 18);
+
+      const parsed = await parseUploadedDocument({
+        documentId: doc.id,
+        filePath: doc.stored_path,
+        filename: doc.filename,
+        outputsDir: this.store.outputsDir,
+        pdfPassword: job.options.pdf_password,
+      });
+
+      if (job.status === 'cancelled') return;
+
+      // Clean previous extraction artifacts for idempotent reprocessing
+      this.store.state.tables = this.store.state.tables.filter((t) => t.document_id !== doc.id);
+      this.store.state.records = this.store.state.records.filter((r) => r.document_id !== doc.id);
+      this.store.state.signals = this.store.state.signals.filter((s) => s.document_id !== doc.id);
+      this.store.state.diagrams = this.store.state.diagrams.filter((d) => d.document_id !== doc.id);
+      this.store.state.ragChunks = this.store.state.ragChunks.filter((c) => c.document_id !== doc.id);
+
+      doc.content_hash = parsed.contentHash;
+      const dupDoc = this.store.state.documents.find(
+        (d) => d.id !== doc.id && d.session_id === doc.session_id && d.content_hash === parsed.contentHash
+      );
+      doc.duplicate_of_document_id = dupDoc ? dupDoc.id : null;
+      doc.page_count = Math.max(1, parsed.pages.length);
+      doc.failed_pages = parsed.failedPages;
+      this.store.state.documentPages[String(doc.id)] = parsed.pages;
+
+      this.recordStage(job, 'reading', 'completed', `Read ${doc.page_count} page(s) cleanly.`, 26);
+      this.recordStage(job, 'ocr', 'completed', `Local OCR/text extractor completed (${parsed.pages.reduce((s, p) => s + p.word_count, 0)} words).`, 34);
+
+      const storedTables = parsed.tables.map((t) => ({
+        id: this.store.nextId('table'),
+        document_id: doc.id,
+        ...t,
+      }));
+      this.store.state.tables.push(...storedTables);
+      doc.tables_detected = storedTables.length;
+      this.recordStage(job, 'table_extraction', 'completed', `Detected ${storedTables.length} structured table(s).`, 42);
+
+      const storedDiagrams = parsed.diagrams.map((d) => ({
+        id: this.store.nextId('diagram'),
+        document_id: doc.id,
+        ...d,
+      }));
+      this.store.state.diagrams.push(...storedDiagrams);
+
+      const storedSignals: RailwaySignalRecord[] = [];
+      const nowIso = new Date().toISOString();
+      for (const sa of parsed.signalAnalyses) {
+        for (const h of sa.result.heads) {
+          storedSignals.push({
+            id: this.store.nextId('signal'),
+            document_id: doc.id,
+            session_id: doc.session_id,
+            signal_head_number: h.signal_head_number,
+            signal_id: h.signal_id,
+            signal_type: h.signal_type,
+            visible_light_color: h.visible_light_color,
+            illumination_status: h.illumination_status,
+            light_position: h.light_position,
+            number_of_visible_aspects: h.number_of_visible_aspects,
+            confidence_score: h.confidence_score,
+            verification_status: 'REVIEW_REQUIRED',
+            extracted_text: h.extracted_text,
+            image_url: sa.imageUrl,
+            image_width: sa.result.image_width,
+            image_height: sa.result.image_height,
+            bbox: h.bbox,
+            detected_lenses: h.detected_lenses,
+            detected_boards: h.detected_boards,
+            safety_notice: h.safety_notice,
+            created_at: nowIso,
+          });
+        }
+      }
+      this.store.state.signals.push(...storedSignals);
+      doc.signals_detected = storedSignals.length;
+      this.recordStage(
+        job,
+        'vision_analysis',
+        storedSignals.length > 0 ? 'needs_review' : 'completed',
+        storedSignals.length > 0
+          ? `Local CV detected ${storedSignals.length} railway signal head(s) (${storedSignals.map((s) => s.visible_light_color).join(', ')}). Marked REVIEW_REQUIRED.`
+          : `Local vision inspected ${storedDiagrams.length} diagram(s).`,
+        52
+      );
+
+      // Classify domain + build structure-aware chunks + 384-d embeddings
+      const fullText = parsed.pages.map((p) => p.text).join('\n');
+      doc.domain = classifyDocumentDomain(doc.filename, fullText, storedSignals.length);
+
+      const chunks = buildStructureAwareChunks({
+        documentId: doc.id,
+        sessionId: doc.session_id,
+        filename: doc.filename,
+        pages: parsed.pages,
+        tables: storedTables,
+        signals: storedSignals,
+      });
+      this.recordStage(job, 'chunking', 'completed', `Created ${chunks.length} structure-aware chunk(s).`, 60);
+      this.recordStage(job, 'embeddings', 'completed', `Generated ${chunks.length} local 384-d normalized embeddings.`, 66);
+
+      this.store.state.ragChunks.push(...chunks);
+      invalidateBm25Cache(doc.session_id);
+      this.recordStage(job, 'vector_storage', 'completed', `Persisted ${chunks.length} vectors to local index.`, 72);
+
+      // Grounded contextual retrieval log
+      const seedQuery =
+        storedSignals.length > 0
+          ? 'railway signal visible light color aspect confidence verification'
+          : job.options.target_fields || `${doc.domain.replace(/_/g, ' ')} key values tables totals`;
+      const retrievalRes = runHybridRagQuery({
+        sessionId: doc.session_id,
+        chunks,
+        query: seedQuery,
+        topK: 4,
+        scopeKey: `doc_${doc.id}`,
+      });
+      this.store.state.ragLogs.unshift({
+        id: this.store.nextId('ragLog'),
+        document_id: doc.id,
+        session_id: doc.session_id,
+        query_text: seedQuery,
+        retrieval_strategy: retrievalRes.retrieval_strategy,
+        analysis_provider: retrievalRes.analysis_provider,
+        retrieved_count: retrievalRes.retrieved_count,
+        context_summary: retrievalRes.grounded_answer.slice(0, 260),
+        created_at: new Date().toISOString(),
+      });
+      this.recordStage(job, 'retrieval', 'completed', `Hybrid BM25+Cosine RRF retrieved ${retrievalRes.retrieved_count} grounding chunk(s) in ${retrievalRes.latency_ms}ms.`, 78);
+
+      // Structured extraction & validation
+      const extracted = extractStructuredRecords({
+        documentId: doc.id,
+        sessionId: doc.session_id,
+        filename: doc.filename,
+        domain: doc.domain,
+        pages: parsed.pages,
+        tables: storedTables,
+        signals: storedSignals,
+        targetFields: job.options.target_fields,
+        nextRecordId: () => this.store.nextId('record'),
+      });
+      this.store.state.records.push(...extracted);
+      doc.records_extracted = extracted.length;
+      this.recordStage(job, 'structured_extraction', 'completed', `Extracted ${extracted.length} structured field record(s).`, 83);
+
+      const reviewCount = extracted.filter((r) => r.validation_status === 'needs_review').length;
+      this.recordStage(
+        job,
+        'validation',
+        reviewCount > 0 ? 'needs_review' : 'completed',
+        reviewCount > 0
+          ? `Validated ${extracted.length} record(s); ${reviewCount} flagged for human review.`
+          : `All ${extracted.length} extracted record(s) validated.`,
+        87
+      );
+
+      // Automatic Excel Sync (Local/Desktop Workbook + Optional Microsoft Excel Online)
+      const cfg = this.store.getOrCreateSettings(doc.session_id);
+      const effectiveMode = (job.options.operating_mode || cfg.operating_mode || 'auto') as 'auto' | 'review';
+
+      if (effectiveMode === 'review') {
+        doc.sync_status = 'awaiting_review';
+        this.recordStage(job, 'excel_mapping', 'completed', 'Review mode active — awaiting user approval before Excel sync.', 95, 'awaiting_review');
+      } else {
+        const { headers: sourceHeaders, rows: wideRows } = recordsToWideRows(extracted);
+        this.recordStage(job, 'excel_mapping', 'completed', `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s).`, 90);
+
+        let anySynced = false;
+        // Destination 1: Local / Workspace Excel Workbook (.xlsx)
+        if (cfg.auto_sync_desktop !== false && !cfg.excel_disconnected) {
+          const defaultPath = path.join(this.store.workbooksDir, `${doc.session_id}_ExcelFlow_Auto_Output.xlsx`);
+          let activeWb = this.store.state.workbooks.find(
+            (w) => w.session_id === doc.session_id && w.is_active
+          );
+          if (!activeWb) {
+            const insp = await createOrEnsureWorkbook(defaultPath, cfg.default_worksheet_name || 'Extracted_Data');
+            // Re-check after await in case a concurrent job just registered the default workbook
+            activeWb = this.store.state.workbooks.find(
+              (w) => w.session_id === doc.session_id && (w.is_active || w.file_path === defaultPath)
+            );
+            if (!activeWb) {
+              activeWb = {
+                id: this.store.nextId('workbook'),
+                session_id: doc.session_id,
+                workbook_name: 'ExcelFlow_Auto_Output.xlsx',
+                file_path: defaultPath,
+                default_worksheet: insp.active_worksheet,
+                is_active: true,
+                operating_mode: cfg.operating_mode,
+                separate_worksheet_per_doc: cfg.separate_worksheet_per_doc,
+                duplicate_handling: cfg.duplicate_handling,
+                create_missing_columns: cfg.create_missing_columns,
+                total_rows_inserted: 0,
+                sheets_json: JSON.stringify(insp.sheets),
+                last_saved_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+              };
+              this.store.state.workbooks.push(activeWb);
+              cfg.default_workbook_path = defaultPath;
+              cfg.default_workbook_name = activeWb.workbook_name;
+            }
+          }
+
+          const targetPath = job.options.workbook_path || activeWb.file_path;
+          const baseSheet = job.options.worksheet_name || activeWb.default_worksheet || 'Extracted_Data';
+          const targetSheet = cfg.separate_worksheet_per_doc
+            ? `Doc_${doc.id}_${path.basename(doc.filename, path.extname(doc.filename))}`.replace(/[\[\]*?:/\\]/g, '_').slice(0, 31)
+            : baseSheet;
+
+          this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to ${activeWb.workbook_name} [${targetSheet}]...`, 92);
+          const writeRes = await writeRowsToWorkbook({
+            filePath: targetPath,
+            worksheetName: targetSheet,
+            sourceHeaders,
+            rows: wideRows,
+            duplicateHandling: cfg.duplicate_handling,
+            createMissingColumns: cfg.create_missing_columns,
+          });
+          this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to ${targetSheet}.`, 94);
+          this.recordStage(job, 'workbook_saving', 'completed', `Atomically saved ${activeWb.workbook_name}.`, 96);
+          this.recordStage(job, 'cell_verification', writeRes.verified ? 'completed' : 'failed', writeRes.verification_details, 98);
+
+          const updatedInsp = await inspectWorkbook(targetPath, targetSheet);
+          activeWb.sheets_json = JSON.stringify(updatedInsp.sheets);
+          activeWb.total_rows_inserted += writeRes.rows_added;
+          activeWb.last_saved_at = new Date().toISOString();
+
+          doc.rows_inserted = writeRes.rows_added + writeRes.rows_updated;
+          doc.destination_workbook = activeWb.workbook_name;
+          doc.destination_worksheet = targetSheet;
+          doc.destination_path = targetPath;
+          doc.engine_used = writeRes.engine_used;
+          doc.sync_status = writeRes.verified ? 'synchronized' : 'failed';
+          anySynced = writeRes.verified;
+
+          for (const rec of extracted) {
+            rec.synced_to_excel = writeRes.verified;
+          }
+
+          this.store.state.audits.unshift({
+            id: this.store.nextId('audit'),
+            session_id: doc.session_id,
+            document_id: doc.id,
+            workbook_name: activeWb.workbook_name,
+            file_path: targetPath,
+            worksheet_name: targetSheet,
+            engine_used: writeRes.engine_used,
+            rows_added: writeRes.rows_added,
+            rows_updated: writeRes.rows_updated,
+            duplicates_skipped: writeRes.duplicates_skipped,
+            status: writeRes.verified ? 'synchronized' : 'failed',
+            verification_details: writeRes.verification_details,
+            error_message: writeRes.error_message || '',
+            created_at: new Date().toISOString(),
+          });
+
+          this.upsertSyncStatus({
+            session_id: doc.session_id,
+            document_id: doc.id,
+            destination: 'desktop',
+            target_workbook: activeWb.workbook_name,
+            target_worksheet: targetSheet,
+            status: writeRes.verified ? 'SYNCED' : 'FAILED',
+            rows_synced: writeRes.rows_added,
+            rows_updated: writeRes.rows_updated,
+            duplicates_skipped: writeRes.duplicates_skipped,
+            verified: writeRes.verified,
+            verification_details: writeRes.verification_details,
+            last_error: writeRes.error_message || '',
+            last_synced_at: writeRes.verified ? new Date().toISOString() : null,
+          });
+        }
+
+        // Destination 2: Microsoft Excel Online (Graph API) when user connected & enabled
+        const onlineConn = this.store.state.onlineConnections[doc.session_id];
+        if (cfg.auto_sync_online && onlineConn?.selected_item_id) {
+          const onlineRes = await this.graphClient.syncRowsToOnlineWorkbook({
+            sessionId: doc.session_id,
+            sourceHeaders,
+            rows: wideRows,
+            duplicateHandling: cfg.duplicate_handling,
+          });
+          this.upsertSyncStatus({
+            session_id: doc.session_id,
+            document_id: doc.id,
+            destination: 'online',
+            target_workbook: onlineRes.workbook_name,
+            target_worksheet: onlineRes.worksheet_name,
+            status: onlineRes.status,
+            rows_synced: onlineRes.rows_synced,
+            rows_updated: onlineRes.rows_updated,
+            duplicates_skipped: onlineRes.duplicates_skipped,
+            verified: onlineRes.verified,
+            verification_details: onlineRes.verification_details,
+            last_error: onlineRes.error || '',
+            last_synced_at: onlineRes.status === 'SYNCED' ? new Date().toISOString() : null,
+          });
+          if (onlineRes.status === 'SYNCED') {
+            anySynced = true;
+            if (!doc.destination_workbook) {
+              doc.destination_workbook = onlineRes.workbook_name;
+              doc.destination_worksheet = onlineRes.worksheet_name;
+              doc.engine_used = 'microsoft_graph_api';
+            }
+          }
+        }
+
+        if (!anySynced && doc.sync_status === 'processing') {
+          doc.sync_status = 'pending';
+        }
+      }
+
+      doc.status = 'completed';
+      doc.processing_time_ms = Number((performance.now() - t0).toFixed(2));
+      doc.completed_at = new Date().toISOString();
+      job.status = 'completed';
+      job.completed_at = doc.completed_at;
+      this.recordStage(
+        job,
+        'completed',
+        'completed',
+        `Completed in ${doc.processing_time_ms}ms (${doc.records_extracted} records, ${doc.signals_detected} signals, sync: ${doc.sync_status}).`,
+        100,
+        doc.sync_status
+      );
+      this.store.saveNow();
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const isNonRetryable = msg.includes('PASSWORD_REQUIRED') || msg.includes('Access denied');
+
+      if (!isNonRetryable && job.attempts < job.max_attempts) {
+        const delayMs = 200 * 2 ** (job.attempts - 1);
+        job.status = 'queued';
+        job.error_message = `Transient error (attempt ${job.attempts}/${job.max_attempts}): ${msg}`;
+        this.recordStage(
+          job,
+          'retrying',
+          'running',
+          `Transient failure (${msg}); retrying attempt ${job.attempts + 1}/${job.max_attempts} after ${delayMs}ms.`,
+          job.progress_percent,
+          'queued'
+        );
+        this.store.saveNow();
+        await new Promise((r) => setTimeout(r, delayMs));
+        return;
+      }
+
+      doc.status = 'failed';
+      doc.sync_status = 'failed';
+      doc.error_message = msg;
+      job.status = 'failed';
+      job.error_message = msg;
+      job.completed_at = new Date().toISOString();
+      this.recordStage(job, 'error', 'failed', msg, job.progress_percent, 'failed');
+      this.store.saveNow();
+    }
+  }
+}

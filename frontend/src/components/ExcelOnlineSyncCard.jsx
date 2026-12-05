@@ -6,7 +6,7 @@ import {
 import {
   getExcelOnlineStatus, getExcelOnlineAuthUrl, disconnectExcelOnline,
   listOnlineWorkbooks, createOnlineWorkbook, selectOnlineWorkbook,
-  listOnlineWorksheets, createOnlineWorksheet, getUnifiedSyncStatus,
+  listOnlineWorksheets, discoverOnlineWorksheetHeaders, createOnlineWorksheet, getUnifiedSyncStatus,
   triggerUnifiedSync, retryUnifiedSync, listDocuments, updateUserSettings,
   formatApiError
 } from '../services/api';
@@ -24,6 +24,7 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
   const [onlineStatus, setOnlineStatus] = useState(null);
   const [workbooks, setWorkbooks] = useState([]);
   const [worksheets, setWorksheets] = useState([]);
+  const [discoveredHeaders, setDiscoveredHeaders] = useState(null);
   const [syncStatuses, setSyncStatuses] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [selectedDocId, setSelectedDocId] = useState('');
@@ -50,10 +51,16 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         if (st.connection?.selected_item_id) {
           const wss = await listOnlineWorksheets(st.connection.selected_item_id).catch(() => ({ worksheets: [] }));
           setWorksheets(wss.worksheets || []);
+          const sheetName = st.connection.selected_worksheet_name || wss.worksheets?.[0]?.name;
+          if (sheetName) {
+            const hdrs = await discoverOnlineWorksheetHeaders(sheetName, st.connection.selected_item_id).catch(() => null);
+            setDiscoveredHeaders(hdrs);
+          }
         }
       } else {
         setWorkbooks([]);
         setWorksheets([]);
+        setDiscoveredHeaders(null);
       }
     } catch (err) {
       if (onGlobalBanner) onGlobalBanner({ type: 'danger', text: formatApiError(err) });
@@ -68,6 +75,17 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
     } else if (params.get('online_error') && onGlobalBanner) {
       onGlobalBanner({ type: 'danger', text: `Microsoft OAuth error: ${params.get('online_error')}` });
     }
+
+    const handleOAuthMessage = (event) => {
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        onGlobalBanner?.({ type: 'success', text: 'Microsoft Excel Online account connected securely via OAuth 2.0.' });
+        loadOnlineAndSync();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        onGlobalBanner?.({ type: 'danger', text: `Microsoft OAuth failed: ${event.data.message || 'Authorization declined.'}` });
+      }
+    };
+    window.addEventListener('message', handleOAuthMessage);
+    return () => window.removeEventListener('message', handleOAuthMessage);
   }, []);
 
   const handleConnectOAuth = async () => {
@@ -75,7 +93,10 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
       setBusy(true);
       const res = await getExcelOnlineAuthUrl();
       if (res?.authorize_url) {
-        window.location.href = res.authorize_url;
+        const popup = window.open(res.authorize_url, 'ms_excel_oauth', 'width=620,height=720');
+        if (!popup) {
+          onGlobalBanner?.({ type: 'warning', text: 'Allow popups for this site to complete Microsoft OAuth sign-in.' });
+        }
       }
     } catch (err) {
       onGlobalBanner?.({ type: 'warning', text: formatApiError(err) });
@@ -263,6 +284,19 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
               <span><strong>Worksheet:</strong> {conn.selected_worksheet_name || 'Extracted_Data'}</span>
               <span><strong>Last Synced:</strong> {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : 'Never'}</span>
             </div>
+
+            {discoveredHeaders && (
+              <div style={{ fontSize: '0.78rem', padding: '8px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                <strong>Discovered Headers ({discoveredHeaders.row_count} existing rows):</strong>
+                {(discoveredHeaders.headers || []).length > 0 ? (
+                  discoveredHeaders.headers.map((h) => (
+                    <span key={h} className="badge badge-neutral" style={{ fontFamily: 'monospace', fontSize: '0.72rem' }}>{h}</span>
+                  ))
+                ) : (
+                  <span style={{ color: 'var(--text-muted)' }}>Empty worksheet — headers will be auto-created on first sync</span>
+                )}
+              </div>
+            )}
 
             {conn.last_error && <div className="alerts alert-danger">Last Online Sync Error: {conn.last_error}</div>}
 

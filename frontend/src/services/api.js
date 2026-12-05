@@ -8,8 +8,9 @@ const RAW_WS_URL = (import.meta.env.VITE_WS_URL || '').trim().replace(/\/+$/, ''
 const RUNTIME_API_KEY = 'excelflow_runtime_api_url';
 const DEFAULT_CLOUD_API_URL = 'https://excelflow-backend.onrender.com';
 
-function isLocalHostname(host) {
-  return /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(host || '');
+function isSameOriginHost(host) {
+  return /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(host || '') ||
+    /\.run\.app$/i.test(host || '');
 }
 
 function normalizeApiOrigin(raw) {
@@ -31,7 +32,7 @@ export function getEffectiveApiOrigin() {
     }
     const stored = normalizeApiOrigin(window.localStorage.getItem(RUNTIME_API_KEY) || '');
     if (stored) return stored;
-    if (typeof window !== 'undefined' && window.location?.hostname && !isLocalHostname(window.location.hostname)) {
+    if (typeof window !== 'undefined' && window.location?.hostname && !isSameOriginHost(window.location.hostname)) {
       return DEFAULT_CLOUD_API_URL;
     }
   } catch {}
@@ -427,6 +428,10 @@ export const selectOnlineWorkbook = async (payload) =>
   (await api.post('/excel/online/workbooks/select', payload)).data;
 export const listOnlineWorksheets = async (itemId = null) =>
   (await api.get('/excel/online/worksheets', { params: itemId ? { item_id: itemId } : {} })).data;
+export const discoverOnlineWorksheetHeaders = async (worksheetName, itemId = null) =>
+  (await api.get(`/excel/online/worksheets/${encodeURIComponent(worksheetName)}/headers`, {
+    params: itemId ? { item_id: itemId } : {},
+  })).data;
 export const createOnlineWorksheet = async (payload) =>
   (await api.post('/excel/online/worksheets/create', payload)).data;
 

@@ -120,8 +120,6 @@ ALLOWED_UPLOAD_EXTENSIONS = {
 }
 
 vision_service = VisionService(
-    gemini_api_key=settings.gemini_api_key,
-    openai_api_key=settings.openai_api_key,
     preferred_provider=settings.vision_provider,
 )
 diagram_analyzer = DiagramAnalyzer(preferred_ocr_engine=settings.ocr_engine)

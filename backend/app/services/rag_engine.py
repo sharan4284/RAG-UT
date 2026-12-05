@@ -29,20 +29,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.models.database_models import DocumentChunk, RagRetrievalLog
 
-try:
-    from google import genai
-    HAS_GOOGLE_GENAI = True
-except Exception:
-    genai = None
-    HAS_GOOGLE_GENAI = False
-
-try:
-    import openai
-    HAS_OPENAI = True
-except Exception:
-    openai = None
-    HAS_OPENAI = False
-
 logger = logging.getLogger(__name__)
 
 
@@ -472,6 +458,21 @@ class RagDocumentEngine:
     COLLECTION_NAME = "excelflow_document_chunks"
     _client_lock = threading.Lock()
     _clients: Dict[str, Any] = {}
+    _bm25_cache: Dict[str, Tuple[List[str], List[str], List[Dict[str, Any]], Any]] = {}
+
+    @classmethod
+    def invalidate_bm25_cache(cls, session_id: Optional[str] = None, document_id: Optional[int] = None) -> None:
+        with cls._client_lock:
+            if session_id is None and document_id is None:
+                cls._bm25_cache.clear()
+                return
+            drop_keys = [
+                k for k in cls._bm25_cache
+                if (session_id is not None and f"s={session_id}|" in k)
+                or (document_id is not None and (f"d={document_id}|" in k or "d=None|" in k))
+            ]
+            for k in drop_keys:
+                cls._bm25_cache.pop(k, None)
 
     @classmethod
     def _get_collection(cls):
@@ -494,6 +495,7 @@ class RagDocumentEngine:
         try:
             col, _ = cls._get_collection()
             col.delete(where={"document_id": int(document_id)})
+            cls.invalidate_bm25_cache(document_id=document_id)
         except Exception as exc:
             logger.debug(f"ChromaDB vector delete note for doc {document_id}: {exc}")
 
@@ -557,6 +559,7 @@ class RagDocumentEngine:
             documents=texts,
             metadatas=metadatas,
         )
+        cls.invalidate_bm25_cache(session_id=session_id, document_id=document_id)
 
         return chunks, {
             "vector_count": len(ids),
@@ -626,10 +629,27 @@ class RagDocumentEngine:
 
         where_filter = where_clauses[0] if len(where_clauses) == 1 else {"$and": where_clauses}
 
-        corpus = col.get(where=where_filter, include=["documents", "metadatas"])
-        corpus_ids = corpus.get("ids") or []
-        corpus_docs = corpus.get("documents") or []
-        corpus_metas = corpus.get("metadatas") or []
+        cache_key = f"s={session_id}|d={document_id}|t={chunk_type}|p={page_number}|w={page_window}"
+        cached = None
+        with cls._client_lock:
+            cached = cls._bm25_cache.get(cache_key)
+
+        if cached is not None:
+            corpus_ids, corpus_docs, corpus_metas, bm25 = cached
+        else:
+            corpus = col.get(where=where_filter, include=["documents", "metadatas"])
+            corpus_ids = corpus.get("ids") or []
+            corpus_docs = corpus.get("documents") or []
+            corpus_metas = corpus.get("metadatas") or []
+            if not corpus_ids:
+                return []
+            tokenized_corpus = [re.findall(r"[a-z0-9_.\-/]+", d.lower()) for d in corpus_docs]
+            bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
+            with cls._client_lock:
+                if len(cls._bm25_cache) > 64:
+                    cls._bm25_cache.clear()
+                cls._bm25_cache[cache_key] = (corpus_ids, corpus_docs, corpus_metas, bm25)
+
         if not corpus_ids:
             return []
 
@@ -649,12 +669,10 @@ class RagDocumentEngine:
             dense_ranks[vid] = (rank_idx, max(0.0, round(1.0 - float(dist), 4)))
 
         # Sparse BM25 ranking over exact tokens (preserves IDs, units, codes, dates)
-        tokenized_corpus = [re.findall(r"[a-z0-9_.\-/]+", d.lower()) for d in corpus_docs]
         q_tokens = re.findall(r"[a-z0-9_.\-/]+", query.lower())
         bm25_scores: Dict[str, float] = {}
         bm25_ranks: Dict[str, int] = {}
-        if tokenized_corpus and q_tokens:
-            bm25 = BM25Okapi(tokenized_corpus)
+        if bm25 is not None and q_tokens:
             raw_scores = bm25.get_scores(q_tokens)
             scored = sorted(
                 zip(corpus_ids, raw_scores),
@@ -984,83 +1002,43 @@ class RagDocumentEngine:
         retrieved_chunks: List[Dict[str, Any]],
         target_fields: Optional[List[str]] = None,
     ) -> Tuple[str, Optional[str], List[Dict[str, Any]]]:
-        settings = get_settings()
+        """
+        100% local extractive RAG synthesis over retrieved ChromaDB + BM25 chunks.
+        Zero external paid AI API calls (no Gemini/OpenAI).
+        """
         if not retrieved_chunks:
             return "grounded_local_rag", None, []
 
-        gem_key = (settings.gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-        oai_key = (settings.openai_api_key or os.getenv("OPENAI_API_KEY", "")).strip()
-        if not gem_key and not oai_key:
-            return "grounded_local_rag", None, []
-
-        evidence_block = "\n\n".join(
-            f"[{h['vector_id']} | Page {h['page_number']} | {h['chunk_type']} | {h.get('section_heading') or ''}]\n{h['content'][:1000]}"
-            for h in retrieved_chunks[:8]
-        )
-        target_clause = (
-            f"Prioritize extracting these requested fields if supported verbatim in evidence: {', '.join(target_fields)}.\n"
-            if target_fields else ""
-        )
-        prompt = (
-            f"You are performing strict Retrieval-Augmented Contextual Analysis for '{filename}' (domain: {domain}).\n"
-            f"{target_clause}"
-            "Rules:\n"
-            "1. Rely ONLY on the retrieved evidence chunks below. NEVER invent values, numbers, or signal IDs.\n"
-            "2. Return JSON: {\"context_summary\": str, \"additional_findings\": [{\"category\": str, \"field_name\": str, \"value\": str, \"unit\": str|null, \"page_number\": int, \"evidence_chunk_id\": str}]}\n"
-            f"\nRetrieved Evidence:\n{evidence_block}"
-        )
-
-        raw_txt = ""
-        provider_used = "grounded_local_rag"
-        if gem_key and HAS_GOOGLE_GENAI:
-            try:
-                client = genai.Client(api_key=gem_key)
-                resp = client.models.generate_content(model="gemini-2.0-flash", contents=prompt)
-                raw_txt = (resp.text or "").strip()
-                provider_used = "gemini_rag"
-            except Exception as e:
-                logger.warning(f"Gemini RAG synthesis skipped: {e}")
-
-        if not raw_txt and oai_key and HAS_OPENAI:
-            try:
-                client = openai.OpenAI(api_key=oai_key)
-                resp = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=1000,
-                )
-                raw_txt = (resp.choices[0].message.content or "").strip()
-                provider_used = "openai_rag"
-            except Exception as e:
-                logger.warning(f"OpenAI RAG synthesis skipped: {e}")
-
-        if not raw_txt:
-            return "grounded_local_rag", None, []
-
-        cleaned = raw_txt.strip()
-        if cleaned.startswith("```"):
-            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
-            cleaned = "\n".join(lines).strip()
-        try:
-            parsed = json.loads(cleaned)
-            summary = parsed.get("context_summary")
-            extras = []
-            for item in (parsed.get("additional_findings") or []):
-                if not isinstance(item, dict) or not item.get("value"):
+        extras: List[Dict[str, Any]] = []
+        seen_kv = set()
+        kv_rx = re.compile(r"^([A-Za-z][A-Za-z0-9\s/\-_]{2,34})\s*[:=]\s*([^\n]{1,120})$", re.MULTILINE)
+        for chunk in retrieved_chunks[:8]:
+            content = str(chunk.get("content") or "")
+            pno = int(chunk.get("page_number") or 1)
+            for m in kv_rx.finditer(content):
+                k = m.group(1).strip()
+                v = m.group(2).strip()
+                if k.lower() in ("document", "columns", "diagram type", "description", "detected labels"):
                     continue
+                sig = (k.lower(), v.lower())
+                if sig in seen_kv:
+                    continue
+                seen_kv.add(sig)
                 extras.append({
-                    "category": item.get("category") or "RAG Contextual Finding",
-                    "field_name": str(item.get("field_name") or "Contextual Field"),
-                    "value": str(item["value"]),
-                    "unit": item.get("unit"),
-                    "confidence": 0.90,
-                    "page_number": int(item.get("page_number") or 1),
+                    "category": "RAG Contextual Finding",
+                    "field_name": k,
+                    "value": v,
+                    "unit": None,
+                    "confidence": round(min(0.92, 0.78 + float(chunk.get("cosine_score", 0.0)) * 0.14), 3),
+                    "page_number": pno,
                     "source_type": "rag_context",
                     "validation_status": "valid",
                 })
-            return provider_used, summary, extras
-        except Exception:
-            return "grounded_local_rag", None, []
+                if len(extras) >= 12:
+                    break
+            if len(extras) >= 12:
+                break
+        return "grounded_local_rag", None, extras
 
     @staticmethod
     def _build_grounded_context_summary(
