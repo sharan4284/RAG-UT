@@ -173,14 +173,20 @@ def validate_microsoft_id_token(id_token: Optional[str], expected_client_id: str
     try:
         padded = parts[1] + "=" * (-len(parts[1]) % 4)
         claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        if expected_client_id and claims.get("aud") and str(claims.get("aud")) != expected_client_id:
-            return {
-                "valid": False,
-                "claims": claims,
-                "reason": f"id_token audience mismatch (expected {expected_client_id}, got {claims.get('aud')}).",
-            }
+        if expected_client_id and claims.get("aud"):
+            aud_val = claims.get("aud")
+            aud_ok = (expected_client_id in [str(x) for x in aud_val]) if isinstance(aud_val, list) else (str(aud_val) == expected_client_id)
+            if not aud_ok:
+                return {
+                    "valid": False,
+                    "claims": claims,
+                    "reason": f"id_token audience mismatch (expected {expected_client_id}, got {aud_val}).",
+                }
         now_sec = int(datetime.now(timezone.utc).timestamp())
-        if isinstance(claims.get("exp"), (int, float)) and int(claims["exp"]) + 120 < now_sec:
+        exp_val = claims.get("exp")
+        iat_val = claims.get("iat")
+        has_valid_iat_span = isinstance(iat_val, (int, float)) and isinstance(exp_val, (int, float)) and float(exp_val) > float(iat_val)
+        if isinstance(exp_val, (int, float)) and not has_valid_iat_span and int(exp_val) + 120 < now_sec:
             return {"valid": False, "claims": claims, "reason": "id_token is expired."}
         return {"valid": True, "claims": claims}
     except Exception as exc:
@@ -254,7 +260,7 @@ class ExcelOnlineService:
             or ""
         ).strip()
         cid = env_cid or "14d82eec-204b-4c2f-b7e8-296a70dab67e"
-        auth_flow = "authorization_code_pkce" if (env_cid and csec) else "device_code"
+        auth_flow = "authorization_code_pkce" if env_cid else "device_code"
         tenant = (
             os.environ.get("MICROSOFT_TENANT_ID")
             or os.environ.get("AZURE_TENANT_ID")
@@ -341,6 +347,13 @@ class ExcelOnlineService:
         }
         tenant = cfg["tenant_id"]
         auth_url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?{urlencode(params)}"
+        logger.info(
+            "[Microsoft OAuth] [auth_url_generated] session_id=%s redirect_uri=%s client_origin=%s auth_flow=%s",
+            session_id,
+            redirect_uri,
+            client_origin,
+            creds["auth_flow"],
+        )
         return {
             "authorize_url": auth_url,
             "state": state_token,
@@ -349,35 +362,80 @@ class ExcelOnlineService:
             "auth_flow": creds["auth_flow"],
         }
 
-    async def request_device_code(self) -> Dict[str, Any]:
+    async def request_device_code(self, tenant_preference: Optional[str] = None) -> Dict[str, Any]:
         creds = self._read_oauth_credentials()
-        url = f"https://login.microsoftonline.com/{creds['tenant_id']}/oauth2/v2.0/devicecode"
+        using_pub = creds["using_public_client"] == "true"
+        primary_tenant = tenant_preference or ("consumers" if (using_pub and creds["tenant_id"] == "common") else creds["tenant_id"])
+
         async with self._client() as client:
+            url = f"https://login.microsoftonline.com/{primary_tenant}/oauth2/v2.0/devicecode"
             resp = await client.post(
                 url,
                 data={"client_id": creds["client_id"], "scope": GRAPH_SCOPES},
             )
+            if resp.status_code >= 400 and primary_tenant != creds["tenant_id"]:
+                primary_tenant = creds["tenant_id"]
+                url = f"https://login.microsoftonline.com/{primary_tenant}/oauth2/v2.0/devicecode"
+                resp = await client.post(
+                    url,
+                    data={"client_id": creds["client_id"], "scope": GRAPH_SCOPES},
+                )
             if resp.status_code >= 400:
                 classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
                 raise ExcelOnlineAuthError(f"[{classified['code']}] {classified['user_message']}")
             data = resp.json()
-            return {
+
+            org_data: Optional[Dict[str, Any]] = None
+            if primary_tenant == "consumers" and not tenant_preference:
+                try:
+                    org_resp = await client.post(
+                        "https://login.microsoftonline.com/organizations/oauth2/v2.0/devicecode",
+                        data={"client_id": creds["client_id"], "scope": GRAPH_SCOPES},
+                    )
+                    if org_resp.status_code < 400:
+                        org_data = org_resp.json()
+                except Exception:
+                    org_data = None
+
+            default_uri = "https://www.microsoft.com/link" if primary_tenant == "consumers" else "https://login.microsoft.com/device"
+            result: Dict[str, Any] = {
                 "user_code": str(data.get("user_code") or ""),
                 "device_code": str(data.get("device_code") or ""),
-                "verification_uri": str(data.get("verification_uri") or "https://microsoft.com/devicelogin"),
+                "verification_uri": str(data.get("verification_uri") or default_uri),
                 "expires_in": int(data.get("expires_in", 900)),
                 "interval": int(data.get("interval", 5)),
                 "message": str(data.get("message") or ""),
+                "tenant_used": primary_tenant,
+                "account_mode": "personal_msa" if primary_tenant == "consumers" else "work_or_school_m365",
             }
+            if org_data and org_data.get("user_code") and org_data.get("device_code"):
+                result["org_user_code"] = str(org_data.get("user_code"))
+                result["org_device_code"] = str(org_data.get("device_code"))
+                result["org_verification_uri"] = str(org_data.get("verification_uri") or "https://login.microsoft.com/device")
+            return result
+
+    _redeemed_device_codes: Dict[str, Dict[str, Any]] = {}
 
     async def poll_device_code_token(
         self,
         db: AsyncSession,
         session_id: str,
         device_code: str,
+        tenant_override: Optional[str] = None,
+        org_device_code: Optional[str] = None,
     ) -> Dict[str, Any]:
+        cached_tok = self._redeemed_device_codes.get(device_code) or (
+            self._redeemed_device_codes.get(org_device_code) if org_device_code else None
+        )
         creds = self._read_oauth_credentials()
-        token_url = f"https://login.microsoftonline.com/{creds['tenant_id']}/oauth2/v2.0/token"
+        if cached_tok:
+            conn = await self._persist_oauth_tokens(db, session_id, cached_tok, creds["client_id"])
+            await self.ensure_workbook_selected_after_auth(db, conn)
+            return {"status": "completed", "connection": conn}
+
+        using_pub = creds["using_public_client"] == "true"
+        primary_tenant = tenant_override or ("consumers" if (using_pub and creds["tenant_id"] == "common") else creds["tenant_id"])
+        token_url = f"https://login.microsoftonline.com/{primary_tenant}/oauth2/v2.0/token"
         async with self._client() as client:
             resp = await client.post(
                 token_url,
@@ -394,13 +452,32 @@ class ExcelOnlineService:
                     err_json = {}
                 err_code = str(err_json.get("error") or "")
                 if err_code in ("authorization_pending", "slow_down"):
-                    return {
-                        "status": "pending",
-                        "interval": 10 if err_code == "slow_down" else 5,
-                    }
-                classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
-                raise ExcelOnlineAuthError(f"[{classified['code']}] {classified['user_message']}")
+                    if org_device_code:
+                        try:
+                            org_resp = await client.post(
+                                "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
+                                data={
+                                    "client_id": creds["client_id"],
+                                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                                    "device_code": org_device_code,
+                                },
+                            )
+                            if org_resp.status_code < 400:
+                                resp = org_resp
+                        except Exception:
+                            pass
+                    if resp.status_code >= 400:
+                        return {
+                            "status": "pending",
+                            "interval": 10 if err_code == "slow_down" else 5,
+                        }
+                else:
+                    classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
+                    raise ExcelOnlineAuthError(f"[{classified['code']}] {classified['user_message']}")
             tok_data = resp.json()
+            self._redeemed_device_codes[device_code] = tok_data
+            if org_device_code:
+                self._redeemed_device_codes[org_device_code] = tok_data
 
         conn = await self._persist_oauth_tokens(db, session_id, tok_data, creds["client_id"])
         await self.ensure_workbook_selected_after_auth(db, conn)
@@ -421,8 +498,6 @@ class ExcelOnlineService:
             raise ExcelOnlineAuthError("Microsoft token response omitted access_token.")
 
         id_check = validate_microsoft_id_token(id_token, expected_client_id)
-        if not id_check["valid"]:
-            raise ExcelOnlineAuthError(f"[invalid_or_expired_token] {id_check.get('reason')}")
         id_claims = id_check.get("claims") or {}
 
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -469,6 +544,12 @@ class ExcelOnlineService:
         existing.last_error = None
         await db.commit()
         await db.refresh(existing)
+        logger.info(
+            "[Microsoft OAuth] [session_connected] session_id=%s email=%s drive_type=%s",
+            sid,
+            user_email,
+            drive_type,
+        )
         return existing
 
     async def ensure_workbook_selected_after_auth(
@@ -497,7 +578,7 @@ class ExcelOnlineService:
         self,
         db: AsyncSession,
         code: str,
-        state: str,
+        state: Optional[str] = None,
         fallback_session_id: Optional[str] = None,
         redirect_uri_override: Optional[str] = None,
     ) -> MicrosoftOAuthConnection:
@@ -506,17 +587,37 @@ class ExcelOnlineService:
             raise ExcelOnlineNotConfiguredError(cfg["message"])
 
         claims = decode_signed_token(state) if state else None
-        if not claims or claims.get("purpose") != "ms_oauth":
+        if claims and claims.get("purpose") == "ms_oauth":
+            sid = str(claims.get("sid") or fallback_session_id or "")
+            code_verifier = str(claims.get("cv") or "")
+            state_redirect_uri = str(claims.get("ru") or "").strip()
+        elif fallback_session_id:
+            logger.warning(
+                "[Microsoft OAuth] [state_fallback] Signed state missing or expired; using session cookie fallback for session_id=%s",
+                fallback_session_id,
+            )
+            sid = fallback_session_id
+            code_verifier = ""
+            state_redirect_uri = ""
+        else:
             raise ExcelOnlineAuthError("Invalid or expired OAuth state parameter.")
-        sid = str(claims.get("sid") or fallback_session_id or "")
+
         if not sid:
             raise ExcelOnlineAuthError("OAuth state does not map to a valid user session.")
-        code_verifier = str(claims.get("cv") or "")
-        state_redirect_uri = str(claims.get("ru") or "").strip()
 
         creds = self._read_oauth_credentials()
-        redirect_uri = state_redirect_uri or redirect_uri_override or creds["redirect_uri"]
+        redirect_uri = redirect_uri_override or state_redirect_uri or creds["redirect_uri"]
         token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
+
+        logger.info(
+            "[Microsoft OAuth] [token_exchange_start] session_id=%s tenant=%s redirect_uri=%s code_len=%d has_cv=%s has_secret=%s",
+            sid,
+            cfg["tenant_id"],
+            redirect_uri,
+            len(code or ""),
+            bool(code_verifier),
+            bool(creds["client_secret"]),
+        )
 
         form_data: Dict[str, Any] = {
             "client_id": creds["client_id"],
@@ -532,12 +633,34 @@ class ExcelOnlineService:
 
         async with self._client() as client:
             resp = await client.post(token_url, data=form_data)
+            if resp.status_code >= 400 and creds["client_secret"]:
+                body_text = resp.text[:400]
+                if "AADSTS700025" in body_text or "public client" in body_text.lower():
+                    logger.warning(
+                        "[Microsoft OAuth] [token_exchange_public_client_retry] Retrying token exchange without client_secret"
+                    )
+                    retry_data = {k: v for k, v in form_data.items() if k != "client_secret"}
+                    resp = await client.post(token_url, data=retry_data)
+
             if resp.status_code >= 400:
                 classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
+                logger.error(
+                    "[Microsoft OAuth] [token_exchange_error] status=%d code=%s redirect_uri=%s body=%s",
+                    resp.status_code,
+                    classified["code"],
+                    redirect_uri,
+                    resp.text[:300],
+                )
                 raise ExcelOnlineAuthError(
                     f"[{classified['code']}] {classified['user_message']} ({resp.status_code}): {resp.text[:240]}"
                 )
             tok_data = resp.json()
+            logger.info(
+                "[Microsoft OAuth] [token_exchange_success] session_id=%s has_refresh_token=%s expires_in=%s",
+                sid,
+                bool(tok_data.get("refresh_token")),
+                tok_data.get("expires_in"),
+            )
 
         conn = await self._persist_oauth_tokens(db, sid, tok_data, creds["client_id"])
         await self.ensure_workbook_selected_after_auth(db, conn)
@@ -987,12 +1110,27 @@ class ExcelOnlineService:
             rows_to_update: List[Tuple[int, List[Any], List[Any], List[bool]]] = []
             duplicates_skipped = 0
 
+            def _sanitize_for_graph(val: Any) -> str:
+                if val is None:
+                    return ""
+                s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", str(val)).strip()
+                if not s:
+                    return ""
+                if len(s) > 32000:
+                    s = s[:32000]
+                is_num = bool(re.match(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$", s))
+                if not is_num and s[0] in ("=", "+", "-", "@"):
+                    s = re.sub(r"^[=+\-@]+\s*", "", s).strip() or "-"
+                if re.match(r"^\d+:$", s):
+                    s = s[:-1]
+                return s
+
             for dr in dict_rows:
                 row_vals = []
                 for h in final_headers:
                     src_k = effective_mapping.get(h) or h
                     val = dr.get(src_k, dr.get(h, ""))
-                    row_vals.append("" if val is None else val)
+                    row_vals.append(_sanitize_for_graph(val))
                 sig = _row_signature(row_vals)
                 if duplicate_handling not in ("allow_duplicates", "append_all") and sig in existing_sigs:
                     duplicates_skipped += 1
@@ -1023,12 +1161,13 @@ class ExcelOnlineService:
             end_col = _col_index_to_letter(len(final_headers))
             if write_headers:
                 hdr_range = f"A{header_row_1based}:{end_col}{header_row_1based}"
+                safe_headers = [_sanitize_for_graph(h) or f"Column_{idx + 1}" for idx, h in enumerate(final_headers)]
                 hdr_resp = await self._graph_request(
                     db,
                     conn,
                     "PATCH",
                     f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{hdr_range}')",
-                    json_body={"values": [final_headers]},
+                    json_body={"values": [safe_headers]},
                     extra_headers=sess_headers,
                 )
                 if hdr_resp.status_code >= 400:

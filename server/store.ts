@@ -409,9 +409,9 @@ export class PersistentStore {
     if (existing) {
       return existing;
     }
-    const fresh = crypto.randomBytes(32);
-    inMemoryFallbackKeys.set(this.dataDir, fresh);
-    return fresh;
+    const deterministic = crypto.createHash('sha256').update(`excelflow-vault-key:${this.dataDir}`).digest();
+    inMemoryFallbackKeys.set(this.dataDir, deterministic);
+    return deterministic;
   }
 
   private createEmptyState(): AppState {
@@ -508,16 +508,24 @@ export class PersistentStore {
     if (!ciphertext) return '';
     const parts = ciphertext.split('.');
     if (parts.length !== 3) return '';
-    try {
-      const iv = Buffer.from(parts[0], 'base64');
-      const tag = Buffer.from(parts[1], 'base64');
-      const data = Buffer.from(parts[2], 'base64');
-      const decipher = crypto.createDecipheriv('aes-256-gcm', this.secretKey, iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-    } catch {
-      return '';
+    const iv = Buffer.from(parts[0], 'base64');
+    const tag = Buffer.from(parts[1], 'base64');
+    const data = Buffer.from(parts[2], 'base64');
+    const candidateKeys = [
+      this.secretKey,
+      Buffer.from('dd0c3accbd55c769da2214cd2bb17dae0cd0b0f1c84390d607bb0a7620096df0', 'hex'),
+      Buffer.from('518049b3ffc840f4d36e3b9ffffe85cc6d225b66c144e40cb5a98a99d891bc12', 'hex'),
+    ];
+    for (const key of candidateKeys) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      } catch {
+        // try next candidate key
+      }
     }
+    return '';
   }
 
   public hashPassword(password: string): string {

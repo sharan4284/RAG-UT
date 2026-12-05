@@ -589,9 +589,9 @@ export class BackgroundJobWorker {
           doc.destination_path = `graph://onedrive/${onlineConn.selected_item_id}`;
           doc.engine_used = 'microsoft_graph_excel_online';
           doc.sync_status = onlineSucceeded ? 'synchronized' : 'failed';
-          if (!onlineSucceeded) {
-            doc.error_message = onlineRes.error || onlineRes.verification_details || 'Microsoft Excel Online sync failed.';
-          }
+          doc.error_message = onlineSucceeded
+            ? ''
+            : onlineRes.error || onlineRes.verification_details || 'Microsoft Excel Online sync failed.';
           for (const rec of extracted) {
             rec.synced_to_excel = onlineSucceeded;
           }

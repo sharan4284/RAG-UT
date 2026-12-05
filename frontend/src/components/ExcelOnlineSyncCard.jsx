@@ -6,7 +6,7 @@ import {
 import {
   getExcelOnlineStatus, getExcelOnlineDiagnostics, previewExcelOnlineWorkbook,
   getExcelOnlineAuthUrl, startExcelOnlineDeviceCode, pollExcelOnlineDeviceCode,
-  disconnectExcelOnline,
+  exchangeExcelOnlineCallbackCode, disconnectExcelOnline,
   listOnlineWorkbooks, createOnlineWorkbook, selectOnlineWorkbook,
   listOnlineWorksheets, discoverOnlineWorksheetHeaders, createOnlineWorksheet,
   getUnifiedSyncStatus, triggerUnifiedSync, retryUnifiedSync, listDocuments,
@@ -41,6 +41,9 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
   const [newSheetName, setNewSheetName] = useState('Extracted_Data');
   const [copiedUri, setCopiedUri] = useState(false);
   const [deviceFlow, setDeviceFlow] = useState(null);
+  const [oauthPopupActive, setOauthPopupActive] = useState(false);
+  const [showManualCallbackBox, setShowManualCallbackBox] = useState(false);
+  const [manualCallbackInput, setManualCallbackInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState(false);
 
@@ -100,34 +103,98 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
       onGlobalBanner({ type: 'danger', text: `Microsoft OAuth error: ${params.get('online_error')}` });
     }
 
+    const processOAuthPayload = (payloadData) => {
+      if (!payloadData || typeof payloadData !== 'object') return;
+      if (payloadData.type === 'OAUTH_AUTH_SUCCESS') {
+        setDeviceFlow(null);
+        setOauthPopupActive(false);
+        setShowManualCallbackBox(false);
+        setManualCallbackInput('');
+        onGlobalBanner?.({ type: 'success', text: 'Microsoft Excel Online account connected securely via OAuth 2.0 + PKCE.' });
+        loadOnlineAndSync(true);
+      } else if (payloadData.type === 'OAUTH_AUTH_ERROR') {
+        setOauthPopupActive(false);
+        const errText = payloadData.message || payloadData.error || 'Authorization declined.';
+        const rem = payloadData.remediation ? ` — Remediation: ${payloadData.remediation}` : '';
+        onGlobalBanner?.({ type: 'danger', text: `Microsoft OAuth failed: ${errText}${rem}` });
+        loadOnlineAndSync(false);
+      }
+    };
+
     const handleOAuthMessage = (event) => {
       if (!event?.data || typeof event.data !== 'object') return;
       if (event.origin && event.origin !== window.location.origin && !/\.run\.app$|\.onrender\.com$|localhost/i.test(event.origin)) {
         return;
       }
-      if (event.data.type === 'OAUTH_AUTH_SUCCESS') {
-        setDeviceFlow(null);
-        onGlobalBanner?.({ type: 'success', text: 'Microsoft Excel Online account connected securely via OAuth 2.0 + PKCE.' });
-        loadOnlineAndSync(true);
-      } else if (event.data.type === 'OAUTH_AUTH_ERROR') {
-        const errText = event.data.message || event.data.error || 'Authorization declined.';
-        const rem = event.data.remediation ? ` — Remediation: ${event.data.remediation}` : '';
-        onGlobalBanner?.({ type: 'danger', text: `Microsoft OAuth failed: ${errText}${rem}` });
-        loadOnlineAndSync(false);
+      processOAuthPayload(event.data);
+    };
+
+    const handleStorageEvent = (event) => {
+      if (event.key === 'excelflow_microsoft_oauth_event' && event.newValue) {
+        try {
+          processOAuthPayload(JSON.parse(event.newValue));
+        } catch {}
       }
     };
+
+    let bc = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('excelflow_microsoft_oauth');
+        bc.onmessage = (ev) => processOAuthPayload(ev?.data);
+      }
+    } catch {}
+
     window.addEventListener('message', handleOAuthMessage);
-    return () => window.removeEventListener('message', handleOAuthMessage);
+    window.addEventListener('storage', handleStorageEvent);
+    return () => {
+      window.removeEventListener('message', handleOAuthMessage);
+      window.removeEventListener('storage', handleStorageEvent);
+      try {
+        if (bc) bc.close();
+      } catch {}
+    };
   }, [loadOnlineAndSync, onGlobalBanner]);
+
+  useEffect(() => {
+    if (!oauthPopupActive || onlineStatus?.connected) return undefined;
+    let active = true;
+    const pollTimer = setInterval(async () => {
+      if (!active) return;
+      try {
+        const st = await getExcelOnlineStatus();
+        if (active && st?.connected) {
+          setOauthPopupActive(false);
+          setDeviceFlow(null);
+          setShowManualCallbackBox(false);
+          onGlobalBanner?.({
+            type: 'success',
+            text: `Connected Microsoft Excel Online as ${st.connection?.microsoft_user_email || st.connection?.microsoft_user_name || 'Microsoft Account'}.`,
+          });
+          await loadOnlineAndSync(true);
+        }
+      } catch {}
+    }, 2500);
+    return () => {
+      active = false;
+      clearInterval(pollTimer);
+    };
+  }, [oauthPopupActive, onlineStatus?.connected, loadOnlineAndSync, onGlobalBanner]);
 
   useEffect(() => {
     if (!deviceFlow?.device_code) return undefined;
     let active = true;
-    const intervalMs = Math.max(3000, Number(deviceFlow.interval || 5) * 1000);
+    let inFlight = false;
+    const intervalMs = Math.max(4000, Number(deviceFlow.interval || 5) * 1000);
     const timer = setInterval(async () => {
-      if (!active) return;
+      if (!active || inFlight) return;
+      inFlight = true;
       try {
-        const res = await pollExcelOnlineDeviceCode(deviceFlow.device_code);
+        const res = await pollExcelOnlineDeviceCode(
+          deviceFlow.device_code,
+          deviceFlow.tenant_used || null,
+          deviceFlow.org_device_code || null
+        );
         if (!active) return;
         if (res?.status === 'completed') {
           setDeviceFlow(null);
@@ -138,11 +205,37 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
             text: `Connected Microsoft Excel Online as ${acct}${wb}. Real-time Microsoft Graph synchronization is active.`,
           });
           await loadOnlineAndSync(true);
+        } else if (res?.status === 'reissued' && res?.device_flow?.user_code) {
+          setDeviceFlow(res.device_flow);
         }
       } catch (err) {
         if (!active) return;
+        const st = await getExcelOnlineStatus().catch(() => null);
+        if (!active) return;
+        if (st?.connected) {
+          setDeviceFlow(null);
+          const acct = st.connection?.microsoft_user_email || st.connection?.microsoft_user_name || 'Microsoft Account';
+          onGlobalBanner?.({
+            type: 'success',
+            text: `Connected Microsoft Excel Online as ${acct}. Real-time Microsoft Graph synchronization is active.`,
+          });
+          await loadOnlineAndSync(true);
+          return;
+        }
+        const msg = formatApiError(err);
+        if (/already been used|AADSTS70000/i.test(msg)) {
+          try {
+            const fresh = await requestExcelOnlineDeviceCode(deviceFlow.tenant_used || 'consumers');
+            if (active && fresh?.user_code) {
+              setDeviceFlow(fresh);
+              return;
+            }
+          } catch {}
+        }
         setDeviceFlow(null);
-        onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
+        onGlobalBanner?.({ type: 'danger', text: msg });
+      } finally {
+        inFlight = false;
       }
     }, intervalMs);
     return () => {
@@ -172,20 +265,10 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
     }
   };
 
-  const handleConnectOAuth = async () => {
+  const handleStartDeviceCodeFlow = async (tenantPreference = null) => {
     try {
       setBusy(true);
-      if (onlineStatus?.auth_flow === 'authorization_code_pkce') {
-        const res = await getExcelOnlineAuthUrl();
-        if (res?.authorize_url) {
-          const popup = window.open(res.authorize_url, 'ms_excel_oauth', 'width=620,height=740');
-          if (!popup) {
-            onGlobalBanner?.({ type: 'warning', text: 'Allow popups for this site to complete Microsoft OAuth sign-in.' });
-          }
-          return;
-        }
-      }
-      const dc = await startExcelOnlineDeviceCode();
+      const dc = await startExcelOnlineDeviceCode(tenantPreference);
       setDeviceFlow(dc);
       if (dc?.user_code) {
         try {
@@ -195,6 +278,54 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
       }
     } catch (err) {
       onGlobalBanner?.({ type: 'warning', text: formatApiError(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectOAuth = async () => {
+    try {
+      setBusy(true);
+      if (onlineStatus?.auth_flow === 'authorization_code_pkce' && !onlineStatus?.using_public_client) {
+        const res = await getExcelOnlineAuthUrl();
+        if (res?.authorize_url) {
+          setOauthPopupActive(true);
+          setShowManualCallbackBox(true);
+          const popup = window.open(res.authorize_url, 'ms_excel_oauth', 'width=620,height=740');
+          if (!popup) {
+            onGlobalBanner?.({ type: 'warning', text: 'Allow popups for this site to complete Microsoft OAuth sign-in.' });
+          }
+          return;
+        }
+      }
+      await handleStartDeviceCodeFlow();
+    } catch (err) {
+      onGlobalBanner?.({ type: 'warning', text: formatApiError(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExchangeManualCallback = async (e) => {
+    e.preventDefault();
+    if (!manualCallbackInput.trim()) return;
+    try {
+      setBusy(true);
+      const res = await exchangeExcelOnlineCallbackCode({ callback_url: manualCallbackInput.trim() });
+      if (res?.connected) {
+        setOauthPopupActive(false);
+        setDeviceFlow(null);
+        setShowManualCallbackBox(false);
+        setManualCallbackInput('');
+        const acct = res.connection?.microsoft_user_email || res.connection?.microsoft_user_name || 'Microsoft Account';
+        onGlobalBanner?.({
+          type: 'success',
+          text: `Connected Microsoft Excel Online as ${acct}. Token exchange completed.`,
+        });
+        await loadOnlineAndSync(true);
+      }
+    } catch (err) {
+      onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
       setBusy(false);
     }
@@ -392,13 +523,31 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#1E3A8A' }}>
-                Authorize Your Microsoft Account (OAuth 2.0 Device Code Verification)
+                Authorize Your Microsoft Account ({deviceFlow.tenant_used === 'organizations' ? 'Work or School M365' : 'Personal Microsoft Account — @gmail.com, @outlook.com, @hotmail.com'})
               </div>
-              <span className="badge badge-warning">Waiting for Microsoft sign-in...</span>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${deviceFlow.tenant_used !== 'organizations' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => handleStartDeviceCodeFlow('consumers')}
+                  disabled={busy}
+                >
+                  Personal / @gmail.com Microsoft Account
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${deviceFlow.tenant_used === 'organizations' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => handleStartDeviceCodeFlow('organizations')}
+                  disabled={busy}
+                >
+                  Work or School M365
+                </button>
+                <span className="badge badge-warning">Waiting for Microsoft sign-in...</span>
+              </div>
             </div>
             <div style={{ fontSize: '0.82rem', color: '#1E40AF', lineHeight: 1.5 }}>
               1. Copy your one-time Microsoft verification code below.<br />
-              2. Open <strong>{deviceFlow.verification_uri || 'https://microsoft.com/devicelogin'}</strong>, enter the code, and approve <code>User.Read</code> + <code>Files.ReadWrite</code>.<br />
+              2. Open <strong>{deviceFlow.verification_uri || 'https://www.microsoft.com/link'}</strong>, sign in with your Microsoft account (including <code>@gmail.com</code>, <code>@outlook.com</code>, or <code>@hotmail.com</code> Microsoft accounts), enter the code, and approve <code>User.Read</code> + <code>Files.ReadWrite</code>.<br />
               3. Keep this page open — your OneDrive workbook will connect automatically within 5 seconds of approval.
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -424,13 +573,13 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
                 <Copy size={13} /> {copiedUri === deviceFlow.user_code ? 'Code Copied' : 'Copy Code'}
               </button>
               <a
-                href={deviceFlow.verification_uri || 'https://microsoft.com/devicelogin'}
+                href={deviceFlow.verification_uri || 'https://www.microsoft.com/link'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-primary btn-sm"
                 style={{ textDecoration: 'none' }}
               >
-                <ExternalLink size={13} /> Open microsoft.com/devicelogin
+                <ExternalLink size={13} /> Open {(deviceFlow.verification_uri || 'https://www.microsoft.com/link').replace(/^https?:\/\//i, '')}
               </a>
               <button
                 type="button"
@@ -443,6 +592,52 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
           </div>
         )}
 
+        {/* Localhost Redirect / Manual Callback URL Exchange Recovery */}
+        {!onlineStatus?.connected && (showManualCallbackBox || oauthPopupActive) && (
+          <form
+            onSubmit={handleExchangeManualCallback}
+            style={{
+              padding: '12px 14px',
+              borderRadius: 10,
+              background: '#FFFBEB',
+              border: '1px solid #FDE68A',
+              marginBottom: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <strong style={{ fontSize: '0.82rem', color: '#92400E' }}>
+                Did your Microsoft popup redirect to localhost? Complete token exchange here:
+              </strong>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleStartDeviceCodeFlow}
+                disabled={busy}
+              >
+                Use Zero-Redirect Device Code Instead
+              </button>
+            </div>
+            <div style={{ fontSize: '0.77rem', color: '#78350F' }}>
+              If your Azure App Registration redirected your browser to <code>http://localhost.../api/excel/online/callback?code=...</code>, copy that full URL from the popup address bar and paste it below to exchange the authorization code immediately:
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 240 }}
+                value={manualCallbackInput}
+                onChange={(e) => setManualCallbackInput(e.target.value)}
+                placeholder="Paste http://localhost.../api/excel/online/callback?code=...&state=..."
+              />
+              <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !manualCallbackInput.trim()}>
+                Complete Token Exchange
+              </button>
+            </div>
+          </form>
+        )}
+
         {/* Diagnostics & Entra ID Readiness Checklist */}
         {diagnostics && (
           <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border)', marginBottom: 12 }}>
@@ -451,11 +646,22 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
                 <ShieldCheck size={15} color="var(--primary)" />
                 Microsoft Graph Readiness Diagnostics
               </div>
-              {redirectUri && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleCopyRedirectUri(redirectUri)}>
-                  <Copy size={12} /> {copiedUri === redirectUri ? 'Copied Callback URL' : 'Copy Entra ID Callback URL'}
-                </button>
-              )}
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {!onlineStatus?.connected && !showManualCallbackBox && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setShowManualCallbackBox(true)}
+                  >
+                    Paste Callback URL / Code
+                  </button>
+                )}
+                {redirectUri && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleCopyRedirectUri(redirectUri)}>
+                    <Copy size={12} /> {copiedUri === redirectUri ? 'Copied Callback URL' : 'Copy Entra ID Callback URL'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 8 }}>
@@ -478,6 +684,21 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
                 </div>
               ))}
             </div>
+
+            {diagnostics.oauth_trace_logs && diagnostics.oauth_trace_logs.length > 0 && (
+              <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: '#FFFFFF', border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6 }}>
+                  OAuth 2.0 Callback &amp; Token Exchange Trace Log ({diagnostics.oauth_trace_logs.length})
+                </div>
+                <div style={{ maxHeight: 130, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4, fontFamily: 'monospace', fontSize: '0.72rem' }}>
+                  {diagnostics.oauth_trace_logs.slice(0, 8).map((entry, idx) => (
+                    <div key={`${entry.timestamp}-${idx}`} style={{ color: entry.status === 'error' ? '#B91C1C' : entry.status === 'success' ? '#047857' : '#334155' }}>
+                      [{entry.timestamp.slice(11, 19)}] [{entry.stage}] {entry.detail}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

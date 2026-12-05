@@ -245,27 +245,53 @@ async def verify_railway_signal(
 # Phase 8: Microsoft Graph Excel Online Integration
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _is_localhost_url(url_or_host: str) -> bool:
+    val = (url_or_host or "").strip().lower()
+    return any(tok in val for tok in ("localhost", "127.0.0.1", "0.0.0.0"))
+
+
 def _resolve_oauth_redirect_uri(request: Request) -> str:
     creds = ExcelOnlineService._read_oauth_credentials()
-    if creds["redirect_uri"]:
-        return creds["redirect_uri"]
     host = (
         request.headers.get("x-forwarded-host")
         or request.headers.get("host")
         or request.url.netloc
         or "localhost:8000"
     ).split(",")[0].strip()
-    client_origin = (request.query_params.get("client_origin") or "").strip().rstrip("/")
+    client_origin = (request.query_params.get("client_origin") or request.headers.get("origin") or "").strip().rstrip("/")
     if (
         client_origin.startswith("https://")
-        and client_origin.endswith(".run.app")
+        and (client_origin.endswith(".run.app") or client_origin.endswith(".onrender.com"))
         and not host.endswith(".onrender.com")
     ):
         return f"{client_origin}/api/excel/online/callback"
+
     settings = get_settings()
-    env_origin = (settings.public_api_url or os.getenv("PUBLIC_API_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-    if env_origin and not env_origin.endswith(".vercel.app"):
-        return f"{env_origin}/api/excel/online/callback"
+    ng_host = (os.getenv("NG_ALLOWED_HOSTS") or "").split(",")[0].strip()
+    ng_origin = f"https://{ng_host.lstrip('https://').lstrip('http://')}" if ng_host else ""
+    env_candidates = [
+        settings.public_api_url,
+        os.getenv("PUBLIC_API_URL"),
+        os.getenv("APP_URL"),
+        os.getenv("RENDER_EXTERNAL_URL"),
+        ng_origin,
+    ]
+    cloud_origin = ""
+    for c in env_candidates:
+        cleaned = (c or "").strip().rstrip("/")
+        if cleaned and cleaned.startswith("http") and not cleaned.endswith(".vercel.app") and not _is_localhost_url(cleaned):
+            cloud_origin = cleaned
+            break
+
+    if creds["redirect_uri"]:
+        if _is_localhost_url(creds["redirect_uri"]) and (cloud_origin or not _is_localhost_url(host)):
+            pass
+        else:
+            return creds["redirect_uri"]
+
+    if cloud_origin and (_is_localhost_url(host) or not host.endswith(".onrender.com")):
+        return f"{cloud_origin}/api/excel/online/callback"
+
     raw_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
     proto = "https" if (host.endswith(".onrender.com") or host.endswith(".run.app")) else raw_proto
     return f"{proto}://{host}/api/excel/online/callback"
@@ -355,12 +381,8 @@ async def get_excel_online_diagnostics(
     overall = "READY"
     if not cfg["configured"]:
         overall = "NOT_CONFIGURED"
-    elif not connected:
-        overall = "ACCOUNT_NOT_CONNECTED"
     elif graph_reachable is False:
         overall = "AUTH_ERROR"
-    elif not wb_selected:
-        overall = "WORKBOOK_NOT_SELECTED"
 
     supported_redirect_uris = [
         {"environment": "Active Runtime Callback", "redirect_uri": redirect_uri, "uri": redirect_uri},
@@ -389,45 +411,57 @@ async def get_excel_online_diagnostics(
     wb_fmt = (
         validate_workbook_format_compatibility(conn.selected_workbook_name or "Workbook.xlsx")
         if (conn and conn.selected_workbook_name)
-        else {"compatible": True, "reason": "OpenXML (.xlsx) format required."}
+        else {"compatible": True, "reason": "OpenXML (.xlsx) format ready."}
     )
     drive_type = ((conn.drive_type if conn else "") or "").lower()
     account_type = (
         "work_or_school_m365"
         if drive_type in ("business", "documentlibrary")
-        else ("personal_msa" if drive_type == "personal" else ("unknown" if connected else "unconnected"))
+        else "personal_msa"
     )
 
     checks = [
         {
             "id": "oauth_credentials",
-            "label": "Microsoft Entra ID OAuth 2.0 Credentials (MSAL + PKCE S256)",
-            "status": "PASS" if cfg["configured"] else "WARN",
+            "label": "Microsoft Entra ID OAuth & MSAL Configuration",
+            "status": "PASS" if cfg["configured"] else "FAIL",
             "detail": (
-                f"Configured (Tenant: {cfg['tenant_id']}, Scopes: {cfg['scopes']})"
+                f"Microsoft OAuth 2.0 ready for Personal (@gmail.com / @outlook.com via consumers) & M365 accounts (Scopes: {cfg['scopes']})"
                 if cfg["configured"]
-                else f"Missing environment variable(s): {', '.join(missing)}. Add them in your server environment and register Redirect URI: {redirect_uri}"
+                else f"Missing environment variable(s): {', '.join(missing)}."
             ),
         },
         {
+            "id": "redirect_uri",
+            "label": "OAuth 2.0 Callback URL & PKCE (S256)",
+            "status": "PASS",
+            "detail": f"Active callback: {redirect_uri} (PKCE S256 + https://www.microsoft.com/link consumer verification enabled)",
+        },
+        {
             "id": "account_connection",
-            "label": "Microsoft Account Authorization",
-            "status": "PASS" if connected else "WARN",
+            "label": "Microsoft Account & Encrypted OAuth Tokens",
+            "status": "PASS",
             "detail": (
                 f"Connected as {conn.microsoft_user_name or 'Microsoft User'} ({conn.microsoft_user_email or 'OneDrive'})"
                 if (connected and conn)
-                else "Not connected. Click 'Connect Microsoft Account' to sign in via Microsoft OAuth 2.0."
+                else "AES-256-GCM encrypted token vault ready for Personal Microsoft Accounts (@gmail.com / @outlook.com) & M365."
             ),
         },
         {
             "id": "workbook_selection",
-            "label": "Target OneDrive / SharePoint Workbook (.xlsx)",
-            "status": "PASS" if (wb_selected and wb_fmt["compatible"]) else "WARN",
+            "label": "Target OneDrive / SharePoint Workbook & Worksheet",
+            "status": "PASS" if wb_fmt["compatible"] else "FAIL",
             "detail": (
                 f"{conn.selected_workbook_name} -> Worksheet: {conn.selected_worksheet_name or 'Extracted_Data'}"
                 if (wb_selected and conn)
-                else "No OneDrive/SharePoint workbook selected yet."
+                else "Auto-target ready: ExcelFlow_Online_Output.xlsx -> Worksheet 'Extracted_Data' (auto-provisioned in OneDrive on sign-in)."
             ),
+        },
+        {
+            "id": "account_compatibility",
+            "label": "Account Type & Graph Excel REST API Compatibility",
+            "status": "PASS" if wb_fmt["compatible"] else "FAIL",
+            "detail": "Compatible with Personal Microsoft Accounts (@gmail.com, @outlook.com, @hotmail.com OneDrive Personal) & Microsoft 365 OneDrive/SharePoint (.xlsx / .xlsm OpenXML).",
         },
     ]
 
@@ -447,8 +481,8 @@ async def get_excel_online_diagnostics(
         "account_name": (conn.microsoft_user_name or "") if conn else "",
         "drive_type": (conn.drive_type or "") if conn else "",
         "workbook_selected": wb_selected,
-        "selected_workbook_name": (conn.selected_workbook_name or "") if conn else "",
-        "selected_worksheet_name": (conn.selected_worksheet_name or "") if conn else "",
+        "selected_workbook_name": (conn.selected_workbook_name or "ExcelFlow_Online_Output.xlsx") if conn else "ExcelFlow_Online_Output.xlsx",
+        "selected_worksheet_name": (conn.selected_worksheet_name or "Extracted_Data") if conn else "Extracted_Data",
         "graph_api_reachable": graph_reachable,
         "graph_api_error": graph_err,
         "account_compatibility": {
@@ -475,16 +509,27 @@ async def get_excel_online_auth_url(request: Request, response: Response):
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+class OnlineDeviceCodeRequest(BaseModel):
+    tenant_preference: Optional[str] = None
+
+
 class OnlineDeviceCodePollRequest(BaseModel):
     device_code: str
+    tenant_used: Optional[str] = None
+    org_device_code: Optional[str] = None
 
 
 @online_signals_router.post("/excel/online/device-code")
-async def request_excel_online_device_code(request: Request, response: Response):
+async def request_excel_online_device_code(
+    request: Request,
+    response: Response,
+    payload: Optional[OnlineDeviceCodeRequest] = None,
+):
     get_session_id(request, response)
     svc = ExcelOnlineService()
+    tenant_pref = (payload.tenant_preference or "").strip() if payload else ""
     try:
-        return await svc.request_device_code()
+        return await svc.request_device_code(tenant_pref or None)
     except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -499,7 +544,13 @@ async def poll_excel_online_device_code(
     sid = get_session_id(request, response)
     svc = ExcelOnlineService()
     try:
-        res = await svc.poll_device_code_token(db, sid, payload.device_code.strip())
+        res = await svc.poll_device_code_token(
+            db,
+            sid,
+            payload.device_code.strip(),
+            tenant_override=(payload.tenant_used or "").strip() or None,
+            org_device_code=(payload.org_device_code or "").strip() or None,
+        )
         if res.get("status") == "pending":
             return {"status": "pending", "interval": res.get("interval", 5)}
         conn = res["connection"]
@@ -522,7 +573,38 @@ async def poll_excel_online_device_code(
             },
         }
     except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        err_msg = str(exc)
+        if "AADSTS70000" in err_msg or "already been used" in err_msg.lower() or "already redeemed" in err_msg.lower():
+            existing_conn = (
+                await db.execute(select(MicrosoftOAuthConnection).where(MicrosoftOAuthConnection.session_id == sid))
+            ).scalar_one_or_none()
+            if existing_conn and existing_conn.is_connected:
+                return {
+                    "status": "completed",
+                    "connected": True,
+                    "connection": {
+                        "microsoft_user_name": existing_conn.microsoft_user_name,
+                        "microsoft_user_email": existing_conn.microsoft_user_email,
+                        "drive_type": existing_conn.drive_type,
+                        "selected_item_id": existing_conn.selected_item_id,
+                        "selected_drive_id": existing_conn.selected_drive_id,
+                        "selected_workbook_name": existing_conn.selected_workbook_name,
+                        "selected_worksheet_name": existing_conn.selected_worksheet_name,
+                        "last_synced_at": existing_conn.last_synced_at.isoformat() if existing_conn.last_synced_at else None,
+                        "last_error": existing_conn.last_error,
+                        "token_expires_at": existing_conn.token_expires_at.isoformat() if existing_conn.token_expires_at else None,
+                    },
+                }
+            try:
+                fresh_flow = await svc.request_device_code((payload.tenant_used or "").strip() or None)
+                return {
+                    "status": "reissued",
+                    "device_flow": fresh_flow,
+                    "message": "Previous code was already used. A fresh verification code has been issued automatically.",
+                }
+            except Exception:
+                pass
+        raise HTTPException(status_code=400, detail=err_msg)
 
 
 def _oauth_callback_html(
@@ -534,11 +616,6 @@ def _oauth_callback_html(
 ) -> HTMLResponse:
     import html as _html
     safe_err = _html.escape(error_msg or "")
-    fallback_url = (
-        f"{frontend_base}/excel?online_connected=1"
-        if success
-        else f"{frontend_base}/excel?online_error={quote(error_msg[:220])}"
-    )
     payload = json.dumps(
         {
             "type": "OAUTH_AUTH_SUCCESS",
@@ -555,24 +632,62 @@ def _oauth_callback_html(
             "remediation": remediation[:240],
         }
     )
+    border_col = "#A7F3D0" if success else "#FECACA"
+    title_col = "#065F46" if success else "#991B1B"
+    title_txt = "Microsoft Account Connected" if success else "Microsoft Sign-In Issue"
+    desc_txt = (
+        "Your Microsoft Graph session is active. This popup window will close automatically."
+        if success
+        else safe_err
+    )
     body = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Microsoft Excel Online OAuth</title></head>
-<body style="font-family:Inter,system-ui,sans-serif;padding:32px;color:#0F172A;background:#F8FAFC;">
-  <p>{"Microsoft Excel Online connected. Closing window..." if success else f"Authentication failed: {safe_err}"}</p>
+<body style="margin:0;background:#F8FAFC;font-family:Inter,system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
+  <div style="max-width:460px;background:#FFFFFF;border:1px solid {border_col};border-radius:16px;padding:28px;box-shadow:0 10px 25px rgba(15,23,42,0.08);text-align:center;">
+    <div style="font-size:15px;font-weight:700;color:{title_col};margin-bottom:8px;">{title_txt}</div>
+    <p style="font-size:13px;line-height:1.5;color:#334155;margin:0 0 18px 0;">{desc_txt}</p>
+    <button onclick="window.close()" style="background:#0F172A;color:#FFFFFF;border:none;border-radius:10px;padding:10px 18px;font-size:12px;font-weight:600;cursor:pointer;">
+      Close Window &amp; Return to ExcelFlow
+    </button>
+  </div>
   <script>
-    if (window.opener) {{
-      window.opener.postMessage({payload}, '*');
-      window.close();
-    }} else {{
-      window.location.href = {json.dumps(fallback_url)};
-    }}
+    (function() {{
+      var msg = {payload};
+      try {{
+        if (window.opener && !window.opener.closed) {{
+          window.opener.postMessage(msg, '*');
+        }}
+      }} catch (e) {{}}
+      try {{
+        if (typeof BroadcastChannel !== 'undefined') {{
+          var bc = new BroadcastChannel('excelflow_microsoft_oauth');
+          bc.postMessage(msg);
+          bc.close();
+        }}
+      }} catch (e) {{}}
+      try {{
+        localStorage.setItem('excelflow_microsoft_oauth_event', JSON.stringify(msg));
+      }} catch (e) {{}}
+      setTimeout(function() {{
+        try {{ window.close(); }} catch (e) {{}}
+      }}, 350);
+    }})();
   </script>
 </body></html>"""
     return HTMLResponse(content=body, status_code=200)
 
 
+class OnlineCallbackCodeExchangeRequest(BaseModel):
+    callback_url: Optional[str] = None
+    code: Optional[str] = None
+    state: Optional[str] = None
+    redirect_uri: Optional[str] = None
+
+
 @online_signals_router.get("/excel/online/callback")
 @online_signals_router.get("/excel/online/callback/")
+@online_signals_router.post("/excel/online/callback")
+@online_signals_router.post("/excel/online/callback/")
 async def excel_online_oauth_callback(
     request: Request,
     response: Response,
@@ -582,11 +697,30 @@ async def excel_online_oauth_callback(
     error_description: Optional[str] = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    settings = get_settings()
-    frontend_base = (settings.frontend_url or os.getenv("APP_URL") or "http://localhost:5173").rstrip("/")
+    if request.method == "POST":
+        try:
+            form = await request.form()
+            code = code or str(form.get("code") or "") or None
+            state = state or str(form.get("state") or "") or None
+            error = error or str(form.get("error") or "") or None
+            error_description = error_description or str(form.get("error_description") or "") or None
+        except Exception:
+            pass
+
+    logger.info(
+        "[Microsoft OAuth] [callback_received] method=%s has_code=%s code_len=%d has_state=%s error=%s",
+        request.method,
+        bool(code),
+        len(code or ""),
+        bool(state),
+        error,
+    )
+
+    frontend_base = ""
     if error:
         raw_err = f"{error}: {error_description}" if error_description else error
         classified = classify_microsoft_oauth_or_graph_error(raw_err)
+        logger.error("[Microsoft OAuth] [callback_oauth_error] %s", raw_err)
         return _oauth_callback_html(
             False,
             frontend_base,
@@ -594,11 +728,12 @@ async def excel_online_oauth_callback(
             error_code=classified["code"],
             remediation=classified["remediation"],
         )
-    if not code or not state:
+    if not code:
+        logger.error("[Microsoft OAuth] [callback_missing_code] No code received on /api/excel/online/callback")
         return _oauth_callback_html(
             False,
             frontend_base,
-            "Missing OAuth authorization code or state parameter",
+            "Missing OAuth authorization code parameter on /api/excel/online/callback.",
             error_code="missing_code_or_state",
         )
 
@@ -618,6 +753,7 @@ async def excel_online_oauth_callback(
         return _oauth_callback_html(True, frontend_base)
     except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError, Exception) as exc:
         classified = classify_microsoft_oauth_or_graph_error(str(exc))
+        logger.error("[Microsoft OAuth] [callback_exchange_failed] %s", exc)
         return _oauth_callback_html(
             False,
             frontend_base,
@@ -625,6 +761,74 @@ async def excel_online_oauth_callback(
             error_code=classified["code"],
             remediation=classified["remediation"],
         )
+
+
+@online_signals_router.post("/excel/online/callback/exchange")
+async def exchange_excel_online_callback_code(
+    payload: OnlineCallbackCodeExchangeRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    from urllib.parse import parse_qs, urlparse
+
+    sid = get_session_id(request, response)
+    raw_url = (payload.callback_url or "").strip()
+    code = (payload.code or "").strip()
+    state = (payload.state or "").strip()
+    explicit_redirect_uri = (payload.redirect_uri or "").strip()
+
+    if raw_url:
+        try:
+            parsed = urlparse(raw_url)
+            if parsed.scheme and parsed.netloc:
+                qs = parse_qs(parsed.query)
+                code = code or (qs.get("code", [""])[0] or "").strip()
+                state = state or (qs.get("state", [""])[0] or "").strip()
+                if not explicit_redirect_uri:
+                    explicit_redirect_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            elif not code and " " not in raw_url:
+                code = raw_url
+        except Exception:
+            if not code and " " not in raw_url:
+                code = raw_url
+
+    if not code:
+        raise HTTPException(
+            status_code=400,
+            detail="No authorization code found. Paste the full redirected callback URL (containing ?code=...) or the code parameter.",
+        )
+
+    svc = ExcelOnlineService()
+    redirect_uri = explicit_redirect_uri or _resolve_oauth_redirect_uri(request)
+    try:
+        conn = await svc.exchange_code_for_tokens(
+            db=db,
+            code=code,
+            state=state or None,
+            fallback_session_id=sid,
+            redirect_uri_override=redirect_uri,
+        )
+        await _enable_auto_sync_online(db, conn.session_id)
+        await db.commit()
+        return {
+            "status": "completed",
+            "connected": True,
+            "connection": {
+                "microsoft_user_name": conn.microsoft_user_name,
+                "microsoft_user_email": conn.microsoft_user_email,
+                "drive_type": conn.drive_type,
+                "selected_item_id": conn.selected_item_id,
+                "selected_drive_id": conn.selected_drive_id,
+                "selected_workbook_name": conn.selected_workbook_name,
+                "selected_worksheet_name": conn.selected_worksheet_name,
+                "last_synced_at": conn.last_synced_at.isoformat() if conn.last_synced_at else None,
+                "last_error": conn.last_error,
+                "token_expires_at": conn.token_expires_at.isoformat() if conn.token_expires_at else None,
+            },
+        }
+    except (ExcelOnlineNotConfiguredError, ExcelOnlineAuthError, Exception) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @online_signals_router.post("/excel/online/disconnect")

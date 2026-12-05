@@ -438,10 +438,23 @@ export const getExcelOnlineAuthUrl = async () => {
   const origin = getBrowserOriginParam();
   return (await api.get('/excel/online/auth-url', { params: origin ? { client_origin: origin } : {} })).data;
 };
-export const startExcelOnlineDeviceCode = async () =>
-  (await api.post('/excel/online/device-code')).data;
-export const pollExcelOnlineDeviceCode = async (deviceCode) =>
-  (await api.post('/excel/online/device-code/poll', { device_code: deviceCode })).data;
+export const startExcelOnlineDeviceCode = async (tenantPreference = null) =>
+  (
+    await api.post(
+      '/excel/online/device-code',
+      tenantPreference ? { tenant_preference: tenantPreference } : {}
+    )
+  ).data;
+export const pollExcelOnlineDeviceCode = async (deviceCode, tenantUsed = null, orgDeviceCode = null) =>
+  (
+    await api.post('/excel/online/device-code/poll', {
+      device_code: deviceCode,
+      ...(tenantUsed ? { tenant_used: tenantUsed } : {}),
+      ...(orgDeviceCode ? { org_device_code: orgDeviceCode } : {}),
+    })
+  ).data;
+export const exchangeExcelOnlineCallbackCode = async (payload) =>
+  (await api.post('/excel/online/callback/exchange', payload)).data;
 export const disconnectExcelOnline = async () => (await api.post('/excel/online/disconnect')).data;
 export const listOnlineWorkbooks = async () => (await api.get('/excel/online/workbooks')).data;
 export const createOnlineWorkbook = async (payload) =>

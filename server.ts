@@ -107,9 +107,31 @@ export function createAppServer(customDataDir?: string) {
 
   const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
+  function isLocalhostUrl(urlOrHost: string): boolean {
+    return /(?:^|\/\/)(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(String(urlOrHost || '').trim());
+  }
+
+  function getCloudEnvOrigin(): string {
+    const candidates = [
+      process.env.PUBLIC_API_URL,
+      process.env.APP_URL,
+      process.env.RENDER_EXTERNAL_URL,
+      process.env.NG_ALLOWED_HOSTS
+        ? `https://${String(process.env.NG_ALLOWED_HOSTS).split(',')[0].trim().replace(/^https?:\/\//i, '')}`
+        : '',
+    ];
+    for (const c of candidates) {
+      const cleaned = String(c || '').trim().replace(/\/+$/, '');
+      if (cleaned && /^https?:\/\//i.test(cleaned) && !/\.vercel\.app$/i.test(cleaned) && !isLocalhostUrl(cleaned)) {
+        return cleaned;
+      }
+    }
+    return '';
+  }
+
   function getRequestOrigin(req: express.Request): string {
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
-    const rawClientOrigin = String(req.query?.client_origin || '').trim().replace(/\/+$/, '');
+    const rawClientOrigin = String(req.query?.client_origin || req.headers.origin || '').trim().replace(/\/+$/, '');
     if (
       rawClientOrigin &&
       /^https:\/\/[a-zA-Z0-9-]+\.(?:[a-zA-Z0-9-]+\.)?(run\.app|onrender\.com)$/i.test(rawClientOrigin) &&
@@ -117,8 +139,21 @@ export function createAppServer(customDataDir?: string) {
     ) {
       return rawClientOrigin;
     }
-    const envPublic = (process.env.PUBLIC_API_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (envPublic && !/\.vercel\.app$/i.test(envPublic)) return envPublic;
+    const referer = String(req.headers.referer || '').trim();
+    if (referer && !/\.onrender\.com$/i.test(host)) {
+      try {
+        const refOrigin = new URL(referer).origin;
+        if (/^https:\/\/[a-zA-Z0-9-]+\.(?:[a-zA-Z0-9-]+\.)?(run\.app|onrender\.com)$/i.test(refOrigin)) {
+          return refOrigin;
+        }
+      } catch {
+        // ignore invalid referer
+      }
+    }
+    const cloudEnvOrigin = getCloudEnvOrigin();
+    if (cloudEnvOrigin && (isLocalhostUrl(host) || !/\.onrender\.com$/i.test(host))) {
+      return cloudEnvOrigin;
+    }
     const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
     const proto = /\.(run\.app|onrender\.com)$/i.test(host) ? 'https' : rawProto;
     return `${proto}://${host}`;
@@ -126,8 +161,15 @@ export function createAppServer(customDataDir?: string) {
 
   function getOAuthRedirectUri(req: express.Request): string {
     const cfg = graphClient.getConfig();
-    if (cfg.redirectUri) return cfg.redirectUri;
-    return `${getRequestOrigin(req)}/api/excel/online/callback`;
+    const origin = getRequestOrigin(req);
+    if (cfg.redirectUri) {
+      // Never allow a leftover localhost MICROSOFT_REDIRECT_URI to override a live cloud origin
+      if (isLocalhostUrl(cfg.redirectUri) && !isLocalhostUrl(origin)) {
+        return `${origin}/api/excel/online/callback`;
+      }
+      return cfg.redirectUri;
+    }
+    return `${origin}/api/excel/online/callback`;
   }
 
   function getSessionDocuments(sessionId: string) {
@@ -1646,6 +1688,7 @@ export function createAppServer(customDataDir?: string) {
     const { sessionId } = resolveSessionContext(store, req, res);
     const cfg = graphClient.getConfig();
     const redirectUri = getOAuthRedirectUri(req);
+    const clientOrigin = getRequestOrigin(req);
     if (!cfg.configured) {
       res.status(400).json({
         detail: `Missing server environment variable(s): ${cfg.missingEnvVars.join(', ')}. Register callback URL in Microsoft Entra ID: ${redirectUri}`,
@@ -1653,14 +1696,20 @@ export function createAppServer(customDataDir?: string) {
       return;
     }
 
-    // Prune stale OAuth states older than 15 minutes
-    const cutoff = Date.now() - 15 * 60 * 1000;
+    // Prune stale OAuth states older than 30 minutes
+    const cutoff = Date.now() - 30 * 60 * 1000;
     for (const [key, val] of Object.entries(store.state.oauthStates)) {
       if (!val || val.created_at < cutoff) delete store.state.oauthStates[key];
     }
 
-    const state = crypto.randomBytes(24).toString('hex');
     const { codeVerifier, codeChallenge } = generatePkcePair();
+    const state = graphClient.createSignedOAuthState({
+      sid: sessionId,
+      ru: redirectUri,
+      cv: codeVerifier,
+      co: clientOrigin,
+      ts: Date.now(),
+    });
     store.state.oauthStates[state] = {
       state,
       session_id: sessionId,
@@ -1670,8 +1719,23 @@ export function createAppServer(customDataDir?: string) {
     };
     store.saveNow();
 
+    const authorizeUrl = graphClient.buildAuthorizeUrl(state, redirectUri, codeChallenge);
+    graphClient.recordOAuthTrace(
+      'auth_url_generated',
+      'info',
+      'Generated Microsoft OAuth 2.0 Authorization Code + PKCE (S256) URL',
+      {
+        session_id: sessionId,
+        redirect_uri: redirectUri,
+        client_origin: clientOrigin,
+        auth_flow: cfg.authFlow,
+        using_public_client: cfg.usingPublicClient,
+        pkce_method: 'S256',
+      }
+    );
+
     res.json({
-      authorize_url: graphClient.buildAuthorizeUrl(state, redirectUri, codeChallenge),
+      authorize_url: authorizeUrl,
       redirect_uri: redirectUri,
       pkce_enabled: true,
       auth_flow: cfg.authFlow,
@@ -1679,82 +1743,272 @@ export function createAppServer(customDataDir?: string) {
   });
 
   app.post('/api/excel/online/device-code', async (req, res) => {
-    resolveSessionContext(store, req, res);
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const rawTenantPref = String(req.body?.tenant_preference || '').trim();
+    const tenantPref =
+      rawTenantPref === 'consumers' || rawTenantPref === 'organizations' || rawTenantPref === 'common'
+        ? rawTenantPref
+        : undefined;
     try {
-      const deviceFlow = await graphClient.requestDeviceCode();
+      const deviceFlow = await graphClient.requestDeviceCode(tenantPref);
+      graphClient.recordOAuthTrace(
+        'device_code_requested',
+        'info',
+        'Issued Microsoft OAuth 2.0 Device Authorization user code',
+        {
+          session_id: sessionId,
+          user_code: deviceFlow.user_code,
+          verification_uri: deviceFlow.verification_uri,
+          tenant_used: deviceFlow.tenant_used,
+          account_mode: deviceFlow.account_mode,
+          expires_in: deviceFlow.expires_in,
+        }
+      );
       res.json(deviceFlow);
     } catch (err: any) {
+      graphClient.recordOAuthTrace('device_code_error', 'error', String(err?.message || err));
       res.status(400).json({ detail: String(err?.message || err) });
     }
   });
 
+  const persistAuthenticatedMicrosoftSession = async (
+    sessionId: string,
+    tokens: {
+      access_token: string;
+      refresh_token: string;
+      expires_in: number;
+      scope: string;
+      id_token?: string;
+      id_token_claims?: Record<string, any> | null;
+    },
+    sourceFlow: string
+  ) => {
+    const profile = await graphClient.getUserProfileAndDrive(tokens.access_token);
+    graphClient.recordOAuthTrace(
+      'graph_profile_resolved',
+      'success',
+      'Verified Microsoft Graph /me and /me/drive profile with exchanged access token',
+      {
+        session_id: sessionId,
+        source_flow: sourceFlow,
+        email: profile.email || tokens.id_token_claims?.preferred_username || '',
+        display_name: profile.displayName || '',
+        drive_type: profile.driveType || 'onedrive',
+        drive_id_present: Boolean(profile.driveId),
+      }
+    );
+
+    const prev = store.state.onlineConnections[sessionId];
+    const sameAccount =
+      prev &&
+      profile.email &&
+      prev.microsoft_user_email &&
+      prev.microsoft_user_email.toLowerCase() === profile.email.toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    store.state.onlineConnections[sessionId] = {
+      session_id: sessionId,
+      microsoft_user_name: profile.displayName || tokens.id_token_claims?.name || 'Microsoft User',
+      microsoft_user_email:
+        profile.email || tokens.id_token_claims?.preferred_username || tokens.id_token_claims?.email || '',
+      drive_type: profile.driveType || 'onedrive',
+      scopes: tokens.scope,
+      access_token_enc: store.encryptSecret(tokens.access_token),
+      refresh_token_enc: tokens.refresh_token
+        ? store.encryptSecret(tokens.refresh_token)
+        : sameAccount
+          ? prev.refresh_token_enc
+          : '',
+      expires_at: new Date(Date.now() + tokens.expires_in * 1000).toISOString(),
+      token_refreshed_at: nowIso,
+      selected_item_id: sameAccount ? prev.selected_item_id : '',
+      selected_drive_id: sameAccount ? prev.selected_drive_id : profile.driveId || '',
+      selected_workbook_name: sameAccount ? prev.selected_workbook_name : '',
+      selected_workbook_url: sameAccount ? prev.selected_workbook_url || '' : '',
+      selected_worksheet_name: sameAccount ? prev.selected_worksheet_name || 'Extracted_Data' : 'Extracted_Data',
+      last_synced_at: sameAccount ? prev.last_synced_at : null,
+      last_error: '',
+      updated_at: nowIso,
+    };
+    const userCfg = store.getOrCreateSettings(sessionId);
+    userCfg.auto_sync_online = true;
+    store.saveNow();
+
+    await graphClient.ensureWorkbookSelectedAfterAuth(sessionId).catch((wbErr: any) => {
+      graphClient.recordOAuthTrace(
+        'auto_workbook_selection_warn',
+        'warn',
+        `Workbook auto-selection warning after OAuth: ${String(wbErr?.message || wbErr)}`
+      );
+    });
+    store.saveNow();
+
+    const savedConn = store.state.onlineConnections[sessionId];
+    graphClient.recordOAuthTrace(
+      'session_connected',
+      'success',
+      'Microsoft Excel Online session established and persisted with AES-256-GCM encryption',
+      {
+        session_id: sessionId,
+        source_flow: sourceFlow,
+        microsoft_user_email: savedConn.microsoft_user_email,
+        selected_workbook_name: savedConn.selected_workbook_name || '(none)',
+        selected_worksheet_name: savedConn.selected_worksheet_name || 'Extracted_Data',
+      }
+    );
+    return savedConn;
+  };
+
+  const sessionPersistLocks = new Map<string, Promise<any>>();
+
   app.post('/api/excel/online/device-code/poll', async (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const deviceCode = String(req.body?.device_code || '').trim();
+    const tenantOverride = String(req.body?.tenant_used || '').trim() || undefined;
+    const orgDeviceCode = String(req.body?.org_device_code || '').trim() || undefined;
     if (!deviceCode) {
       res.status(400).json({ detail: 'Missing device_code in request body.' });
       return;
     }
     try {
-      const pollRes = await graphClient.pollDeviceCodeToken(deviceCode);
+      const pollRes = await graphClient.pollDeviceCodeToken(deviceCode, tenantOverride, orgDeviceCode);
       if (pollRes.status === 'pending') {
         res.json({ status: 'pending', interval: pollRes.interval || 5 });
         return;
       }
-      const tokens = pollRes.tokens!;
-      const profile = await graphClient.getUserProfileAndDrive(tokens.access_token);
-      const prev = store.state.onlineConnections[sessionId];
-      const sameAccount =
-        prev &&
-        profile.email &&
-        prev.microsoft_user_email &&
-        prev.microsoft_user_email.toLowerCase() === profile.email.toLowerCase();
-      const nowIso = new Date().toISOString();
-
-      store.state.onlineConnections[sessionId] = {
-        session_id: sessionId,
-        microsoft_user_name: profile.displayName || tokens.id_token_claims?.name || 'Microsoft User',
-        microsoft_user_email:
-          profile.email || tokens.id_token_claims?.preferred_username || tokens.id_token_claims?.email || '',
-        drive_type: profile.driveType || 'onedrive',
-        scopes: tokens.scope,
-        access_token_enc: store.encryptSecret(tokens.access_token),
-        refresh_token_enc: tokens.refresh_token
-          ? store.encryptSecret(tokens.refresh_token)
-          : sameAccount
-            ? prev.refresh_token_enc
-            : '',
-        expires_at: new Date(Date.now() + tokens.expires_in * 1000).toISOString(),
-        token_refreshed_at: nowIso,
-        selected_item_id: sameAccount ? prev.selected_item_id : '',
-        selected_drive_id: sameAccount ? prev.selected_drive_id : profile.driveId || '',
-        selected_workbook_name: sameAccount ? prev.selected_workbook_name : '',
-        selected_workbook_url: sameAccount ? prev.selected_workbook_url || '' : '',
-        selected_worksheet_name: sameAccount ? prev.selected_worksheet_name || 'Extracted_Data' : 'Extracted_Data',
-        last_synced_at: sameAccount ? prev.last_synced_at : null,
-        last_error: '',
-        updated_at: nowIso,
-      };
-      const userCfg = store.getOrCreateSettings(sessionId);
-      userCfg.auto_sync_online = true;
-      await graphClient.ensureWorkbookSelectedAfterAuth(sessionId).catch(() => {});
-      store.saveNow();
-
+      let persistPromise = sessionPersistLocks.get(deviceCode);
+      if (!persistPromise) {
+        persistPromise = persistAuthenticatedMicrosoftSession(sessionId, pollRes.tokens!, 'device_code').finally(() => {
+          setTimeout(() => sessionPersistLocks.delete(deviceCode), 30_000);
+        });
+        sessionPersistLocks.set(deviceCode, persistPromise);
+      }
+      const savedConn = await persistPromise;
+      if (savedConn && sessionId !== savedConn.session_id && !store.state.onlineConnections[sessionId]) {
+        store.state.onlineConnections[sessionId] = { ...savedConn, session_id: sessionId };
+        store.saveNow();
+      }
       res.json({
         status: 'completed',
         connected: true,
-        connection: sanitizeOnlineConnection(store.state.onlineConnections[sessionId]),
+        connection: sanitizeOnlineConnection(store.state.onlineConnections[sessionId] || savedConn),
       });
     } catch (err: any) {
-      res.status(400).json({ detail: String(err?.message || err) });
+      const errMsg = String(err?.message || err);
+      if (/AADSTS70000|already been used|already redeemed/i.test(errMsg)) {
+        const existingConn = store.state.onlineConnections[sessionId];
+        if (existingConn && existingConn.access_token_enc) {
+          graphClient.recordOAuthTrace(
+            'device_code_poll_already_connected',
+            'info',
+            'Device code was already redeemed by an earlier poll; returning active Microsoft Excel Online connection',
+            { session_id: sessionId, microsoft_user_email: existingConn.microsoft_user_email }
+          );
+          res.json({
+            status: 'completed',
+            connected: true,
+            connection: sanitizeOnlineConnection(existingConn),
+          });
+          return;
+        }
+        try {
+          const freshFlow = await graphClient.requestDeviceCode((tenantOverride as any) || undefined);
+          graphClient.recordOAuthTrace(
+            'device_code_reissued',
+            'info',
+            'Previous device_code was already consumed prior to session persistence; issued fresh verification code automatically',
+            { user_code: freshFlow.user_code, tenant_used: freshFlow.tenant_used }
+          );
+          res.json({
+            status: 'reissued',
+            device_flow: freshFlow,
+            message: 'Previous code was already used. A fresh verification code has been issued automatically.',
+          });
+          return;
+        } catch {}
+      }
+      graphClient.recordOAuthTrace('device_code_poll_error', 'warn', errMsg);
+      res.status(400).json({ detail: errMsg });
     }
   });
 
+  const resolveOAuthCallbackState = (
+    rawState: string,
+    fallbackSessionId: string,
+    req: express.Request
+  ): {
+    session_id: string;
+    redirect_uri: string;
+    code_verifier?: string;
+    client_origin?: string;
+    resolution_method: 'memory_store' | 'signed_state_token' | 'recent_state_fallback' | 'request_context_fallback';
+  } | null => {
+    if (rawState && store.state.oauthStates[rawState]) {
+      const entry = store.state.oauthStates[rawState];
+      delete store.state.oauthStates[rawState];
+      const signed = graphClient.verifySignedOAuthState(rawState);
+      if (Date.now() - entry.created_at <= 30 * 60 * 1000) {
+        return {
+          session_id: entry.session_id,
+          redirect_uri: entry.redirect_uri,
+          code_verifier: entry.code_verifier,
+          client_origin: signed?.co,
+          resolution_method: 'memory_store',
+        };
+      }
+    }
+
+    const signed = graphClient.verifySignedOAuthState(rawState);
+    if (signed) {
+      return {
+        session_id: signed.sid || fallbackSessionId,
+        redirect_uri: signed.ru || getOAuthRedirectUri(req),
+        code_verifier: signed.cv,
+        client_origin: signed.co,
+        resolution_method: 'signed_state_token',
+      };
+    }
+
+    // Fallback to most recent unexpired OAuth state if state was altered or server restarted
+    const recentEntries = Object.values(store.state.oauthStates)
+      .filter((e) => e && Date.now() - e.created_at <= 30 * 60 * 1000)
+      .sort((a, b) => b.created_at - a.created_at);
+    if (recentEntries.length > 0) {
+      const latest = recentEntries[0];
+      delete store.state.oauthStates[latest.state];
+      return {
+        session_id: latest.session_id || fallbackSessionId,
+        redirect_uri: latest.redirect_uri || getOAuthRedirectUri(req),
+        code_verifier: latest.code_verifier,
+        resolution_method: 'recent_state_fallback',
+      };
+    }
+
+    return null;
+  };
+
   const handleOAuthCallback = async (req: express.Request, res: express.Response) => {
-    const code = String(req.query.code || '');
-    const state = String(req.query.state || '');
-    const rawError = String(req.query.error || '');
-    const rawErrorDesc = String(req.query.error_description || '');
+    const { sessionId: cookieSessionId } = resolveSessionContext(store, req, res);
+    const code = String(req.query?.code || req.body?.code || '').trim();
+    const state = String(req.query?.state || req.body?.state || '').trim();
+    const rawError = String(req.query?.error || req.body?.error || '').trim();
+    const rawErrorDesc = String(req.query?.error_description || req.body?.error_description || '').trim();
+
+    graphClient.recordOAuthTrace(
+      'callback_received',
+      rawError ? 'warn' : code ? 'info' : 'warn',
+      `Received ${req.method} /api/excel/online/callback`,
+      {
+        method: req.method,
+        has_code: Boolean(code),
+        code_length: code.length,
+        has_state: Boolean(state),
+        state_length: state.length,
+        error: rawError || null,
+        error_description: rawErrorDesc || null,
+        host: req.headers['x-forwarded-host'] || req.headers.host || '',
+      }
+    );
 
     const renderPopupHtml = (ok: boolean, message: string, errorCode?: string, remediation?: string) => {
       const fullMessage = remediation ? `${message} (${remediation})` : message;
@@ -1765,21 +2019,43 @@ export function createAppServer(customDataDir?: string) {
         message: fullMessage,
         remediation,
         error: ok ? undefined : fullMessage,
+        timestamp: Date.now(),
       });
-      const fallbackUrl = ok ? '/excel?online_connected=1' : `/excel?online_error=${encodeURIComponent(fullMessage)}`;
-      return `<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Excel Online OAuth</title></head><body>
-        <p style="font-family:Inter,system-ui,sans-serif;padding:24px;color:#0F172A">${ok ? 'Microsoft Excel Online connected. Closing window...' : `Authentication error: ${fullMessage.replace(/</g, '&lt;')}`}</p>
+      const safeText = fullMessage.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return `<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Excel Online OAuth</title></head><body style="margin:0;background:#F8FAFC;font-family:Inter,system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
+        <div style="max-width:460px;background:#FFFFFF;border:1px solid ${ok ? '#A7F3D0' : '#FECACA'};border-radius:16px;padding:28px;box-shadow:0 10px 25px rgba(15,23,42,0.08);text-align:center;">
+          <div style="font-size:15px;font-weight:700;color:${ok ? '#065F46' : '#991B1B'};margin-bottom:8px;">
+            ${ok ? 'Microsoft Account Connected' : 'Microsoft Sign-In Issue'}
+          </div>
+          <p style="font-size:13px;line-height:1.5;color:#334155;margin:0 0 18px 0;">
+            ${ok ? 'Your Microsoft Graph session is active. This popup window will close automatically.' : safeText}
+          </p>
+          <button onclick="window.close()" style="background:#0F172A;color:#FFFFFF;border:none;border-radius:10px;padding:10px 18px;font-size:12px;font-weight:600;cursor:pointer;">
+            Close Window &amp; Return to ExcelFlow
+          </button>
+        </div>
         <script>
-          try {
-            if (window.opener) {
-              window.opener.postMessage(${payload}, '*');
-              window.close();
-            } else {
-              window.location.href = ${JSON.stringify(fallbackUrl)};
-            }
-          } catch (e) {
-            window.location.href = ${JSON.stringify(fallbackUrl)};
-          }
+          (function() {
+            var msg = ${payload};
+            try {
+              if (window.opener && !window.opener.closed) {
+                window.opener.postMessage(msg, '*');
+              }
+            } catch (e) {}
+            try {
+              if (typeof BroadcastChannel !== 'undefined') {
+                var bc = new BroadcastChannel('excelflow_microsoft_oauth');
+                bc.postMessage(msg);
+                bc.close();
+              }
+            } catch (e) {}
+            try {
+              localStorage.setItem('excelflow_microsoft_oauth_event', JSON.stringify(msg));
+            } catch (e) {}
+            setTimeout(function() {
+              try { window.close(); } catch (e) {}
+            }, 350);
+          })();
         </script>
       </body></html>`;
     };
@@ -1789,10 +2065,14 @@ export function createAppServer(customDataDir?: string) {
         { error: rawError, error_description: rawErrorDesc },
         400
       );
-      if (state && store.state.oauthStates[state]) {
-        const sid = store.state.oauthStates[state].session_id;
-        delete store.state.oauthStates[state];
-        const existingConn = store.state.onlineConnections[sid];
+      graphClient.recordOAuthTrace('callback_oauth_error', 'error', classified.user_message, {
+        error: rawError,
+        code: classified.code,
+        remediation: classified.remediation,
+      });
+      const resolved = resolveOAuthCallbackState(state, cookieSessionId, req);
+      if (resolved) {
+        const existingConn = store.state.onlineConnections[resolved.session_id];
         if (existingConn) {
           existingConn.last_error = classified.user_message;
           existingConn.updated_at = new Date().toISOString();
@@ -1806,66 +2086,55 @@ export function createAppServer(customDataDir?: string) {
       return;
     }
 
-    const savedState = store.state.oauthStates[state];
-    const stateExpired = !savedState || Date.now() - savedState.created_at > 15 * 60 * 1000;
-    if (savedState) delete store.state.oauthStates[state];
-    if (!savedState || stateExpired || !code) {
-      store.saveNow();
+    if (!code) {
+      graphClient.recordOAuthTrace(
+        'callback_missing_code',
+        'error',
+        'Callback request arrived at /api/excel/online/callback without an authorization code parameter'
+      );
       res
         .status(400)
         .setHeader('Content-Type', 'text/html')
         .send(
           renderPopupHtml(
             false,
-            'Invalid or expired OAuth state parameter. Please click Connect Microsoft Account to start a fresh sign-in.',
-            'invalid_grant'
+            'No authorization code was received from Microsoft on /api/excel/online/callback. Please click Connect Microsoft Account to start a fresh sign-in.',
+            'invalid_request'
           )
         );
       return;
     }
 
-    try {
-      const tokens = await graphClient.exchangeCodeForTokens(code, savedState.redirect_uri, savedState.code_verifier);
-      const profile = await graphClient.getUserProfileAndDrive(tokens.access_token);
-      const prev = store.state.onlineConnections[savedState.session_id];
-      const sameAccount =
-        prev &&
-        profile.email &&
-        prev.microsoft_user_email &&
-        prev.microsoft_user_email.toLowerCase() === profile.email.toLowerCase();
-      const nowIso = new Date().toISOString();
-
-      store.state.onlineConnections[savedState.session_id] = {
-        session_id: savedState.session_id,
-        microsoft_user_name: profile.displayName || tokens.id_token_claims?.name || 'Microsoft User',
-        microsoft_user_email:
-          profile.email || tokens.id_token_claims?.preferred_username || tokens.id_token_claims?.email || '',
-        drive_type: profile.driveType || 'onedrive',
-        scopes: tokens.scope,
-        access_token_enc: store.encryptSecret(tokens.access_token),
-        refresh_token_enc: tokens.refresh_token
-          ? store.encryptSecret(tokens.refresh_token)
-          : sameAccount
-            ? prev.refresh_token_enc
-            : '',
-        expires_at: new Date(Date.now() + tokens.expires_in * 1000).toISOString(),
-        token_refreshed_at: nowIso,
-        selected_item_id: sameAccount ? prev.selected_item_id : '',
-        selected_drive_id: sameAccount ? prev.selected_drive_id : profile.driveId || '',
-        selected_workbook_name: sameAccount ? prev.selected_workbook_name : '',
-        selected_workbook_url: sameAccount ? prev.selected_workbook_url || '' : '',
-        selected_worksheet_name: sameAccount ? prev.selected_worksheet_name || 'Extracted_Data' : 'Extracted_Data',
-        last_synced_at: sameAccount ? prev.last_synced_at : null,
-        last_error: '',
-        updated_at: nowIso,
+    const resolvedState =
+      resolveOAuthCallbackState(state, cookieSessionId, req) || {
+        session_id: cookieSessionId,
+        redirect_uri: getOAuthRedirectUri(req),
+        code_verifier: undefined,
+        resolution_method: 'request_context_fallback' as const,
       };
-      const userCfg = store.getOrCreateSettings(savedState.session_id);
-      userCfg.auto_sync_online = true;
-      await graphClient.ensureWorkbookSelectedAfterAuth(savedState.session_id).catch(() => {});
-      store.saveNow();
+    store.saveNow();
+
+    graphClient.recordOAuthTrace('callback_state_verified', 'info', 'Verified OAuth callback state & PKCE context', {
+      session_id: resolvedState.session_id,
+      redirect_uri: resolvedState.redirect_uri,
+      has_code_verifier: Boolean(resolvedState.code_verifier),
+      resolution_method: resolvedState.resolution_method,
+    });
+
+    try {
+      const tokens = await graphClient.exchangeCodeForTokens(
+        code,
+        resolvedState.redirect_uri,
+        resolvedState.code_verifier
+      );
+      await persistAuthenticatedMicrosoftSession(resolvedState.session_id, tokens, 'authorization_code_callback');
       res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(true, 'Connected Microsoft Excel Online.'));
     } catch (err: any) {
       const classified = classifyMicrosoftOAuthOrGraphError(err, 400);
+      graphClient.recordOAuthTrace('callback_exchange_failed', 'error', classified.user_message, {
+        code: classified.code,
+        remediation: classified.remediation,
+      });
       res
         .status(200)
         .setHeader('Content-Type', 'text/html')
@@ -1875,6 +2144,92 @@ export function createAppServer(customDataDir?: string) {
 
   app.get('/api/excel/online/callback', handleOAuthCallback);
   app.get('/api/excel/online/callback/', handleOAuthCallback);
+  app.post('/api/excel/online/callback', handleOAuthCallback);
+  app.post('/api/excel/online/callback/', handleOAuthCallback);
+
+  app.post('/api/excel/online/callback/exchange', async (req, res) => {
+    const { sessionId: cookieSessionId } = resolveSessionContext(store, req, res);
+    const rawCallbackUrl = String(req.body?.callback_url || '').trim();
+    let code = String(req.body?.code || '').trim();
+    let state = String(req.body?.state || '').trim();
+    let explicitRedirectUri = String(req.body?.redirect_uri || '').trim();
+
+    if (rawCallbackUrl) {
+      try {
+        const parsedUrl = new URL(rawCallbackUrl);
+        code = code || String(parsedUrl.searchParams.get('code') || '').trim();
+        state = state || String(parsedUrl.searchParams.get('state') || '').trim();
+        const urlErr = parsedUrl.searchParams.get('error');
+        const urlErrDesc = parsedUrl.searchParams.get('error_description');
+        if (urlErr || urlErrDesc) {
+          const classified = classifyMicrosoftOAuthOrGraphError(
+            { error: urlErr, error_description: urlErrDesc },
+            400
+          );
+          res.status(400).json({ detail: classified.user_message, remediation: classified.remediation });
+          return;
+        }
+        if (!explicitRedirectUri) {
+          explicitRedirectUri = `${parsedUrl.origin}${parsedUrl.pathname}`;
+        }
+      } catch {
+        // If user pasted a raw code into callback_url field, treat rawCallbackUrl as code
+        if (!code && !rawCallbackUrl.includes(' ')) {
+          code = rawCallbackUrl;
+        }
+      }
+    }
+
+    if (!code) {
+      res.status(400).json({
+        detail:
+          'No authorization code found. Paste the full redirected callback URL (containing ?code=...) or the code parameter.',
+      });
+      return;
+    }
+
+    const resolvedState = resolveOAuthCallbackState(state, cookieSessionId, req);
+    const targetSessionId = resolvedState?.session_id || cookieSessionId;
+    const redirectUriToUse = explicitRedirectUri || resolvedState?.redirect_uri || getOAuthRedirectUri(req);
+    const codeVerifierToUse = resolvedState?.code_verifier;
+
+    graphClient.recordOAuthTrace(
+      'manual_callback_exchange_start',
+      'info',
+      'Exchanging manually submitted OAuth callback URL / authorization code',
+      {
+        session_id: targetSessionId,
+        redirect_uri: redirectUriToUse,
+        has_code_verifier: Boolean(codeVerifierToUse),
+        resolution_method: resolvedState?.resolution_method || 'manual_direct',
+      }
+    );
+
+    try {
+      const tokens = await graphClient.exchangeCodeForTokens(code, redirectUriToUse, codeVerifierToUse);
+      const savedConn = await persistAuthenticatedMicrosoftSession(
+        targetSessionId,
+        tokens,
+        'manual_callback_url_exchange'
+      );
+      res.json({
+        status: 'completed',
+        connected: true,
+        connection: sanitizeOnlineConnection(savedConn),
+      });
+    } catch (err: any) {
+      const classified = classifyMicrosoftOAuthOrGraphError(err, 400);
+      graphClient.recordOAuthTrace('manual_callback_exchange_error', 'error', classified.user_message, {
+        code: classified.code,
+        remediation: classified.remediation,
+      });
+      res.status(400).json({
+        detail: classified.user_message,
+        code: classified.code,
+        remediation: classified.remediation,
+      });
+    }
+  });
 
   app.post('/api/excel/online/disconnect', (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
@@ -2089,7 +2444,9 @@ export function createAppServer(customDataDir?: string) {
         doc.engine_used = 'microsoft_graph_excel_online';
         doc.rows_inserted = oRes.rows_synced + oRes.rows_updated;
         doc.sync_status = onlineOk ? 'synchronized' : 'failed';
-        if (!onlineOk) doc.error_message = oRes.error || oRes.verification_details || 'Microsoft Excel Online sync failed.';
+        doc.error_message = onlineOk
+          ? ''
+          : oRes.error || oRes.verification_details || 'Microsoft Excel Online sync failed.';
 
         const existing = store.state.syncStatuses.find(
           (s) => s.document_id === docId && s.destination === 'online' && s.session_id === sessionId

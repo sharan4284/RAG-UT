@@ -532,10 +532,10 @@ export function extractStructuredRecords(params: {
         // Support multiple pairs separated by "|" or ";"
         const segments = line.includes(' | ') ? line.split(' | ') : [line];
         for (const seg of segments) {
-          const match = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]\s*(.+)$/.exec(seg.trim());
+          const match = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
           if (!match) continue;
           const key = match[1].trim().replace(/\s+/g, ' ');
-          const valRaw = match[2].trim();
+          const valRaw = match[2].replace(/^[=]+/, '').trim();
           if (!valRaw || valRaw.length > 140) continue;
           if (/^(http|https|mailto|note|warning)$/i.test(key)) continue;
           const normKey = key.toLowerCase();

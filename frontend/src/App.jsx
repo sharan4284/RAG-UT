@@ -177,7 +177,7 @@ export default function App() {
                   ? 'Graph Live'
                   : onlineExcel?.connected
                     ? 'Select Book'
-                    : onlineExcel?.configured
+                    : onlineExcel?.configured !== false
                       ? 'Graph Ready'
                       : 'Setup Needed'}
             </strong>

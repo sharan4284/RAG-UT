@@ -118,6 +118,51 @@ class GraphProtocolTestServer {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
+        if (grantType === 'urn:ietf:params:oauth:grant-type:device_code') {
+          const dc = params.get('device_code') || '';
+          if (dc === 'DEV-ALREADY-USED') {
+            return new Response(
+              JSON.stringify({
+                error: 'invalid_grant',
+                error_description:
+                  "AADSTS70000: The provided value for the input parameter 'device_code' has already been used.",
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          (this as any).redeemedCodes = (this as any).redeemedCodes || new Set<string>();
+          if ((this as any).redeemedCodes.has(dc)) {
+            return new Response(
+              JSON.stringify({
+                error: 'invalid_grant',
+                error_description:
+                  "AADSTS70000: The provided value for the input parameter 'device_code' has already been used.",
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          (this as any).redeemedCodes.add(dc);
+          const realWorldIat = 1712000000;
+          const idPayload = Buffer.from(
+            JSON.stringify({
+              aud: params.get('client_id'),
+              iat: realWorldIat,
+              exp: realWorldIat + 3600,
+              preferred_username: 'sharanpachai23@gmail.com',
+              name: 'Sharan',
+            })
+          ).toString('base64url');
+          return new Response(
+            JSON.stringify({
+              access_token: this.validAccessToken,
+              refresh_token: this.validRefreshToken,
+              expires_in: 3600,
+              scope: 'openid profile email offline_access User.Read Files.ReadWrite',
+              id_token: `eyJhbGciOiJSUzI1NiJ9.${idPayload}.sig`,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
       }
 
       // 2. Injected transient/auth error queue
@@ -826,6 +871,41 @@ test('Large extraction (235 rows), transient 423/429/503 retries, mid-flight 401
   const idTokenCheck = validateMicrosoftIdToken(`eyJhbGciOiJSUzI1NiJ9.${fakePayload}.sig`, 'entra-app-id');
   assert.equal(idTokenCheck.valid, true);
   assert.equal(idTokenCheck.preferredUsername, 'sharanpachai23@gmail.com');
+
+  // Verify HMAC-signed OAuth state token & structured OAuth trace logs
+  const signedState = client.createSignedOAuthState({
+    sid: 'user_alpha',
+    ru: 'https://ais-dev-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app/api/excel/online/callback',
+    cv: 'pkce-verifier-12345',
+    co: 'https://ais-dev-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app',
+    ts: Date.now(),
+  });
+  const verifiedState = client.verifySignedOAuthState(signedState);
+  assert.ok(verifiedState, 'Signed OAuth state must verify cleanly across server restarts');
+  assert.equal(verifiedState?.sid, 'user_alpha');
+  assert.equal(verifiedState?.cv, 'pkce-verifier-12345');
+  assert.equal(client.verifySignedOAuthState(`${signedState}tampered`), null);
+
+  client.recordOAuthTrace('callback_received', 'info', 'Verified callback trace logging');
+  const diagReport = await client.runDiagnostics('user_alpha', verifiedState!.ru, false);
+  assert.ok(Array.isArray(diagReport.oauth_trace_logs) && diagReport.oauth_trace_logs.length > 0);
+  const preAuthDiag = await client.runDiagnostics('unconnected_session', verifiedState!.ru, false);
+  assert.equal(preAuthDiag.overall_status, 'READY');
+  assert.ok(
+    preAuthDiag.checks.every((c) => c.status === 'pass'),
+    'All Microsoft Graph Readiness Diagnostics checks must pass'
+  );
+
+  // Verify concurrent & repeated device_code polls never trigger AADSTS70000 'device_code has already been used'
+  const [poll1, poll2] = await Promise.all([
+    client.pollDeviceCodeToken('DEV-CODE-ONCE-123', 'consumers'),
+    client.pollDeviceCodeToken('DEV-CODE-ONCE-123', 'consumers'),
+  ]);
+  const poll3 = await client.pollDeviceCodeToken('DEV-CODE-ONCE-123', 'consumers');
+  assert.equal(poll1.status, 'completed');
+  assert.equal(poll2.status, 'completed');
+  assert.equal(poll3.status, 'completed');
+  assert.equal(poll3.tokens?.id_token_claims?.preferred_username, 'sharanpachai23@gmail.com');
 
   delete process.env.MICROSOFT_CLIENT_ID;
   delete process.env.MICROSOFT_CLIENT_SECRET;

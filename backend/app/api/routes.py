@@ -249,6 +249,12 @@ async def detailed_system_health(request: Request, response: Response, db: Async
         "SQLite Async" if settings.database_url.startswith("sqlite") else "PostgreSQL Async"
     )
 
+    ms_cfg = ExcelOnlineService.get_config_status()
+    online_conn = (
+        await db.execute(select(MicrosoftOAuthConnection).where(MicrosoftOAuthConnection.session_id == sid))
+    ).scalar_one_or_none()
+    online_connected = bool(online_conn and online_conn.is_connected)
+
     return {
         "backend_api": {"status": "CONNECTED", "version": settings.app_version},
         "database": {"status": db_status, "engine": db_engine_label},
@@ -256,6 +262,15 @@ async def detailed_system_health(request: Request, response: Response, db: Async
         "vision_model": vision_service.get_health(),
         "rag_engine": rag_health,
         "excel_agent": excel_env,
+        "excel_online": {
+            "configured": bool(ms_cfg.get("configured", True)),
+            "connected": online_connected,
+            "workbook_selected": bool(online_connected and online_conn and online_conn.selected_item_id),
+            "workbook_name": (online_conn.selected_workbook_name or "") if (online_connected and online_conn) else "",
+            "worksheet_name": (online_conn.selected_worksheet_name or "Extracted_Data") if (online_connected and online_conn) else "Extracted_Data",
+            "account_email": (online_conn.microsoft_user_email or "") if (online_connected and online_conn) else "",
+            "last_synced_at": online_conn.last_synced_at.isoformat() if (online_connected and online_conn and online_conn.last_synced_at) else None,
+        },
         "worker_telemetry": worker_info,
         "connected_workbook": {
             "connected": wb_ok,
