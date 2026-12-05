@@ -18,12 +18,16 @@ import {
 import {
   EMBEDDING_DIM,
   EMBEDDING_MODEL_NAME,
+  evaluateRealtimeRailwaySignal,
   invalidateBm25Cache,
   mapSignalAspectAndStatus,
   runHybridRagQuery,
 } from './server/ragEngine.ts';
 import {
+  applyExcelEngineeringPack,
+  auditWorkbookEngineering,
   buildCsvFromHeadersAndRows,
+  buildSignalMasterWorkbookBuffer,
   buildUniqueWorksheetName,
   buildXlsxBufferFromRecords,
   classifyMicrosoftOAuthOrGraphError,
@@ -1445,6 +1449,15 @@ export function createAppServer(customDataDir?: string) {
     if (typeof patch.visible_light_color === 'string') sig.visible_light_color = patch.visible_light_color.trim().toUpperCase();
     if (typeof patch.illumination_status === 'string') sig.illumination_status = patch.illumination_status as any;
     if (typeof patch.light_position === 'string') sig.light_position = patch.light_position.trim().toUpperCase();
+    if (typeof patch.route_indication === 'string') sig.route_indication = patch.route_indication.trim();
+    if (typeof patch.subsidiary_signal === 'string') sig.subsidiary_signal = patch.subsidiary_signal.trim();
+    if (typeof patch.indicators === 'string') sig.indicators = patch.indicators.trim();
+    if (typeof patch.annotations === 'string') sig.annotations = patch.annotations.trim();
+    if (typeof patch.remarks === 'string') sig.remarks = patch.remarks.trim();
+    if (patch.recommended_speed_kmh !== undefined && patch.recommended_speed_kmh !== null && patch.recommended_speed_kmh !== '') {
+      const spd = Number(patch.recommended_speed_kmh);
+      if (Number.isFinite(spd) && spd >= 0 && spd <= 350) sig.recommended_speed_kmh = spd;
+    }
     if (patch.verification_status === 'VERIFIED' || patch.verification_status === 'REJECTED' || patch.verification_status === 'REVIEW_REQUIRED') {
       sig.verification_status = patch.verification_status;
     }
@@ -1452,9 +1465,23 @@ export function createAppServer(customDataDir?: string) {
     sig.verified_at = new Date().toISOString();
 
     // Propagate human verification directly into structured records for that signal head
+    const evaluated = evaluateRealtimeRailwaySignal({
+      signalId: sig.signal_id || 'UNREAD',
+      signalType: sig.signal_type,
+      visibleLightColor: sig.visible_light_color,
+      illuminationStatus: sig.illumination_status,
+      routeIndication: sig.route_indication,
+      speedLimitKmh: sig.recommended_speed_kmh ?? null,
+      confidenceScore: sig.confidence_score,
+    });
     const mapped = mapSignalAspectAndStatus(sig.visible_light_color, sig.illumination_status);
     sig.signal_aspect = mapped.signal_aspect;
     sig.signal_status = mapped.signal_status;
+    sig.alert_level = evaluated.alert_level;
+    if (sig.recommended_speed_kmh === undefined) {
+      sig.recommended_speed_kmh = evaluated.speed_limit_kmh;
+    }
+
     const groupId = `doc${sig.document_id}_signal_${sig.signal_head_number}`;
     const updates: Record<string, string> = {
       'Signal ID': sig.signal_id || 'UNREAD',
@@ -1464,6 +1491,13 @@ export function createAppServer(customDataDir?: string) {
       'Illumination Status': sig.illumination_status,
       'Light Position': sig.light_position,
       'Verification Status': sig.verification_status,
+      'Alert Level': sig.alert_level,
+      ...(sig.route_indication ? { 'Route Indication': sig.route_indication } : {}),
+      ...(sig.subsidiary_signal ? { 'Subsidiary Signal': sig.subsidiary_signal } : {}),
+      ...(sig.recommended_speed_kmh !== undefined ? { 'Recommended Speed': String(sig.recommended_speed_kmh) } : {}),
+      ...(sig.indicators || sig.annotations
+        ? { 'Technical Annotations': [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | ') }
+        : {}),
     };
     for (const r of store.state.records) {
       if (r.document_id === sig.document_id && r.session_id === sessionId && r.row_group_id === groupId) {
@@ -1513,6 +1547,27 @@ export function createAppServer(customDataDir?: string) {
     }
 
     res.json({ signal: sig, synced: Boolean(onlineSynced || activeWb), online_synced: onlineSynced });
+  });
+
+  app.get('/api/signals/export-master-workbook', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const docIdParam = req.query.document_id ? Number(req.query.document_id) : null;
+    const events = store.state.realtimeSignals.filter((ev) => ev.session_id === sessionId);
+    const docSignals = store.state.signals.filter(
+      (s) => s.session_id === sessionId && (docIdParam ? s.document_id === docIdParam : true)
+    );
+    const buf = await buildSignalMasterWorkbookBuffer(events, {
+      documentSignals: docSignals,
+      title: docIdParam
+        ? `RAILWAY SIGNAL ENGINEERING MASTER REPORT — DOC #${docIdParam}`
+        : 'RAILWAY SIGNAL TELEMETRY & CV ENGINEERING MASTER REPORT',
+    });
+    const fileLabel = docIdParam
+      ? `Railway_Signal_Master_Doc_${docIdParam}.xlsx`
+      : 'Railway_Signal_Master_Report.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileLabel}"`);
+    res.send(buf);
   });
 
   // ── Local / Workspace Excel Workbook Automation ──────────────────────────
@@ -2000,6 +2055,64 @@ export function createAppServer(customDataDir?: string) {
       grid.workbook_name = matchedWb.workbook_name;
     }
     res.json(grid);
+  });
+
+  app.get('/api/excel/formula-audit', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.query.file_path ? String(req.query.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No connected Excel workbook to audit.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ detail: 'Workbook file not found.' });
+      return;
+    }
+    const sheet = req.query.worksheet_name ? String(req.query.worksheet_name) : activeWb?.default_worksheet || null;
+    const audit = await auditWorkbookEngineering(safePath, sheet);
+    const matchedWb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+    if (matchedWb?.workbook_name) {
+      audit.workbook_name = matchedWb.workbook_name;
+    }
+    res.json(audit);
+  });
+
+  app.post('/api/excel/apply-engineering-pack', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.body?.file_path ? String(req.body.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No connected Excel workbook available.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ detail: 'Workbook file not found.' });
+      return;
+    }
+    const targetSheet = req.body?.worksheet_name ? String(req.body.worksheet_name) : null;
+    const packResult = await applyExcelEngineeringPack(safePath, targetSheet);
+    const matchedWb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+    if (matchedWb) {
+      matchedWb.sheets_json = JSON.stringify(packResult.inspection.sheets);
+      matchedWb.last_saved_at = new Date().toISOString();
+      store.saveNow();
+    }
+    res.json(packResult);
   });
 
   app.get('/api/excel/download', (req, res) => {

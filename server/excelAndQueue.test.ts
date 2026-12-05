@@ -233,3 +233,156 @@ test('Microsoft Graph API client refreshes expired tokens, retries 429, maps col
   delete process.env.MICROSOFT_CLIENT_SECRET;
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
+
+test('Excel Engineer audits Qty*Rate mismatches, builds Executive_KPI_Summary & Formula_Audit_Blueprint tabs, and exports Complex Signal Master workbook', async () => {
+  const {
+    applyExcelEngineeringPack,
+    auditWorkbookEngineering,
+    buildSignalMasterWorkbookBuffer,
+    writeRowsToWorkbook,
+  } = await import('./excelEngine.ts');
+  const { createAppServer } = await import('../server.ts');
+  const ExcelJS = (await import('exceljs')).default;
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-excel-eng-'));
+  const wbPath = path.join(dataDir, 'BOQ_Audit.xlsx');
+
+  await writeRowsToWorkbook({
+    filePath: wbPath,
+    worksheetName: 'BOQ_Items',
+    sourceHeaders: ['Item Code', 'Description', 'Qty', 'Rate', 'Amount', 'Status'],
+    rows: [
+      { 'Item Code': '0011', Description: 'Point Machine', Qty: '2', Rate: '1500', Amount: '3000', Status: 'Approved' },
+      { 'Item Code': '0012', Description: 'Track Circuit Relay', Qty: '4', Rate: '250', Amount: '1200', Status: 'Needs Review' }, // mismatch: 4*250=1000 != 1200
+    ],
+    createMissingColumns: true,
+  });
+
+  const auditBefore = await auditWorkbookEngineering(wbPath, 'BOQ_Items');
+  assert.ok(auditBefore.findings.some((f) => f.id === 'qty_rate_mismatch'), 'Must flag Qty * Rate discrepancy');
+  assert.ok(
+    auditBefore.recommendations.some((r) => r.valid && r.formula.includes('SUBTOTAL(109')),
+    'Must generate valid SUBTOTAL(109) recommendation'
+  );
+  assert.ok(
+    auditBefore.recommendations.some((r) => r.valid && r.formula.includes('ABS(ROUND(')),
+    'Must generate valid Qty*Rate reconciliation formula'
+  );
+
+  const packRes = await applyExcelEngineeringPack(wbPath, 'BOQ_Items');
+  assert.deepEqual(packRes.sheets_generated, ['Executive_KPI_Summary', 'Formula_Audit_Blueprint']);
+  assert.ok(packRes.inspection.sheets.some((s) => s.sheet_name === 'Executive_KPI_Summary'));
+  assert.ok(packRes.inspection.sheets.some((s) => s.sheet_name === 'Formula_Audit_Blueprint'));
+
+  const masterBuf = await buildSignalMasterWorkbookBuffer(
+    [
+      {
+        id: 1,
+        session_id: 's1',
+        station_code: 'BPL_JN',
+        signal_id: 'JN-401',
+        track_circuit: 'TC-12',
+        signal_type: 'FOUR_ASPECT_COLOUR_LIGHT',
+        visible_light_color: 'DOUBLE YELLOW',
+        illumination_status: 'ILLUMINATED',
+        signal_aspect: 'Double Yellow',
+        signal_status: 'Preliminary Caution',
+        speed_limit_kmh: 45,
+        route_indication: 'FEATHER_LEFT_45',
+        confidence_score: 0.91,
+        source_mode: 'camera_frame',
+        alert_level: 'CAUTION',
+        previous_aspect: 'Red',
+        aspect_changed: true,
+        verification_status: 'REVIEW_REQUIRED',
+        safety_notice: 'Human verification mandatory',
+        excel_synced: false,
+        excel_worksheet: 'Signal_Telemetry_Log',
+        captured_at: new Date().toISOString(),
+      },
+    ],
+    {
+      documentSignals: [
+        {
+          id: 99,
+          document_id: 5,
+          session_id: 's1',
+          signal_head_number: 1,
+          signal_id: 'JN-401',
+          signal_type: 'FOUR_ASPECT_COLOUR_LIGHT',
+          signal_aspect: 'Double Yellow',
+          signal_status: 'Preliminary Caution',
+          route_indication: 'FEATHER_LEFT_45 (4 white lamps)',
+          subsidiary_signal: 'NONE',
+          recommended_speed_kmh: 45,
+          alert_level: 'CAUTION',
+          marker_plates: ['G'],
+          visible_light_color: 'DOUBLE YELLOW',
+          illumination_status: 'ILLUMINATED',
+          light_position: 'TOP + MIDDLE-BOTTOM',
+          number_of_visible_aspects: 2,
+          confidence_score: 0.91,
+          verification_status: 'REVIEW_REQUIRED',
+          extracted_text: 'JN-401',
+          image_url: '/api/documents/5/pages/1/preview',
+          image_width: 640,
+          image_height: 480,
+          bbox: { x: 100, y: 100, w: 80, h: 160 },
+          detected_lenses: [],
+          detected_boards: [],
+          safety_notice: 'Verify required',
+          created_at: new Date().toISOString(),
+        },
+      ],
+    }
+  );
+  const parsedMaster = new ExcelJS.Workbook();
+  await parsedMaster.xlsx.load(masterBuf as any);
+  assert.ok(parsedMaster.getWorksheet('Executive_KPI_Dashboard'));
+  assert.ok(parsedMaster.getWorksheet('Signal_Telemetry_Log'));
+  assert.ok(parsedMaster.getWorksheet('Latest_Signal_Matrix'));
+  assert.ok(parsedMaster.getWorksheet('Complex_Signal_Heads'));
+
+  // Test HTTP routes cleanly via ephemeral server
+  const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-http-eng-'));
+  const { server, store, worker } = createAppServer(srvDir);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const addr: any = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const targetWb = path.join(store.workbooksDir, 'test_eng.xlsx');
+    await writeRowsToWorkbook({
+      filePath: targetWb,
+      worksheetName: 'Data',
+      sourceHeaders: ['Code', 'Qty', 'Rate', 'Amount'],
+      rows: [{ Code: '0099', Qty: '3', Rate: '100', Amount: '300' }],
+    });
+    const rAudit = await fetch(
+      `${baseUrl}/api/excel/formula-audit?file_path=${encodeURIComponent(targetWb)}&worksheet_name=Data`
+    );
+    assert.equal(rAudit.status, 200);
+    const jAudit: any = await rAudit.json();
+    assert.ok(jAudit.health_score >= 70);
+
+    const rPack = await fetch(`${baseUrl}/api/excel/apply-engineering-pack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_path: targetWb, worksheet_name: 'Data' }),
+    });
+    assert.equal(rPack.status, 200);
+
+    const rSigXlsx = await fetch(`${baseUrl}/api/signals/export-master-workbook`);
+    assert.equal(rSigXlsx.status, 200);
+    assert.ok(
+      rSigXlsx.headers.get('content-type')?.includes('spreadsheetml.sheet'),
+      'Expected .xlsx response header'
+    );
+  } finally {
+    await worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(srvDir, { recursive: true, force: true });
+  }
+
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+

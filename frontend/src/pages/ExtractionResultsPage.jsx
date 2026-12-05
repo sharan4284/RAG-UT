@@ -8,7 +8,7 @@ import {
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
   updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, appendPreviewToken, downloadActiveExcel,
-  downloadDocumentExcel, downloadDocumentCsv, getDocumentSignals, verifyRailwaySignal, formatApiError
+  downloadDocumentExcel, downloadDocumentCsv, downloadSignalMasterWorkbook, getDocumentSignals, verifyRailwaySignal, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 
@@ -606,31 +606,45 @@ export default function ExtractionResultsPage() {
             )}
 
             {tab === 'signals' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 620, overflowY: 'auto' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 640, overflowY: 'auto' }}>
                 {railwaySignals.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                    <div className="alerts alert-warning" style={{ marginBottom: 4 }}>
-                      <AlertTriangle size={15} />
-                      <span>
-                        <strong>Railway Signal Safety Notice:</strong> Local computer-vision signal readings require human verification (<code>REVIEW_REQUIRED</code>) and must not be relied upon for train movement authority.
-                      </span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div className="alerts alert-warning" style={{ marginBottom: 0, flex: 1 }}>
+                        <AlertTriangle size={15} />
+                        <span>
+                          <strong>Railway Signal Safety Notice:</strong> Local computer-vision signal readings require human verification (<code>REVIEW_REQUIRED</code>) and must not be relied upon for train movement authority.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() =>
+                          downloadSignalMasterWorkbook(
+                            selectedId,
+                            `Railway_Signal_Master_Doc_${selectedId}.xlsx`
+                          ).catch((err) => setBanner({ type: 'danger', text: formatApiError(err) }))
+                        }
+                      >
+                        <Download size={14} /> Signal Master Report (.xlsx)
+                      </button>
                     </div>
 
-                    {/* Preserved Original Signal Image with Interactive SVG Lens & Head Bounding Box Overlay */}
+                    {/* Preserved Original Signal Image with Interactive SVG Lens, Feather & Board Overlay */}
                     {railwaySignals[0]?.image_url && (
                       <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: '#0F172A' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, color: '#E2E8F0', fontSize: '0.78rem' }}>
-                          <span><strong>Preserved Original Image — Local CV Detection Overlay</strong></span>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, color: '#E2E8F0', fontSize: '0.78rem', flexWrap: 'wrap', gap: 8 }}>
+                          <span><strong>Preserved Original Image — Complex CV Overlay (Main + Route Feathers + Subsidiary + Boards)</strong></span>
                           <span style={{ fontFamily: 'monospace', color: '#94A3B8' }}>
                             {railwaySignals[0].image_width || 0}×{railwaySignals[0].image_height || 0}px · {railwaySignals.length} head(s)
                           </span>
                         </div>
-                        <div style={{ position: 'relative', width: '100%', maxHeight: 280, display: 'flex', justifyContent: 'center', overflow: 'hidden', borderRadius: 6, background: '#020617' }}>
-                          <div style={{ position: 'relative', display: 'inline-block', maxHeight: 280 }}>
+                        <div style={{ position: 'relative', width: '100%', maxHeight: 300, display: 'flex', justifyContent: 'center', overflow: 'hidden', borderRadius: 6, background: '#020617' }}>
+                          <div style={{ position: 'relative', display: 'inline-block', maxHeight: 300 }}>
                             <img
                               src={appendPreviewToken(railwaySignals[0].image_url)}
                               alt="Railway Signal Detection"
-                              style={{ display: 'block', maxHeight: 280, maxWidth: '100%', width: 'auto', height: 'auto' }}
+                              style={{ display: 'block', maxHeight: 300, maxWidth: '100%', width: 'auto', height: 'auto' }}
                             />
                             {railwaySignals[0].image_width > 0 && railwaySignals[0].image_height > 0 && (
                               <svg
@@ -645,6 +659,8 @@ export default function ExtractionResultsPage() {
                                       : sig.visible_light_color?.includes('YELLOW')
                                         ? '#F59E0B'
                                         : '#38BDF8';
+                                  const featherLenses = (sig.detected_lenses || []).filter((l) => l.role === 'ROUTE_FEATHER');
+                                  const featherPoints = featherLenses.map((l) => `${l.cx},${l.cy}`).join(' ');
                                   return (
                                     <g key={sig.id}>
                                       {sig.bbox && (
@@ -659,39 +675,74 @@ export default function ExtractionResultsPage() {
                                           strokeDasharray="6 3"
                                         />
                                       )}
-                                      {(sig.detected_lenses || []).map((lens, li) => (
-                                        <g key={li}>
-                                          <circle
-                                            cx={lens.cx}
-                                            cy={lens.cy}
-                                            r={Math.max(8, lens.r + 3)}
-                                            fill="none"
-                                            stroke="#FFFFFF"
-                                            strokeWidth="2.5"
-                                          />
-                                          <text
-                                            x={lens.cx + Math.max(10, lens.r + 6)}
-                                            y={Math.max(18, lens.cy + 4)}
-                                            fill="#FFFFFF"
-                                            fontSize="14"
-                                            fontWeight="700"
-                                            fontFamily="monospace"
-                                          >
-                                            {lens.color} ({Math.round((lens.confidence || 0) * 100)}%)
-                                          </text>
-                                        </g>
-                                      ))}
-                                      {(sig.detected_boards || []).map((brd, bi) => (
-                                        <rect
-                                          key={`b-${bi}`}
-                                          x={brd.x}
-                                          y={brd.y}
-                                          width={brd.w}
-                                          height={brd.h}
+                                      {featherLenses.length >= 2 && (
+                                        <polyline
+                                          points={featherPoints}
                                           fill="none"
-                                          stroke="#FACC15"
+                                          stroke="#38BDF8"
                                           strokeWidth="3"
+                                          strokeDasharray="5 3"
                                         />
+                                      )}
+                                      {(sig.detected_lenses || []).map((lens, li) => {
+                                        const isFeather = lens.role === 'ROUTE_FEATHER';
+                                        const isSub = lens.role === 'SHUNT_POSITION' || lens.role === 'CALLING_ON';
+                                        const ringStroke = isFeather ? '#38BDF8' : isSub ? '#FBBF24' : '#FFFFFF';
+                                        const tagText = isFeather
+                                          ? 'FEATHER'
+                                          : lens.role === 'CALLING_ON'
+                                            ? 'CALLING-ON'
+                                            : lens.role === 'SHUNT_POSITION'
+                                              ? 'SHUNT'
+                                              : `${lens.color} (${Math.round((lens.confidence || 0) * 100)}%)`;
+                                        return (
+                                          <g key={li}>
+                                            <circle
+                                              cx={lens.cx}
+                                              cy={lens.cy}
+                                              r={Math.max(8, lens.r + 3)}
+                                              fill="none"
+                                              stroke={ringStroke}
+                                              strokeWidth="2.5"
+                                              strokeDasharray={isSub ? '4 2' : undefined}
+                                            />
+                                            <text
+                                              x={lens.cx + Math.max(10, lens.r + 6)}
+                                              y={Math.max(18, lens.cy + 4)}
+                                              fill={ringStroke}
+                                              fontSize="13"
+                                              fontWeight="700"
+                                              fontFamily="monospace"
+                                            >
+                                              {tagText}
+                                            </text>
+                                          </g>
+                                        );
+                                      })}
+                                      {(sig.detected_boards || []).map((brd, bi) => (
+                                        <g key={`b-${bi}`}>
+                                          <rect
+                                            x={brd.bbox?.x ?? brd.x}
+                                            y={brd.bbox?.y ?? brd.y}
+                                            width={brd.bbox?.w ?? brd.w}
+                                            height={brd.bbox?.h ?? brd.h}
+                                            fill="none"
+                                            stroke="#FACC15"
+                                            strokeWidth="3"
+                                          />
+                                          {brd.ocr_label && (
+                                            <text
+                                              x={brd.bbox?.x ?? brd.x}
+                                              y={Math.max(14, (brd.bbox?.y ?? brd.y) - 4)}
+                                              fill="#FACC15"
+                                              fontSize="12"
+                                              fontWeight="700"
+                                              fontFamily="monospace"
+                                            >
+                                              {brd.ocr_label}
+                                            </text>
+                                          )}
+                                        </g>
                                       ))}
                                     </g>
                                   );
@@ -714,12 +765,21 @@ export default function ExtractionResultsPage() {
                           : colorVal.includes('YELLOW')
                             ? 'badge-warning'
                             : 'badge-neutral';
+                      const alertCls =
+                        sig.alert_level === 'STOP_DANGER' || sig.alert_level === 'FAULT_UNLIT'
+                          ? 'badge-danger'
+                          : sig.alert_level === 'CAUTION'
+                            ? 'badge-warning'
+                            : 'badge-success';
                       return (
                         <div key={sig.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'rgba(255,255,255,0.85)' }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               <strong>Head #{sig.signal_head_number || 1}</strong>
-                              <span className={`badge ${colorBadgeCls}`}>{colorVal}</span>
+                              <span className={`badge ${colorBadgeCls}`}>{sig.signal_aspect || colorVal}</span>
+                              {sig.alert_level && (
+                                <span className={`badge ${alertCls}`}>{sig.alert_level}</span>
+                              )}
                               <span className={`badge ${sig.illumination_status === 'ILLUMINATED' ? 'badge-success' : 'badge-warning'}`}>
                                 {sig.illumination_status}
                               </span>
@@ -731,6 +791,27 @@ export default function ExtractionResultsPage() {
                               {sig.signal_type} · {sig.number_of_visible_aspects ?? 0} aspect(s) · {confPct}% conf
                             </span>
                           </div>
+
+                          {(sig.route_indication || sig.subsidiary_signal || sig.recommended_speed_kmh !== undefined || (sig.marker_plates && sig.marker_plates.length > 0)) && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10, fontSize: '0.76rem' }}>
+                              {sig.route_indication && (
+                                <span className="meta-tag" style={{ borderColor: '#0284C7', color: '#0369A1' }}>
+                                  Route Feather: {sig.route_indication}
+                                </span>
+                              )}
+                              {sig.subsidiary_signal && (
+                                <span className="meta-tag" style={{ borderColor: '#D97706', color: '#92400E' }}>
+                                  Subsidiary: {sig.subsidiary_signal}
+                                </span>
+                              )}
+                              {sig.recommended_speed_kmh !== undefined && (
+                                <span className="meta-tag">Speed Rule: {sig.recommended_speed_kmh} km/h</span>
+                              )}
+                              {(sig.marker_plates || []).map((mp) => (
+                                <span key={mp} className="meta-tag">Marker: {mp}</span>
+                              ))}
+                            </div>
+                          )}
 
                           {/* Visual Confidence Meter */}
                           <div style={{ marginBottom: 10 }}>
@@ -760,7 +841,7 @@ export default function ExtractionResultsPage() {
                               />
                             </div>
                             <div>
-                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Light Color</label>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Light Color / Aspect</label>
                               <input
                                 className="input"
                                 value={sed.visible_light_color ?? (sig.visible_light_color || '')}
@@ -786,6 +867,34 @@ export default function ExtractionResultsPage() {
                                 className="input"
                                 value={sed.light_position ?? (sig.light_position || '')}
                                 onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], light_position: e.target.value } }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Route Feather / Indicators</label>
+                              <input
+                                className="input"
+                                value={sed.route_indication ?? (sig.route_indication || sig.indicators || '')}
+                                placeholder="e.g. FEATHER_LEFT_45"
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], route_indication: e.target.value, indicators: e.target.value } }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Speed Limit (km/h)</label>
+                              <input
+                                type="number"
+                                className="input"
+                                value={sed.recommended_speed_kmh ?? (sig.recommended_speed_kmh ?? '')}
+                                placeholder="km/h"
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], recommended_speed_kmh: e.target.value } }))}
+                              />
+                            </div>
+                            <div style={{ gridColumn: '1 / -1' }}>
+                              <label className="field-label" style={{ fontSize: '0.7rem' }}>Engineering Annotations &amp; Signalling Notes</label>
+                              <input
+                                className="input"
+                                value={sed.annotations ?? (sig.annotations || '')}
+                                placeholder="Markers, interlocking notes, speed boards..."
+                                onChange={(e) => setSignalEdits((p) => ({ ...p, [sig.id]: { ...p[sig.id], annotations: e.target.value } }))}
                               />
                             </div>
                           </div>

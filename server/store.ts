@@ -97,6 +97,7 @@ export interface DetectedLens {
   confidence: number;
   mean_s: number;
   mean_v: number;
+  role?: 'MAIN_ASPECT' | 'ROUTE_FEATHER' | 'CALLING_ON' | 'SHUNT_POSITION' | 'REPEATER' | 'GLARE';
 }
 
 export interface DetectedBoard {
@@ -107,6 +108,7 @@ export interface DetectedBoard {
   board_type: string;
   dominant_color: string;
   confidence: number;
+  ocr_label?: string;
 }
 
 export interface RailwaySignalRecord {
@@ -118,6 +120,11 @@ export interface RailwaySignalRecord {
   signal_type: string;
   signal_aspect?: string;
   signal_status?: string;
+  route_indication?: string;
+  subsidiary_signal?: string;
+  recommended_speed_kmh?: number;
+  alert_level?: 'NORMAL' | 'CAUTION' | 'STOP_DANGER' | 'FAULT_UNLIT';
+  marker_plates?: string[];
   indicators?: string;
   annotations?: string;
   location?: string;

@@ -420,6 +420,32 @@ export const updateUserSettings = async (payload) => (await api.put('/settings',
 export const getDocumentSignals = async (docId) => (await api.get(`/documents/${docId}/signals`)).data;
 export const verifyRailwaySignal = async (signalRecordId, payload) =>
   (await api.put(`/signals/${signalRecordId}/verify`, payload)).data;
+export const downloadSignalMasterWorkbook = async (docId = null, filename = 'Railway_Signal_Master_Report.xlsx') => {
+  const resp = await api.get('/signals/export-master-workbook', {
+    params: docId ? { document_id: docId } : {},
+    responseType: 'blob',
+  });
+  triggerBlobDownload(resp.data, filename, resp.headers?.['content-disposition']);
+};
+
+// ── Excel Engineer Audit & Automated KPI Pack ──────────────────────────────
+export const getExcelFormulaAudit = async (filePath = null, worksheetName = null) =>
+  (
+    await api.get('/excel/formula-audit', {
+      params: {
+        ...(filePath ? { file_path: filePath } : {}),
+        ...(worksheetName ? { worksheet_name: worksheetName } : {}),
+      },
+    })
+  ).data;
+
+export const applyExcelEngineeringPack = async (filePath = null, worksheetName = null) =>
+  (
+    await api.post('/excel/apply-engineering-pack', {
+      ...(filePath ? { file_path: filePath } : {}),
+      ...(worksheetName ? { worksheet_name: worksheetName } : {}),
+    })
+  ).data;
 
 // ── Microsoft Graph Excel Online & Dual-Destination Unified Sync ───────────
 function getBrowserOriginParam() {

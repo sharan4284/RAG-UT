@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { ConfidentialClientApplication, CryptoProvider, type INetworkModule } from '@azure/msal-node';
-import type { ExtractedDataRecord, PersistentStore, RealtimeSignalEventRecord } from './store.ts';
+import type { ExtractedDataRecord, PersistentStore, RailwaySignalRecord, RealtimeSignalEventRecord } from './store.ts';
 
 export interface SheetInspection {
   sheet_name: string;
@@ -756,6 +756,17 @@ const SUPPORTED_EXCEL_FORMULA_NAMES = new Set([
   'UNIQUE',
   'FILTER',
   'SORT',
+  'ABS',
+  'ISBLANK',
+  'ISNUMBER',
+  'UPPER',
+  'LOWER',
+  'PROPER',
+  'TODAY',
+  'NOW',
+  'EOMONTH',
+  'EDATE',
+  'MEDIAN',
   'DATE',
   'YEAR',
   'MONTH',
@@ -1304,31 +1315,64 @@ export async function buildXlsxBufferFromRecords(
     const dataEnd = Math.max(2, rows.length + 1);
     const escSheet = `'${safeDataName.replace(/'/g, "''")}'`;
     sumWs.addRow(['Source Worksheet', safeDataName, 'Primary extracted dataset tab']);
-    sumWs.addRow(['Extracted Rows', { formula: `MAX(0,COUNTA(${escSheet}!A2:A${dataEnd}))` }, 'Dynamic Excel row count']);
+    sumWs.addRow(['Extracted Rows', { formula: `MAX(0,COUNTA(${escSheet}!A2:A${dataEnd}))`, result: rows.length }, 'Dynamic Excel row count']);
     sumWs.addRow(['Columns Count', headers.length, headers.slice(0, 8).join(', ')]);
-    const amtIdx = headers.findIndex((h) => /\b(amount|total|line\s*total)\b/i.test(h));
+    const amtIdx = headers.findIndex((h) => /\b(amount|total|line\s*total|subtotal)\b/i.test(h));
     if (amtIdx >= 0 && rows.length > 0) {
       const colL = colIndexToLetterStatic(amtIdx + 1);
+      const amtHeader = headers[amtIdx];
+      const numericVals = rows
+        .map((r) => Number(String(r[amtHeader] ?? '').replace(/[$€£₹,\s]/g, '')))
+        .filter((n) => Number.isFinite(n));
+      const sumVal = numericVals.reduce((acc, n) => acc + n, 0);
+      const avgVal = numericVals.length > 0 ? sumVal / numericVals.length : 0;
+      const maxVal = numericVals.length > 0 ? Math.max(...numericVals) : 0;
+      const minVal = numericVals.length > 0 ? Math.min(...numericVals) : 0;
       sumWs.addRow([
-        `Total (${headers[amtIdx]})`,
-        { formula: `SUM(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        `Total (${amtHeader})`,
+        { formula: `SUM(${escSheet}!${colL}2:${colL}${dataEnd})`, result: Number(sumVal.toFixed(2)) },
         'Calculated dynamically from extracted rows',
       ]);
       sumWs.addRow([
-        `Average (${headers[amtIdx]})`,
-        { formula: `AVERAGE(${escSheet}!${colL}2:${colL}${dataEnd})` },
-        'Mean per line item',
+        `Visible Filtered Total (${amtHeader})`,
+        { formula: `SUBTOTAL(109,${escSheet}!${colL}2:${colL}${dataEnd})`, result: Number(sumVal.toFixed(2)) },
+        'Respects AutoFilter selections automatically',
       ]);
       sumWs.addRow([
-        `Maximum (${headers[amtIdx]})`,
-        { formula: `MAX(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        `Average (${amtHeader})`,
+        { formula: `IFERROR(AVERAGE(${escSheet}!${colL}2:${colL}${dataEnd}),0)`, result: Number(avgVal.toFixed(2)) },
+        'Error-safe mean per line item',
+      ]);
+      sumWs.addRow([
+        `Maximum (${amtHeader})`,
+        { formula: `MAX(${escSheet}!${colL}2:${colL}${dataEnd})`, result: Number(maxVal.toFixed(2)) },
         'Highest line item value',
       ]);
       sumWs.addRow([
-        `Minimum (${headers[amtIdx]})`,
-        { formula: `MIN(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        `Minimum (${amtHeader})`,
+        { formula: `MIN(${escSheet}!${colL}2:${colL}${dataEnd})`, result: Number(minVal.toFixed(2)) },
         'Lowest line item value',
       ]);
+    }
+    const catIdx = headers.findIndex((h) =>
+      /\b(signal aspect|status|alert level|category|station|vendor|supplier|department)\b/i.test(h)
+    );
+    if (catIdx >= 0 && rows.length > 0) {
+      const cColL = colIndexToLetterStatic(catIdx + 1);
+      const cHeader = headers[catIdx];
+      const counts = new Map<string, number>();
+      for (const r of rows) {
+        const val = String(r[cHeader] ?? '').trim();
+        if (val) counts.set(val, (counts.get(val) || 0) + 1);
+      }
+      for (const [val, cnt] of Array.from(counts.entries()).slice(0, 8)) {
+        const safeLiteral = val.replace(/"/g, '""');
+        sumWs.addRow([
+          `${cHeader}: ${val}`,
+          { formula: `COUNTIF(${escSheet}!${cColL}2:${cColL}${dataEnd},"${safeLiteral}")`, result: cnt },
+          `Dynamic COUNTIF frequency for ${cHeader}`,
+        ]);
+      }
     }
     if (documentMetadata && Object.keys(documentMetadata).length > 0) {
       for (const [k, v] of Object.entries(documentMetadata)) {
@@ -1533,6 +1577,36 @@ export interface ExcelFormulaRecommendation {
   functions_used: string[];
 }
 
+export interface ExcelAuditFinding {
+  id: string;
+  severity: 'pass' | 'warn' | 'opportunity';
+  title: string;
+  detail: string;
+  target_range?: string;
+}
+
+export interface AuditedWorkbookFormulaEntry {
+  cell: string;
+  formula: string;
+  valid: boolean;
+  reason?: string;
+  functions_used: string[];
+  cached_result?: string;
+}
+
+export interface WorkbookFormulaAuditResult {
+  workbook_name: string;
+  file_path: string;
+  worksheet_name: string;
+  health_score: number;
+  row_count: number;
+  column_count: number;
+  headers: string[];
+  existing_formulas: AuditedWorkbookFormulaEntry[];
+  findings: ExcelAuditFinding[];
+  recommendations: ExcelFormulaRecommendation[];
+}
+
 export function buildExcelEngineerFormulaAudit(
   headers: string[],
   rowCount: number,
@@ -1541,6 +1615,7 @@ export function buildExcelEngineerFormulaAudit(
   sheet_name: string;
   row_count: number;
   column_count: number;
+  formula_count: number;
   recommendations: ExcelFormulaRecommendation[];
 } {
   const lastRow = Math.max(2, rowCount + 1);
@@ -1572,11 +1647,40 @@ export function buildExcelEngineerFormulaAudit(
       `=UNIQUE(${escSheet}!${firstCol}2:${firstCol}${lastRow})`
     );
 
-    const numericColIdx = headers.findIndex((h) =>
-      /\b(amount|total|price|rate|cost|qty|quantity|speed|confidence|subtotal|tax|cgst|sgst|igst)\b/i.test(h)
-    );
+    const qtyColIdx = headers.findIndex((h) => /^qty$|\bquantity\b/i.test(h));
+    const rateColIdx = headers.findIndex((h) => /\b(rate|unit\s*(price|cost|rate))\b/i.test(h));
+    const amtColIdx = headers.findIndex((h) => /\b(amount|line\s*total|subtotal|total(\s*cost)?)\b/i.test(h));
+    const taxColIdx = headers.findIndex((h) => /^tax(\s*amount)?$|\b(gst|vat|cgst|sgst|igst)\b/i.test(h));
+
+    if (qtyColIdx >= 0 && rateColIdx >= 0 && amtColIdx >= 0) {
+      const qL = colIndexToLetterStatic(qtyColIdx + 1);
+      const rL = colIndexToLetterStatic(rateColIdx + 1);
+      const aL = colIndexToLetterStatic(amtColIdx + 1);
+      pushRec(
+        'Line Total Reconciliation Audit (Qty * Rate)',
+        'Flags any row where Qty * Rate diverges from billed Amount by > 0.05',
+        `=IF(ABS(ROUND(${escSheet}!${qL}2*${escSheet}!${rL}2,2)-${escSheet}!${aL}2)>0.05,"MISMATCH","OK")`
+      );
+    }
+
+    if (taxColIdx >= 0 && amtColIdx >= 0 && taxColIdx !== amtColIdx) {
+      const tL = colIndexToLetterStatic(taxColIdx + 1);
+      const aL = colIndexToLetterStatic(amtColIdx + 1);
+      pushRec(
+        'Effective Tax Rate % Verification',
+        'Error-safe effective tax ratio computed from Tax / Amount',
+        `=IFERROR(ROUND(${escSheet}!${tL}2/${escSheet}!${aL}2,4),0)`
+      );
+    }
+
+    const numericColIdx =
+      amtColIdx >= 0
+        ? amtColIdx
+        : headers.findIndex((h) =>
+            /\b(amount|total|price|rate|cost|qty|quantity|speed|confidence|subtotal|tax|cgst|sgst|igst)\b/i.test(h)
+          );
     const catColIdx = headers.findIndex((h) =>
-      /\b(status|aspect|station|category|vendor|supplier|alert|color|signal)\b/i.test(h)
+      /\b(status|aspect|station|category|vendor|supplier|alert|color|signal|route)\b/i.test(h)
     );
 
     if (numericColIdx >= 0) {
@@ -1584,12 +1688,17 @@ export function buildExcelEngineerFormulaAudit(
       const nHeader = headers[numericColIdx];
       pushRec(`Total ${nHeader}`, `Exact sum of ${nHeader}`, `=SUM(${escSheet}!${nLetter}2:${nLetter}${lastRow})`);
       pushRec(
+        `Filtered Visible Total (${nHeader})`,
+        `SUBTOTAL(109) excludes hidden and AutoFiltered rows automatically`,
+        `=SUBTOTAL(109,${escSheet}!${nLetter}2:${nLetter}${lastRow})`
+      );
+      pushRec(
         `Average ${nHeader} (Error-Safe)`,
         `Mean ${nHeader} wrapped with IFERROR`,
         `=IFERROR(AVERAGE(${escSheet}!${nLetter}2:${nLetter}${lastRow}),0)`
       );
       pushRec(
-        `Min / Max ${nHeader}`,
+        `Min / Max Spread (${nHeader})`,
         `Range bounds for outlier inspection`,
         `=MAX(${escSheet}!${nLetter}2:${nLetter}${lastRow})-MIN(${escSheet}!${nLetter}2:${nLetter}${lastRow})`
       );
@@ -1624,19 +1733,531 @@ export function buildExcelEngineerFormulaAudit(
         `=SORT(FILTER(${escSheet}!${firstCol}2:${lastCol}${lastRow},${escSheet}!${firstCol}2:${firstCol}${lastRow}<>""),1,1)`
       );
     }
+
+    // Domain-specific railway signal engineering formulas when signal headers are present
+    const aspectColIdx = headers.findIndex((h) => /\b(signal aspect|aspect|current aspect)\b/i.test(h));
+    const alertColIdx = headers.findIndex((h) => /\b(alert level|alert)\b/i.test(h));
+    const speedColIdx = headers.findIndex((h) => /\b(speed limit|recommended speed|speed)\b/i.test(h));
+    if (alertColIdx >= 0) {
+      const aL = colIndexToLetterStatic(alertColIdx + 1);
+      pushRec(
+        'Stop / Danger Signals Count',
+        'Counts critical STOP_DANGER interlocking alerts',
+        `=COUNTIF(${escSheet}!${aL}2:${aL}${lastRow},"STOP_DANGER")`
+      );
+    }
+    if (aspectColIdx >= 0) {
+      const spL = colIndexToLetterStatic(aspectColIdx + 1);
+      pushRec(
+        'Caution / Double Yellow Signals Count',
+        'Counts caution signal aspects across interlocking logs',
+        `=COUNTIF(${escSheet}!${spL}2:${spL}${lastRow},"*Yellow*")`
+      );
+    }
+    if (speedColIdx >= 0) {
+      const spdL = colIndexToLetterStatic(speedColIdx + 1);
+      pushRec(
+        'Average Permitted Speed (km/h)',
+        'Error-safe mean authorized speed across active signals',
+        `=IFERROR(AVERAGE(${escSheet}!${spdL}2:${spdL}${lastRow}),0)`
+      );
+    }
   }
 
   return {
     sheet_name: sheetName,
     row_count: rowCount,
     column_count: headers.length,
+    formula_count: recs.length,
     recommendations: recs,
   };
 }
 
+export async function auditWorkbookEngineering(
+  filePath: string,
+  worksheetName?: string | null
+): Promise<WorkbookFormulaAuditResult> {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Workbook not found: ${path.basename(filePath)}`);
+  }
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(filePath);
+  const ws =
+    (worksheetName ? wb.getWorksheet(worksheetName) : undefined) ||
+    wb.worksheets.find(
+      (s) => s.name !== 'Executive_KPI_Summary' && s.name !== 'Formula_Audit_Blueprint'
+    ) ||
+    wb.worksheets[0];
+
+  if (!ws) {
+    return {
+      workbook_name: path.basename(filePath),
+      file_path: filePath,
+      worksheet_name: worksheetName || 'Extracted_Data',
+      health_score: 0,
+      row_count: 0,
+      column_count: 0,
+      headers: [],
+      existing_formulas: [],
+      findings: [
+        {
+          id: 'empty_workbook',
+          severity: 'warn',
+          title: 'Workbook contains no worksheets',
+          detail: 'Create or sync data into a worksheet before running formula engineering checks.',
+        },
+      ],
+      recommendations: [],
+    };
+  }
+
+  const headerRow = ws.getRow(1);
+  const headers: string[] = [];
+  const colCount = Math.max(headerRow.cellCount, ws.columnCount || 0);
+  for (let c = 1; c <= colCount; c++) {
+    const h = cellToString(headerRow.getCell(c)).trim();
+    if (h) headers.push(h);
+  }
+
+  const existingFormulas: AuditedWorkbookFormulaEntry[] = [];
+  const errorCells: string[] = [];
+  const unguardedDivCells: string[] = [];
+  const brokenLeadZeros: string[] = [];
+  let dataRows = 0;
+
+  for (let r = 2; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    let hasAnyVal = false;
+    for (let c = 1; c <= Math.max(headers.length, row.cellCount); c++) {
+      const cell = row.getCell(c);
+      const val = cell.value;
+      const str = cellToString(cell).trim();
+      if (str) hasAnyVal = true;
+
+      if (/#(REF|DIV\/0|VALUE|NAME\?|N\/A|NUM)!?/i.test(str)) {
+        errorCells.push(`${colIndexToLetterStatic(c)}${r}`);
+      }
+
+      if (val && typeof val === 'object' && 'formula' in val && (val as any).formula) {
+        const rawFormula = String((val as any).formula).trim();
+        const normFormula = rawFormula.startsWith('=') ? rawFormula : `=${rawFormula}`;
+        const chk = validateFormulaSyntax(normFormula);
+        existingFormulas.push({
+          cell: `${colIndexToLetterStatic(c)}${r}`,
+          formula: normFormula,
+          valid: chk.valid,
+          reason: chk.reason,
+          functions_used: chk.functionsUsed,
+          cached_result: (val as any).result !== undefined ? String((val as any).result) : undefined,
+        });
+        if (normFormula.includes('/') && !/IFERROR\s*\(/i.test(normFormula)) {
+          unguardedDivCells.push(`${colIndexToLetterStatic(c)}${r}`);
+        }
+      }
+
+      if (typeof val === 'number' && c <= headers.length) {
+        const hdr = headers[c - 1] || '';
+        if (/\b(id|code|zip|pin|signal)\b/i.test(hdr) && String(cell.numFmt || '') !== '@') {
+          // Only flag if numeric formatting looks like raw identifier
+          if (/^0+$/.test(String(cell.numFmt || ''))) {
+            brokenLeadZeros.push(`${colIndexToLetterStatic(c)}${r}`);
+          }
+        }
+      }
+    }
+    if (hasAnyVal) dataRows++;
+  }
+
+  // Cost arithmetic reconciliation audit (Qty * Rate vs Amount)
+  const qtyIdx = headers.findIndex((h) => /^qty$|\bquantity\b/i.test(h));
+  const rateIdx = headers.findIndex((h) => /\b(rate|unit\s*(price|cost|rate))\b/i.test(h));
+  const amtIdx = headers.findIndex((h) => /\b(amount|line\s*total|subtotal)\b/i.test(h));
+  const mismatchRows: number[] = [];
+  if (qtyIdx >= 0 && rateIdx >= 0 && amtIdx >= 0) {
+    for (let r = 2; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const firstTxt = cellToString(row.getCell(1)).trim();
+      if (/^(total|grand\s*total)$/i.test(firstTxt)) continue;
+      const q = Number(cellToString(row.getCell(qtyIdx + 1)).replace(/[$€£₹,\s]/g, ''));
+      const rt = Number(cellToString(row.getCell(rateIdx + 1)).replace(/[$€£₹,\s]/g, ''));
+      const am = Number(cellToString(row.getCell(amtIdx + 1)).replace(/[$€£₹,\s]/g, ''));
+      if (Number.isFinite(q) && Number.isFinite(rt) && Number.isFinite(am) && q > 0 && rt > 0) {
+        if (Math.abs(Math.round(q * rt * 100) / 100 - am) > 0.05) {
+          mismatchRows.push(r);
+        }
+      }
+    }
+  }
+
+  const findings: ExcelAuditFinding[] = [];
+  let score = 100;
+
+  if (errorCells.length > 0) {
+    score -= Math.min(30, errorCells.length * 10);
+    findings.push({
+      id: 'formula_errors',
+      severity: 'warn',
+      title: `Spreadsheet Error Tokens Detected (${errorCells.length})`,
+      detail: `Cells contain Excel errors (#REF!/#DIV/0!/#VALUE!): ${errorCells.slice(0, 6).join(', ')}`,
+      target_range: errorCells[0],
+    });
+  } else {
+    findings.push({
+      id: 'zero_errors',
+      severity: 'pass',
+      title: 'Zero Spreadsheet Formula Errors',
+      detail: 'No #REF!, #DIV/0!, #VALUE!, #NAME?, or #N/A values detected across scanned cells.',
+    });
+  }
+
+  const invalidFormulas = existingFormulas.filter((f) => !f.valid);
+  if (invalidFormulas.length > 0) {
+    score -= Math.min(25, invalidFormulas.length * 8);
+    findings.push({
+      id: 'syntax_invalid',
+      severity: 'warn',
+      title: `${invalidFormulas.length} Formula Syntax Issue(s)`,
+      detail: invalidFormulas.map((f) => `${f.cell}: ${f.reason}`).slice(0, 4).join(' | '),
+      target_range: invalidFormulas[0].cell,
+    });
+  } else if (existingFormulas.length > 0) {
+    findings.push({
+      id: 'syntax_clean',
+      severity: 'pass',
+      title: `${existingFormulas.length} Formula(s) Verified Syntax-Clean`,
+      detail: 'All formula cells use balanced parentheses and standard Excel function names.',
+    });
+  } else {
+    score -= 10;
+    findings.push({
+      id: 'no_formulas',
+      severity: 'opportunity',
+      title: 'No Live Formulas Embedded Yet',
+      detail: 'Run "Build Executive KPI & Audit Tabs" to add live SUM, SUBTOTAL, IFERROR, and COUNTIF analytics.',
+    });
+  }
+
+  if (unguardedDivCells.length > 0) {
+    score -= 8;
+    findings.push({
+      id: 'unguarded_division',
+      severity: 'opportunity',
+      title: `Wrap Division with IFERROR (${unguardedDivCells.length} cell(s))`,
+      detail: `Division formulas in ${unguardedDivCells.slice(0, 5).join(', ')} can safely return 0 via IFERROR(...,0).`,
+      target_range: unguardedDivCells[0],
+    });
+  }
+
+  if (mismatchRows.length > 0) {
+    score -= Math.min(20, mismatchRows.length * 7);
+    findings.push({
+      id: 'qty_rate_mismatch',
+      severity: 'warn',
+      title: `Qty × Rate Arithmetic Variance on ${mismatchRows.length} Row(s)`,
+      detail: `Line totals do not match Qty × Rate on Excel row(s): ${mismatchRows.slice(0, 8).join(', ')}.`,
+      target_range: `Row ${mismatchRows[0]}`,
+    });
+  } else if (qtyIdx >= 0 && rateIdx >= 0 && amtIdx >= 0) {
+    findings.push({
+      id: 'qty_rate_ok',
+      severity: 'pass',
+      title: 'Qty × Rate = Amount Reconciled',
+      detail: 'Every billed line item matches Quantity × Unit Rate within $0.05 precision.',
+    });
+  }
+
+  const hasFrozenTop = Array.isArray(ws.views) && ws.views.some((v: any) => v?.state === 'frozen' && Number(v?.ySplit || 0) >= 1);
+  if (!hasFrozenTop) {
+    score -= 5;
+    findings.push({
+      id: 'freeze_panes',
+      severity: 'opportunity',
+      title: 'Header Freeze Panes Recommended',
+      detail: 'Locking row 1 keeps column headers visible during large dataset reviews.',
+    });
+  } else {
+    findings.push({
+      id: 'freeze_ok',
+      severity: 'pass',
+      title: 'Frozen Header & Enterprise Layout Active',
+      detail: 'Header freeze panes configured cleanly on primary sheet.',
+    });
+  }
+
+  if (brokenLeadZeros.length > 0) {
+    score -= 5;
+    findings.push({
+      id: 'lead_zero_fmt',
+      severity: 'warn',
+      title: 'Text Format Recommended on Identifier Cells',
+      detail: `Apply "@" text format to preserve leading zeros at ${brokenLeadZeros.slice(0, 4).join(', ')}.`,
+    });
+  }
+
+  const auditRecs = buildExcelEngineerFormulaAudit(headers, dataRows, ws.name);
+  return {
+    workbook_name: path.basename(filePath),
+    file_path: filePath,
+    worksheet_name: ws.name,
+    health_score: Math.max(0, Math.min(100, Math.round(score))),
+    row_count: dataRows,
+    column_count: headers.length,
+    headers,
+    existing_formulas: existingFormulas.slice(0, 60),
+    findings,
+    recommendations: auditRecs.recommendations,
+  };
+}
+
+export async function applyExcelEngineeringPack(
+  filePath: string,
+  targetDataSheet?: string | null
+): Promise<{
+  inspection: WorkbookInspection;
+  audit: WorkbookFormulaAuditResult;
+  sheets_generated: string[];
+}> {
+  return withAsyncLock(`file:${path.resolve(filePath)}`, async () => {
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Workbook not found: ${path.basename(filePath)}`);
+    }
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(filePath);
+
+    const dataWs =
+      (targetDataSheet ? wb.getWorksheet(targetDataSheet) : undefined) ||
+      wb.worksheets.find(
+        (s) => s.name !== 'Executive_KPI_Summary' && s.name !== 'Formula_Audit_Blueprint'
+      ) ||
+      wb.worksheets[0];
+
+    if (!dataWs) {
+      throw new Error('Workbook contains no data worksheet.');
+    }
+
+    const headerRow = dataWs.getRow(1);
+    const headers: string[] = [];
+    const colCount = Math.max(headerRow.cellCount, dataWs.columnCount || 0);
+    for (let c = 1; c <= colCount; c++) {
+      const h = cellToString(headerRow.getCell(c)).trim();
+      if (h) headers.push(h);
+    }
+
+    // Collect clean non-total rows for cached formula result computation
+    const dataRowIndices: number[] = [];
+    for (let r = 2; r <= dataWs.rowCount; r++) {
+      const row = dataWs.getRow(r);
+      const first = cellToString(row.getCell(1)).trim();
+      const second = cellToString(row.getCell(2)).trim();
+      if (!first && !second) continue;
+      if (/^(total|grand\s*total|subtotal)$/i.test(first) || /^(total|grand\s*total|subtotal)$/i.test(second)) {
+        continue;
+      }
+      dataRowIndices.push(r);
+    }
+    const lastDataRow = dataRowIndices.length > 0 ? dataRowIndices[dataRowIndices.length - 1] : Math.max(2, dataWs.rowCount);
+    const escSheet = `'${dataWs.name.replace(/'/g, "''")}'`;
+
+    // Idempotently replace existing engineering sheets
+    const oldExec = wb.getWorksheet('Executive_KPI_Summary');
+    if (oldExec) wb.removeWorksheet(oldExec.id);
+    const oldBlueprint = wb.getWorksheet('Formula_Audit_Blueprint');
+    if (oldBlueprint) wb.removeWorksheet(oldBlueprint.id);
+
+    // ── Tab A: Executive_KPI_Summary ──────────────────────────────────────
+    const kpiWs = wb.addWorksheet('Executive_KPI_Summary');
+    kpiWs.views = [{ showGridLines: true }];
+    kpiWs.pageSetup = {
+      paperSize: 9,
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 1,
+      margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.25, footer: 0.25 },
+    };
+
+    const bannerRow = kpiWs.addRow([`EXCEL ENGINEER EXECUTIVE KPI SUMMARY — ${dataWs.name}`, '', '', '']);
+    kpiWs.mergeCells('A1:D1');
+    bannerRow.height = 28;
+    bannerRow.getCell(1).font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+    bannerRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F294A' } };
+    bannerRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+
+    const metaRow = kpiWs.addRow([
+      `Source Workbook: ${path.basename(filePath)} | Active Tab: ${dataWs.name} | Rows Analyzed: ${dataRowIndices.length}`,
+      '',
+      '',
+      '',
+    ]);
+    kpiWs.mergeCells('A2:D2');
+    metaRow.height = 20;
+    metaRow.getCell(1).font = { italic: true, size: 10, color: { argb: 'FF334155' } };
+    metaRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    kpiWs.addRow([]);
+
+    const hdrRow = kpiWs.addRow(['KPI Metric', 'Live Formula Value', 'Formula Logic', 'Notes']);
+    hdrRow.height = 24;
+    hdrRow.eachCell((cell) => {
+      cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+    });
+
+    const addKpi = (label: string, formula: string, result: number, numFmt: string, note: string) => {
+      const r = kpiWs.addRow([label, { formula, result }, formula, note]);
+      r.height = 20;
+      r.getCell(1).font = { bold: true, color: { argb: 'FF0F172A' } };
+      r.getCell(2).numFmt = numFmt;
+      r.getCell(2).font = { bold: true, color: { argb: 'FF1E3A8A' } };
+      r.getCell(2).alignment = { horizontal: 'right', vertical: 'middle' };
+      r.getCell(3).font = { name: 'JetBrains Mono', size: 9, color: { argb: 'FF475569' } };
+      r.getCell(4).font = { size: 10, color: { argb: 'FF334155' } };
+      r.eachCell((c) => {
+        c.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      });
+    };
+
+    const firstColL = colIndexToLetterStatic(1);
+    addKpi(
+      'Active Data Records',
+      dataRowIndices.length > 0 ? `=COUNTA(${escSheet}!${firstColL}2:${firstColL}${lastDataRow})` : '=0',
+      dataRowIndices.length,
+      '#,##0',
+      'Count of active non-empty rows excluding summary footers'
+    );
+
+    const amtIdx = headers.findIndex((h) =>
+      /\b(amount|total|line\s*total|subtotal|price|rate|speed|confidence|qty|quantity)\b/i.test(h)
+    );
+    if (amtIdx >= 0 && dataRowIndices.length > 0) {
+      const nColL = colIndexToLetterStatic(amtIdx + 1);
+      const nHdr = headers[amtIdx];
+      const vals = dataRowIndices
+        .map((r) => Number(cellToString(dataWs.getRow(r).getCell(amtIdx + 1)).replace(/[$€£₹%,\s]/g, '')))
+        .filter((n) => Number.isFinite(n));
+      const sumVal = vals.reduce((a, b) => a + b, 0);
+      const avgVal = vals.length > 0 ? sumVal / vals.length : 0;
+      const maxVal = vals.length > 0 ? Math.max(...vals) : 0;
+      const minVal = vals.length > 0 ? Math.min(...vals) : 0;
+
+      addKpi(
+        `Grand Sum (${nHdr})`,
+        `=SUM(${escSheet}!${nColL}2:${nColL}${lastDataRow})`,
+        Number(sumVal.toFixed(2)),
+        '#,##0.00',
+        `Unfiltered sum across ${nHdr}`
+      );
+      addKpi(
+        `Filtered Visible Sum (${nHdr})`,
+        `=SUBTOTAL(109,${escSheet}!${nColL}2:${nColL}${lastDataRow})`,
+        Number(sumVal.toFixed(2)),
+        '#,##0.00',
+        `Dynamic SUBTOTAL(109) reacting automatically to Excel AutoFilters`
+      );
+      addKpi(
+        `Error-Safe Mean (${nHdr})`,
+        `=IFERROR(AVERAGE(${escSheet}!${nColL}2:${nColL}${lastDataRow}),0)`,
+        Number(avgVal.toFixed(2)),
+        '#,##0.00',
+        `IFERROR-protected average of ${nHdr}`
+      );
+      addKpi(
+        `Maximum (${nHdr})`,
+        `=MAX(${escSheet}!${nColL}2:${nColL}${lastDataRow})`,
+        Number(maxVal.toFixed(2)),
+        '#,##0.00',
+        `Highest ${nHdr} value in sheet`
+      );
+      addKpi(
+        `Minimum (${nHdr})`,
+        `=MIN(${escSheet}!${nColL}2:${nColL}${lastDataRow})`,
+        Number(minVal.toFixed(2)),
+        '#,##0.00',
+        `Lowest ${nHdr} value in sheet`
+      );
+    }
+
+    const catIdx = headers.findIndex((h) =>
+      /\b(signal aspect|alert level|verification status|status|category|station|vendor|supplier)\b/i.test(h)
+    );
+    if (catIdx >= 0 && dataRowIndices.length > 0) {
+      const cColL = colIndexToLetterStatic(catIdx + 1);
+      const cHdr = headers[catIdx];
+      const counts = new Map<string, number>();
+      for (const r of dataRowIndices) {
+        const val = cellToString(dataWs.getRow(r).getCell(catIdx + 1)).trim();
+        if (val) counts.set(val, (counts.get(val) || 0) + 1);
+      }
+      for (const [val, cnt] of Array.from(counts.entries()).slice(0, 10)) {
+        const safeLit = val.replace(/"/g, '""');
+        addKpi(
+          `${cHdr} = "${val}"`,
+          `=COUNTIF(${escSheet}!${cColL}2:${cColL}${lastDataRow},"${safeLit}")`,
+          cnt,
+          '#,##0',
+          `Live COUNTIF segmentation for ${cHdr}`
+        );
+      }
+    }
+
+    kpiWs.getColumn(1).width = 36;
+    kpiWs.getColumn(2).width = 20;
+    kpiWs.getColumn(3).width = 50;
+    kpiWs.getColumn(4).width = 48;
+
+    // ── Tab B: Formula_Audit_Blueprint ────────────────────────────────────
+    const formulaAudit = buildExcelEngineerFormulaAudit(headers, dataRowIndices.length, dataWs.name);
+    const preAudit = await auditWorkbookEngineering(filePath, dataWs.name);
+
+    const bpWs = wb.addWorksheet('Formula_Audit_Blueprint');
+    bpWs.addRow(['Title', 'Purpose', 'Excel Formula', 'Syntax Valid', 'Functions Used']);
+    for (const rec of formulaAudit.recommendations) {
+      bpWs.addRow([
+        rec.title,
+        rec.purpose,
+        rec.formula,
+        rec.valid ? 'VALID' : 'CHECK_SYNTAX',
+        rec.functions_used.join(', '),
+      ]);
+    }
+    for (const f of preAudit.findings) {
+      bpWs.addRow([
+        `Audit: ${f.title}`,
+        f.detail,
+        f.target_range || '',
+        f.severity.toUpperCase(),
+        `Score ${preAudit.health_score}/100`,
+      ]);
+    }
+    applyProfessionalSheetStyling(bpWs, ['Title', 'Purpose', 'Excel Formula', 'Syntax Valid', 'Functions Used']);
+    bpWs.getColumn(1).width = 34;
+    bpWs.getColumn(2).width = 44;
+    bpWs.getColumn(3).width = 56;
+    bpWs.getColumn(4).width = 16;
+    bpWs.getColumn(5).width = 24;
+
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    await wb.xlsx.writeFile(tmp);
+    fs.renameSync(tmp, filePath);
+
+    const inspection = await inspectWorkbook(filePath, 'Executive_KPI_Summary');
+    const audit = await auditWorkbookEngineering(filePath, dataWs.name);
+    return {
+      inspection,
+      audit,
+      sheets_generated: ['Executive_KPI_Summary', 'Formula_Audit_Blueprint'],
+    };
+  });
+}
+
 export async function buildSignalMasterWorkbookBuffer(
   events: RealtimeSignalEventRecord[],
-  options: { title?: string } = {}
+  options: { title?: string; documentSignals?: RailwaySignalRecord[] } = {}
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'ExcelFlow Railway Signal & Excel Engineer';
@@ -1646,6 +2267,7 @@ export async function buildSignalMasterWorkbookBuffer(
     (a, b) => new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime()
   );
   const logLastRow = Math.max(2, sortedEvents.length + 1);
+  const docSignals = Array.isArray(options.documentSignals) ? options.documentSignals : [];
 
   // ── Sheet 1: Executive_KPI_Dashboard (100% Live Formula-Driven) ─────────
   const dash = wb.addWorksheet('Executive_KPI_Dashboard');
@@ -1672,7 +2294,7 @@ export async function buildSignalMasterWorkbookBuffer(
   titleRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
 
   const subRow = dash.addRow([
-    `Generated UTC: ${new Date().toISOString()} | Total Logged Events: ${sortedEvents.length} | Safety: REVIEW_REQUIRED on all CV observations`,
+    `Generated UTC: ${new Date().toISOString()} | Telemetry Events: ${sortedEvents.length} | Complex CV Signal Heads: ${docSignals.length} | Safety: REVIEW_REQUIRED on all CV observations`,
     '',
     '',
     '',
@@ -1771,6 +2393,21 @@ export async function buildSignalMasterWorkbookBuffer(
       note: 'Lowest confidence observation for audit priority',
     },
   ];
+  if (docSignals.length > 0) {
+    const headsLast = Math.max(2, docSignals.length + 1);
+    kpiDefinitions.push({
+      label: 'Document Complex Signal Heads Analyzed',
+      formula: `=COUNTA(Complex_Signal_Heads!A2:A${headsLast})`,
+      numFmt: '#,##0',
+      note: 'Multi-aspect, feather, calling-on & shunt signal heads extracted from imagery',
+    });
+    kpiDefinitions.push({
+      label: 'Active Junction Route Feathers Detected',
+      formula: `=COUNTIF(Complex_Signal_Heads!F2:F${headsLast},"*FEATHER*")`,
+      numFmt: '#,##0',
+      note: 'Heads exhibiting active lunar-white diverging route feather indications',
+    });
+  }
 
   kpiDefinitions.forEach((k, idx) => {
     const r = dash.addRow([k.label, { formula: k.formula }, k.formula, k.note]);
@@ -1793,10 +2430,10 @@ export async function buildSignalMasterWorkbookBuffer(
     });
   });
 
-  dash.getColumn(1).width = 34;
+  dash.getColumn(1).width = 36;
   dash.getColumn(2).width = 20;
-  dash.getColumn(3).width = 48;
-  dash.getColumn(4).width = 48;
+  dash.getColumn(3).width = 50;
+  dash.getColumn(4).width = 50;
 
   // ── Sheet 2: Signal_Telemetry_Log (Structured Table + Validations + CF) ─
   const logWs = wb.addWorksheet('Signal_Telemetry_Log');
@@ -2001,8 +2638,100 @@ export async function buildSignalMasterWorkbookBuffer(
     matrixWs.getColumn(idx + 1).width = w;
   });
 
+  // ── Sheet 4: Complex_Signal_Heads (Document CV Multi-Head + Feather Matrix) ─
+  if (docSignals.length > 0) {
+    const headsWs = wb.addWorksheet('Complex_Signal_Heads');
+    const headHeaders = [
+      'Signal ID',
+      'Doc ID',
+      'Head #',
+      'Signal Type',
+      'Signal Aspect',
+      'Route Feather / Indicator',
+      'Subsidiary / Shunt',
+      'Marker Plates',
+      'Speed Limit (km/h)',
+      'Alert Level',
+      'Verification Status',
+      'Confidence',
+      'Engineering Audit Check',
+    ];
+    const headRows = docSignals.map((sig, idx) => {
+      const rNum = idx + 2;
+      const mapped = mapSignalAspectFallback(sig.visible_light_color, sig.illumination_status);
+      return [
+        sig.signal_id || 'UNREAD',
+        sig.document_id,
+        sig.signal_head_number,
+        sig.signal_type,
+        sig.signal_aspect || mapped.aspect,
+        sig.route_indication || sig.indicators || 'MAIN_LINE / NONE',
+        sig.subsidiary_signal || 'NONE',
+        (sig.marker_plates || []).join(', '),
+        sig.recommended_speed_kmh ?? 0,
+        sig.alert_level || 'CAUTION',
+        sig.verification_status,
+        Number((sig.confidence_score || 0).toFixed(4)),
+        { formula: `=IF(K${rNum}="VERIFIED","CLEAR_AUDIT","REVIEW_REQUIRED")` },
+      ];
+    });
+    headsWs.addRow(headHeaders);
+    headRows.forEach((hr) => {
+      const added = headsWs.addRow(hr);
+      added.getCell(1).numFmt = '@';
+      added.getCell(9).numFmt = '#,##0';
+      added.getCell(12).numFmt = '0.0%';
+    });
+    applyProfessionalSheetStyling(headsWs, headHeaders);
+    headsWs.addConditionalFormatting({
+      ref: `J2:J${Math.max(30, headRows.length + 10)}`,
+      rules: [
+        {
+          type: 'containsText',
+          operator: 'containsText',
+          text: 'STOP_DANGER',
+          priority: 1,
+          style: {
+            fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEE2E2' } },
+            font: { bold: true, color: { argb: 'FF991B1B' } },
+          },
+        },
+        {
+          type: 'containsText',
+          operator: 'containsText',
+          text: 'CAUTION',
+          priority: 2,
+          style: {
+            fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+            font: { bold: true, color: { argb: 'FF92400E' } },
+          },
+        },
+        {
+          type: 'containsText',
+          operator: 'containsText',
+          text: 'NORMAL',
+          priority: 3,
+          style: {
+            fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFD1FAE5' } },
+            font: { bold: true, color: { argb: 'FF065F46' } },
+          },
+        },
+      ],
+    });
+  }
+
   const out = await wb.xlsx.writeBuffer();
   return Buffer.from(out as ArrayBuffer);
+}
+
+function mapSignalAspectFallback(color: string, illum: string): { aspect: string } {
+  if (String(illum || '').toUpperCase() === 'UNLIT') return { aspect: 'Unlit' };
+  const c = String(color || '').toUpperCase();
+  if (c.includes('DOUBLE') && c.includes('YELLOW')) return { aspect: 'Double Yellow' };
+  if (c.includes('RED')) return { aspect: 'Red' };
+  if (c.includes('YELLOW')) return { aspect: 'Yellow' };
+  if (c.includes('GREEN')) return { aspect: 'Green' };
+  return { aspect: color || 'Unknown' };
 }
 
 // ════════════════════════════════════════════════════════════════════════════

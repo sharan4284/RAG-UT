@@ -698,34 +698,73 @@ export async function parseUploadedDocument(params: {
     );
     timings.vision_ms = cvResult.processing_ms;
 
-    // Associate OCR-detected spatial signal ID labels to nearest signal head bbox (one distinct label per head)
-    if (layoutResult?.signal_labels?.length && cvResult.heads.length > 0) {
-      const pairs: Array<{ headIdx: number; labelIdx: number; dist: number }> = [];
-      for (let hIdx = 0; hIdx < cvResult.heads.length; hIdx++) {
-        const head = cvResult.heads[hIdx];
-        const hCx = head.bbox.x + head.bbox.w / 2;
-        const hCy = head.bbox.y + head.bbox.h / 2;
-        for (let lIdx = 0; lIdx < layoutResult.signal_labels.length; lIdx++) {
-          const lbl = layoutResult.signal_labels[lIdx];
-          const lCx = (lbl.bbox.x0 + lbl.bbox.x1) / 2;
-          const lCy = (lbl.bbox.y0 + lbl.bbox.y1) / 2;
-          pairs.push({ headIdx: hIdx, labelIdx: lIdx, dist: Math.hypot(hCx - lCx, hCy - lCy) });
+    // Associate OCR-detected spatial signal ID labels & board text to nearest signal head bbox (one distinct label per head)
+    if (cvResult.heads.length > 0) {
+      if (layoutResult?.signal_labels?.length) {
+        const pairs: Array<{ headIdx: number; labelIdx: number; dist: number }> = [];
+        for (let hIdx = 0; hIdx < cvResult.heads.length; hIdx++) {
+          const head = cvResult.heads[hIdx];
+          const hCx = head.bbox.x + head.bbox.w / 2;
+          const hCy = head.bbox.y + head.bbox.h / 2;
+          for (let lIdx = 0; lIdx < layoutResult.signal_labels.length; lIdx++) {
+            const lbl = layoutResult.signal_labels[lIdx];
+            const lCx = (lbl.bbox.x0 + lbl.bbox.x1) / 2;
+            const lCy = (lbl.bbox.y0 + lbl.bbox.y1) / 2;
+            pairs.push({ headIdx: hIdx, labelIdx: lIdx, dist: Math.hypot(hCx - lCx, hCy - lCy) });
+          }
+        }
+        pairs.sort((a, b) => a.dist - b.dist);
+        const assignedHeads = new Set<number>();
+        const usedLabels = new Set<number>();
+        for (const p of pairs) {
+          if (assignedHeads.has(p.headIdx) || usedLabels.has(p.labelIdx)) continue;
+          const head = cvResult.heads[p.headIdx];
+          const lbl = layoutResult.signal_labels[p.labelIdx];
+          assignedHeads.add(p.headIdx);
+          usedLabels.add(p.labelIdx);
+          // Override single-regex guess or -H2 suffix when spatial OCR provides exact label for this head
+          if (!head.signal_id || head.signal_id === 'UNREAD' || /-H\d+$/i.test(head.signal_id) || layoutResult.signal_labels.length > 1) {
+            head.signal_id = lbl.label;
+            if (!head.extracted_text.includes(lbl.label)) {
+              head.extracted_text = [lbl.label, head.extracted_text].filter(Boolean).join(' · ');
+            }
+          }
         }
       }
-      pairs.sort((a, b) => a.dist - b.dist);
-      const assignedHeads = new Set<number>();
-      const usedLabels = new Set<number>();
-      for (const p of pairs) {
-        if (assignedHeads.has(p.headIdx) || usedLabels.has(p.labelIdx)) continue;
-        const head = cvResult.heads[p.headIdx];
-        const lbl = layoutResult.signal_labels[p.labelIdx];
-        assignedHeads.add(p.headIdx);
-        usedLabels.add(p.labelIdx);
-        // Override single-regex guess or -H2 suffix when spatial OCR provides exact label for this head
-        if (!head.signal_id || head.signal_id === 'UNREAD' || /-H\d+$/i.test(head.signal_id) || layoutResult.signal_labels.length > 1) {
-          head.signal_id = lbl.label;
-          if (!head.extracted_text.includes(lbl.label)) {
-            head.extracted_text = [lbl.label, head.extracted_text].filter(Boolean).join(' · ');
+
+      // Match OCR lines to detected caution/marker/speed boards near each head
+      if (ocrResult?.lines?.length) {
+        for (const head of cvResult.heads) {
+          for (const board of head.detected_boards || []) {
+            const bCx = board.x + board.w / 2;
+            const bCy = board.y + board.h / 2;
+            const maxReach = Math.max(board.w, board.h, 80) * 1.35;
+            const matchedLines: string[] = [];
+            for (const line of ocrResult.lines) {
+              const txt = String(line.text || '').trim();
+              if (!txt || txt.length > 48) continue;
+              const lCx = (line.bbox.x0 + line.bbox.x1) / 2;
+              const lCy = (line.bbox.y0 + line.bbox.y1) / 2;
+              const overlaps =
+                line.bbox.x0 <= board.x + board.w + 18 &&
+                line.bbox.x1 >= board.x - 18 &&
+                line.bbox.y0 <= board.y + board.h + 18 &&
+                line.bbox.y1 >= board.y - 18;
+              if (overlaps || Math.hypot(bCx - lCx, bCy - lCy) <= maxReach) {
+                matchedLines.push(txt);
+              }
+            }
+            if (matchedLines.length > 0) {
+              const combinedBoardText = matchedLines.join(' ').replace(/\s+/g, ' ').trim();
+              board.ocr_label = combinedBoardText;
+              const speedMatch = combinedBoardText.match(/\b(\d{2,3})\s*(?:km\/h|kmh|mph)\b/i);
+              if (speedMatch && (head.recommended_speed_kmh === undefined || Number(speedMatch[1]) < head.recommended_speed_kmh)) {
+                head.recommended_speed_kmh = Number(speedMatch[1]);
+              }
+              if (!head.annotations || !head.annotations.includes(combinedBoardText)) {
+                head.annotations = [head.annotations, `Board: ${combinedBoardText}`].filter(Boolean).join(' | ');
+              }
+            }
           }
         }
       }
@@ -763,6 +802,15 @@ export async function parseUploadedDocument(params: {
           const hd = cvResult.heads[i];
           if ((!hd.signal_id || hd.signal_id === 'UNREAD') && vs.signal_id && vs.signal_id !== 'UNREAD') {
             hd.signal_id = vs.signal_id;
+          }
+          if (vs.indication) {
+            hd.indicators = [hd.indicators, vs.indication].filter(Boolean).join(' | ');
+            if (!hd.route_indication && /feather|route|diver|junction|loop/i.test(vs.indication)) {
+              hd.route_indication = vs.indication;
+            }
+          }
+          if (vs.annotations || vs.technical_code) {
+            hd.annotations = [hd.annotations, vs.technical_code, vs.annotations].filter(Boolean).join(' | ');
           }
           if (vs.indication || vs.annotations || vs.technical_code) {
             hd.extracted_text = [hd.extracted_text, vs.indication, vs.technical_code, vs.annotations]

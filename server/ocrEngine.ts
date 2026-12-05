@@ -577,8 +577,8 @@ export function reconstructLayoutAndTablesFromOcr(params: {
   const signalLabels: Array<{ label: string; bbox: OcrBBox; confidence: number }> = [];
   const normalizeSignalToken = (tok: string): string =>
     tok.replace(/^S[I1l|]{1,2}G(?=[-_]?\d)/i, 'SIG');
-  const SINGLE_SIG_RX = /^(?:SIG|SIGMA|S|H|D|SH|ADV|STR|TC|AXC|PT|RLY)[-_]?\d{1,4}[A-Z]?$/i;
-  const PREFIX_SIG_RX = /^(?:SIG|S|H|D|SH|ADV|STR|TC|AXC|PT|RLY)[-_]?$/i;
+  const SINGLE_SIG_RX = /^(?:SIG|SIGMA|S|H|D|SH|ADV|STR|CO|IB|G|RT|JN|TC|AXC|PT|RLY)[-_]?\d{1,4}[A-Z]?$/i;
+  const PREFIX_SIG_RX = /^(?:SIG|S|H|D|SH|ADV|STR|CO|IB|G|RT|JN|TC|AXC|PT|RLY)[-_]?$/i;
   for (const row of visualRows) {
     for (let wi = 0; wi < row.words.length; wi++) {
       const w = row.words[wi];

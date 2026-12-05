@@ -497,6 +497,21 @@ export function mapSignalAspectAndStatus(
   if (illum === 'UNLIT' || col === 'OFF' || col === 'UNLIT') {
     return { signal_aspect: 'Unlit', signal_status: 'Verify Required' };
   }
+  if (col.includes('CALLING') || (col.includes('RED') && col.includes('CO'))) {
+    return { signal_aspect: 'Red + Calling-On', signal_status: 'Proceed At Caution (Low Speed)' };
+  }
+  if (col.includes('SHUNT_OFF') || col.includes('DIAGONAL')) {
+    return { signal_aspect: 'Shunt Off (Diagonal White)', signal_status: 'Shunt Proceed' };
+  }
+  if (col.includes('SHUNT_ON') || col.includes('DOUBLE WHITE') || col.includes('HORIZONTAL WHITE')) {
+    return { signal_aspect: 'Shunt On (Horizontal White)', signal_status: 'Shunt Stop' };
+  }
+  if (col.includes('RED') && (col.includes('WHITE') || col.includes('SHUNT'))) {
+    return { signal_aspect: 'Red + Shunt / Subsidiary', signal_status: 'Proceed Under Caution' };
+  }
+  if (col.includes('BLUE')) {
+    return { signal_aspect: 'Blue (Auxiliary Stop)', signal_status: 'Shunt / Protection Stop' };
+  }
   if (col.includes('DOUBLE') && col.includes('YELLOW')) {
     return { signal_aspect: 'Double Yellow', signal_status: 'Preliminary Caution' };
   }
@@ -508,6 +523,9 @@ export function mapSignalAspectAndStatus(
   }
   if (col.includes('YELLOW')) {
     return { signal_aspect: 'Yellow', signal_status: 'Caution' };
+  }
+  if (col.includes('WHITE')) {
+    return { signal_aspect: 'Lunar White Route / Shunt', signal_status: 'Route / Shunt Indication' };
   }
   return { signal_aspect: col || 'Unknown', signal_status: 'Verify Required' };
 }
@@ -559,6 +577,17 @@ export function evaluateRealtimeRailwaySignal(params: {
   if (illumStatus === 'UNLIT' || rawColor === 'UNLIT' || rawColor === 'OFF') {
     alertLevel = 'FAULT_UNLIT';
     if (speedLimit < 0) speedLimit = 0;
+  } else if (rawColor.includes('SHUNT_ON') || rawColor.includes('DOUBLE WHITE') || rawColor.includes('HORIZONTAL WHITE')) {
+    alertLevel = 'STOP_DANGER';
+    if (speedLimit < 0) speedLimit = 0;
+  } else if (
+    rawColor.includes('CALLING') ||
+    rawColor.includes('SHUNT_OFF') ||
+    rawColor.includes('DIAGONAL') ||
+    (rawColor.includes('RED') && (rawColor.includes('WHITE') || rawColor.includes('SHUNT') || rawColor.includes('CO')))
+  ) {
+    alertLevel = 'CAUTION';
+    if (speedLimit < 0) speedLimit = 15;
   } else if (rawColor.includes('RED')) {
     alertLevel = 'STOP_DANGER';
     if (speedLimit < 0) speedLimit = 0;
@@ -676,7 +705,7 @@ export function extractStructuredRecords(params: {
     const aspectLabel = sig.signal_aspect || mapped.signal_aspect;
     const statusLabel = sig.signal_status || mapped.signal_status;
     const groupId = `doc${documentId}_signal_${sig.signal_head_number}`;
-    const pairs: Array<[string, string, number, 'valid' | 'needs_review', string]> = [
+    const pairs: Array<[string, string, number, 'valid' | 'needs_review', string, string?]> = [
       ['Source Document', filename, 0.99, 'valid', ''],
       ['Signal Head', `Head #${sig.signal_head_number}`, 0.98, 'valid', ''],
       ['Signal ID', sig.signal_id || 'UNREAD', sig.signal_id && sig.signal_id !== 'UNREAD' ? 0.9 : 0.55, sig.signal_id && sig.signal_id !== 'UNREAD' ? 'valid' : 'needs_review', sig.signal_id && sig.signal_id !== 'UNREAD' ? '' : 'Signal mast ID not detected; operator verification advised'],
@@ -690,6 +719,21 @@ export function extractStructuredRecords(params: {
       ['Confidence Score', `${Math.round(sig.confidence_score * 100)}%`, sig.confidence_score, 'valid', ''],
       ['Verification Status', sig.verification_status, 1.0, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Human operator review required'],
     ];
+    if (sig.route_indication) {
+      pairs.push(['Route Indication', sig.route_indication, sig.confidence_score, 'valid', 'Junction route feather / turnout indication']);
+    }
+    if (sig.subsidiary_signal) {
+      pairs.push(['Subsidiary Signal', sig.subsidiary_signal, sig.confidence_score, 'needs_review', 'Subsidiary / Calling-On / Shunt aspect requires human verification']);
+    }
+    if (sig.recommended_speed_kmh !== undefined && sig.recommended_speed_kmh !== null) {
+      pairs.push(['Recommended Speed', String(sig.recommended_speed_kmh), sig.confidence_score, 'valid', 'Derived from interlocking aspect rulebook / caution board', 'km/h']);
+    }
+    if (sig.alert_level) {
+      pairs.push(['Alert Level', sig.alert_level, sig.confidence_score, 'valid', '']);
+    }
+    if (sig.marker_plates && sig.marker_plates.length > 0) {
+      pairs.push(['Marker Plates', sig.marker_plates.join(', '), sig.confidence_score, 'valid', '']);
+    }
     if (sig.location) {
       pairs.push(['Location', sig.location, sig.confidence_score, 'valid', '']);
     }
@@ -705,11 +749,11 @@ export function extractStructuredRecords(params: {
         '',
       ]);
     }
-    for (const [field, val, conf, vStatus, vNote] of pairs) {
+    for (const [field, val, conf, vStatus, vNote, unitStr] of pairs) {
       const origin: ExtractedDataRecord['source_origin'] =
         vStatus === 'needs_review'
           ? 'uncertain'
-          : field === 'Signal Status' || field === 'Signal Aspect'
+          : field === 'Signal Status' || field === 'Signal Aspect' || field === 'Recommended Speed' || field === 'Alert Level'
             ? 'ai_inferred'
             : 'document_extracted';
       records.push({
@@ -719,7 +763,7 @@ export function extractStructuredRecords(params: {
         row_group_id: groupId,
         field_name: field,
         value: val,
-        unit: '',
+        unit: unitStr || '',
         category: 'railway_signal',
         page_number: 1,
         confidence: Number(conf.toFixed(3)),

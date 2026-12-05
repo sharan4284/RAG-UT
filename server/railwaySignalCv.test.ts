@@ -128,3 +128,82 @@ test('Railway Signal CV recognizes RED, GREEN, YELLOW, DOUBLE YELLOW, multi-head
   console.log(`[BENCHMARK] Railway Signal Local CV: 6/6 scenarios accurate, avg ${avgMs.toFixed(1)} ms/image`);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('Railway Signal CV decodes complex junction route feathers, subsidiary calling-on/shunt lamps, and marker/speed hints', async () => {
+  const complexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-cv-complex-'));
+
+  const renderPng = async (svg: string, name: string) => {
+    const out = path.join(complexDir, name);
+    await sharp(Buffer.from(svg)).png().toFile(out);
+    return out;
+  };
+
+  // 1. Double Yellow + Left 45-degree 4-lamp Lunar White Route Feather on black backplate
+  const featherPath = await renderPng(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="540">
+      <rect width="520" height="540" fill="#7C91A5"/>
+      <!-- Main 4-aspect housing -->
+      <rect x="230" y="210" width="110" height="270" rx="22" fill="#11151B"/>
+      <circle cx="285" cy="260" r="22" fill="#FFCC00"/>
+      <circle cx="285" cy="340" r="21" fill="#232830"/>
+      <circle cx="285" cy="420" r="22" fill="#FFCC00"/>
+      <!-- Diagonal Left-45 Feather Bar -->
+      <polygon points="105,65 145,45 275,180 235,205" fill="#10141A"/>
+      <circle cx="135" cy="70" r="10" fill="#FFFFFF"/>
+      <circle cx="168" cy="105" r="10" fill="#FFFFFF"/>
+      <circle cx="201" cy="140" r="10" fill="#FFFFFF"/>
+      <circle cx="234" cy="175" r="10" fill="#FFFFFF"/>
+    </svg>`,
+    'JN-401_double_yellow_feather_left.png'
+  );
+  const featherRes = await analyzeRailwaySignalImage(featherPath, 'JN-401_double_yellow_feather_left.png', 'JN-401 45 km/h');
+  assert.ok(featherRes.heads.length >= 1, 'Expected at least 1 complex signal head');
+  const mainHead = featherRes.heads[0];
+  assert.equal(mainHead.visible_light_color, 'DOUBLE YELLOW');
+  assert.equal(mainHead.signal_id, 'JN-401');
+  assert.ok(mainHead.route_indication?.includes('FEATHER_LEFT_45'), `Expected FEATHER_LEFT_45, got ${mainHead.route_indication}`);
+  const featherLenses = mainHead.detected_lenses.filter((l) => l.role === 'ROUTE_FEATHER');
+  assert.ok(featherLenses.length >= 3, `Expected >=3 ROUTE_FEATHER lenses, got ${featherLenses.length}`);
+  assert.equal(mainHead.recommended_speed_kmh, 45);
+  assert.equal(mainHead.verification_status, 'REVIEW_REQUIRED');
+
+  // 2. RED main head + Miniature Calling-On white lamp directly beneath on same mast
+  const callingOnPath = await renderPng(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="520">
+      <rect width="360" height="520" fill="#8297AB"/>
+      <rect x="130" y="60" width="100" height="250" rx="20" fill="#12161D"/>
+      <circle cx="180" cy="120" r="20" fill="#232830"/>
+      <circle cx="180" cy="190" r="20" fill="#232830"/>
+      <circle cx="180" cy="260" r="23" fill="#FF1E1E"/>
+      <!-- Calling-on miniature lamp mounted underneath -->
+      <rect x="148" y="340" width="64" height="64" rx="12" fill="#12161D"/>
+      <circle cx="180" cy="372" r="11" fill="#FFFFFF"/>
+    </svg>`,
+    'SIG-502_red_calling_on.png'
+  );
+  const coRes = await analyzeRailwaySignalImage(callingOnPath, 'SIG-502_red_calling_on.png', 'SIG-502 CO');
+  assert.ok(coRes.heads.length >= 1);
+  assert.ok(
+    coRes.heads.some((h) => h.visible_light_color === 'RED + CALLING-ON' || h.subsidiary_signal?.includes('CALLING_ON')),
+    `Expected RED + CALLING-ON subsidiary detection, got ${JSON.stringify(coRes.heads.map((h) => ({ color: h.visible_light_color, sub: h.subsidiary_signal })))}`
+  );
+
+  // 3. Standalone 2-lamp Diagonal Position-Light Shunt Proceed Signal
+  const shuntPath = await renderPng(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320">
+      <rect width="320" height="320" fill="#7E93A6"/>
+      <rect x="90" y="90" width="140" height="140" rx="18" fill="#12161C"/>
+      <circle cx="130" cy="190" r="14" fill="#FFFFFF"/>
+      <circle cx="190" cy="130" r="14" fill="#FFFFFF"/>
+    </svg>`,
+    'SH-77_shunt_off.png'
+  );
+  const shuntRes = await analyzeRailwaySignalImage(shuntPath, 'SH-77_shunt_off.png');
+  assert.equal(shuntRes.heads.length, 1);
+  assert.equal(shuntRes.heads[0].signal_id, 'SH-77');
+  assert.equal(shuntRes.heads[0].visible_light_color, 'WHITE (DIAGONAL SHUNT)');
+  assert.equal(shuntRes.heads[0].signal_aspect, 'Shunt Off (Diagonal White)');
+
+  fs.rmSync(complexDir, { recursive: true, force: true });
+});
+
