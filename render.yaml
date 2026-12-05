@@ -12,8 +12,6 @@ services:
         value: production
       - key: PORT
         value: "3000"
-      - key: GEMINI_API_KEY
-        sync: false
       - key: EXCELFLOW_SECRET_KEY
         generateValue: true
       - key: MICROSOFT_CLIENT_ID

@@ -725,8 +725,7 @@ class RagDocumentEngine:
     ) -> Dict[str, Any]:
         """
         Executes multi-faceted semantic & metadata retrieval over ChromaDB + BM25,
-        performs contextual RAG analysis (Gemini/OpenAI if configured, otherwise grounded
-        local contextual synthesis), enriches records with retrieved section & chunk
+        performs grounded local contextual RAG analysis, enriches records with retrieved section & chunk
         evidence, extracts contextual findings from narrative/diagram chunks, and logs
         all retrieval telemetry persistently to RagRetrievalLog.
         """
@@ -804,7 +803,7 @@ class RagDocumentEngine:
             document_id=document_id,
         )
 
-        # Optional LLM Contextual RAG extraction if GEMINI_API_KEY / OPENAI_API_KEY is configured
+        # Grounded local contextual RAG extraction (zero external AI API keys required)
         llm_provider, llm_summary, llm_records = await cls._optional_llm_rag_synthesis(
             filename=filename,
             domain=domain,
@@ -1004,7 +1003,7 @@ class RagDocumentEngine:
     ) -> Tuple[str, Optional[str], List[Dict[str, Any]]]:
         """
         100% local extractive RAG synthesis over retrieved ChromaDB + BM25 chunks.
-        Zero external paid AI API calls (no Gemini/OpenAI).
+        Zero external paid AI API calls.
         """
         if not retrieved_chunks:
             return "grounded_local_rag", None, []

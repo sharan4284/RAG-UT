@@ -409,14 +409,14 @@ export class BackgroundJobWorker {
             signal_type: h.signal_type,
             signal_aspect: mapped.signal_aspect,
             signal_status: mapped.signal_status,
-            indicators: parsed.geminiAnalysis?.signals?.[h.signal_head_number - 1]?.indicators || '',
-            annotations: parsed.geminiAnalysis?.signals?.[h.signal_head_number - 1]?.annotations || '',
+            indicators: '',
+            annotations: '',
             visible_light_color: h.visible_light_color,
             illumination_status: h.illumination_status,
             light_position: h.light_position,
             number_of_visible_aspects: h.number_of_visible_aspects,
             confidence_score: h.confidence_score,
-            verification_status: parsed.geminiAnalysis ? (h.verification_status as any) : 'REVIEW_REQUIRED',
+            verification_status: 'REVIEW_REQUIRED',
             extracted_text: h.extracted_text,
             image_url: sa.imageUrl,
             image_width: sa.result.image_width,
@@ -443,12 +443,7 @@ export class BackgroundJobWorker {
 
       // Classify domain + build structure-aware chunks + 384-d embeddings
       const fullText = parsed.pages.map((p) => p.text).join('\n');
-      doc.domain = classifyDocumentDomain(
-        doc.filename,
-        fullText,
-        storedSignals.length,
-        parsed.geminiAnalysis?.document_type
-      );
+      doc.domain = classifyDocumentDomain(doc.filename, fullText, storedSignals.length);
 
       const chunks = buildStructureAwareChunks({
         documentId: doc.id,
@@ -499,7 +494,6 @@ export class BackgroundJobWorker {
         pages: parsed.pages,
         tables: storedTables,
         signals: storedSignals,
-        geminiAnalysis: parsed.geminiAnalysis,
         targetFields: job.options.target_fields,
         nextRecordId: () => this.store.nextId('record'),
       });

@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "@azure/msal-node": "^7.2.4",
-    "@google/genai": "^3.7.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/multer": "^2.3.0",

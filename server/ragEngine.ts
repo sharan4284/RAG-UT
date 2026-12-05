@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import type { GeminiDocumentAnalysis } from './multimodalAi.ts';
 import type {
   DocumentPage,
   ExtractedDataRecord,
@@ -84,20 +83,16 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 export function classifyDocumentDomain(
   filename: string,
   fullText: string,
-  signalsCount: number,
-  geminiDocType?: string | null
+  signalsCount: number
 ): string {
   const hay = `${filename} ${fullText}`.toLowerCase();
   if (
     signalsCount > 0 ||
-    geminiDocType === 'railway_signal_diagram' ||
     /\b(railway|signal|aspect|interlocking|track circuit|shunt|axle counter|colour light|double yellow|station master)\b/.test(hay)
   ) {
     return 'railway_signalling';
   }
   if (
-    geminiDocType === 'cost_sheet' ||
-    geminiDocType === 'quotation' ||
     /\b(cost sheet|boq|bill of quantities|quotation|estimate|unit price|unit rate|grand total|item no|qty|subtotal)\b/.test(hay)
   ) {
     return 'cost_sheet';
@@ -106,7 +101,6 @@ export function classifyDocumentDomain(
     return 'banking_statement';
   }
   if (
-    geminiDocType === 'invoice' ||
     /\b(invoice|bill to|subtotal|tax|total due|purchase order|qty|unit price)\b/.test(hay)
   ) {
     return 'financial_invoice';
@@ -517,11 +511,10 @@ export function extractStructuredRecords(params: {
   pages: DocumentPage[];
   tables: ExtractedTableRecord[];
   signals: RailwaySignalRecord[];
-  geminiAnalysis?: GeminiDocumentAnalysis | null;
   targetFields?: string | null;
   nextRecordId: () => number;
 }): ExtractedDataRecord[] {
-  const { documentId, sessionId, filename, domain, pages, tables, signals, geminiAnalysis, targetFields, nextRecordId } = params;
+  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, nextRecordId } = params;
   const nowIso = new Date().toISOString();
   const records: ExtractedDataRecord[] = [];
   const requestedSet = new Set(
@@ -582,34 +575,8 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  // 2. Gemini structured cost sheet line items (when tables didn't already capture them)
+  // 2. Table records (each row becomes a row_group so Excel builds clean wide tabular rows + arithmetic checks!)
   const workingTables: ExtractedTableRecord[] = [...tables];
-  if (geminiAnalysis && geminiAnalysis.cost_items.length > 0 && tables.length === 0) {
-    workingTables.push({
-      id: 0,
-      document_id: documentId,
-      page_number: 1,
-      table_index: 1,
-      title: 'Cost Sheet Breakdown',
-      headers: ['Item No', 'Description', 'Specification', 'Quantity', 'Unit', 'Rate', 'Amount', 'Tax', 'Total', 'Remarks'],
-      rows: geminiAnalysis.cost_items.map((ci, idx) => [
-        ci.item_no || String(idx + 1),
-        ci.description || '',
-        ci.specification || '',
-        ci.quantity || '',
-        ci.unit || '',
-        ci.rate || '',
-        ci.amount || '',
-        ci.tax || '',
-        ci.total || '',
-        ci.remarks || '',
-      ]),
-      extraction_method: 'gemini_multimodal_cost_sheet',
-      confidence: 0.94,
-    });
-  }
-
-  // 3. Table records (each row becomes a row_group so Excel builds clean wide tabular rows + arithmetic checks!)
   for (const tbl of workingTables) {
     const isCost = isCostSheetHeaders(tbl.headers);
     const qtyIdx = isCost ? findHeaderCol(tbl.headers, [/^qty$/i, /\bquantity\b/i]) : -1;
@@ -672,24 +639,9 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  // 4. Key-Value extraction from Gemini key_values + local page text
+  // 3. Key-Value extraction from local page text
   const seenKeys = new Set<string>();
   const kvPairs: Array<{ key: string; value: string; unit: string; page: number; conf?: number }> = [];
-
-  if (geminiAnalysis && geminiAnalysis.key_values.length > 0 && signals.length === 0) {
-    for (const kv of geminiAnalysis.key_values) {
-      const k = String(kv.field_name || '').trim();
-      const v = String(kv.value || '').trim();
-      if (!k || !v || isForbiddenCellArtifact(v)) continue;
-      const normKey = k.toLowerCase();
-      if (seenKeys.has(normKey)) continue;
-      if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
-        continue;
-      }
-      seenKeys.add(normKey);
-      kvPairs.push({ key: k, value: v, unit: String(kv.unit || '').trim(), page: 1, conf: kv.confidence || 0.92 });
-    }
-  }
 
   if (signals.length === 0) {
     for (const page of pages) {
@@ -765,7 +717,6 @@ export function extractStructuredRecords(params: {
   // Fallback if document had plain prose text without tables/KV/signals
   if (records.length === 0) {
     const firstText =
-      geminiAnalysis?.summary ||
       pages.map((p) => p.text).join(' ').trim().slice(0, 260) ||
       'No machine-readable text found';
     const groupId = `doc${documentId}_summary_1`;

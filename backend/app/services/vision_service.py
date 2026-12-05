@@ -1,7 +1,7 @@
 """
 100% Local Open-Source Visual Document & Signal Analysis Service.
 Uses OpenCV geometry/color/layout inspection + RapidOCR/Tesseract text recognition.
-Strictly ZERO paid external AI APIs (no Gemini, OpenAI, or Google Vision calls).
+Strictly ZERO paid external AI APIs or external vision API calls.
 """
 
 import asyncio

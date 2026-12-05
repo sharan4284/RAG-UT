@@ -322,10 +322,8 @@ test('Multi-page scanned PDF OCR recovery works beyond page 1 and unique workshe
   }
 });
 
-test('HTTP API /api/excel/sync-from-workbook & /health reflect real upgraded engine state without stubs', async () => {
+test('HTTP API /health reflects local zero-external-API upgraded engine state without stubs', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-api2-'));
-  const prevKey = process.env.GEMINI_API_KEY;
-  delete process.env.GEMINI_API_KEY;
   const { app, worker } = createAppServer(tmpDir);
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -335,14 +333,8 @@ test('HTTP API /api/excel/sync-from-workbook & /health reflect real upgraded eng
   try {
     const h1 = await (await fetch(`${baseUrl}/health`)).json();
     assert.equal(h1.external_ai_apis, 'DISABLED_ZERO_EXTERNAL_CALLS');
-
-    process.env.GEMINI_API_KEY = 'test-configured-key';
-    const h2 = await (await fetch(`${baseUrl}/health`)).json();
-    assert.equal(h2.external_ai_apis, 'GEMINI_MULTIMODAL_ACTIVE');
-    assert.equal(h2.vision_provider, 'gemini_4_hydrogen_and_local_cv');
+    assert.equal(h1.vision_provider, 'local_cv_hsv_sharp');
   } finally {
-    if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
-    else delete process.env.GEMINI_API_KEY;
     await worker.stop(1000);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });

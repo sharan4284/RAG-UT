@@ -15,10 +15,6 @@ import {
   runHybridRagQuery,
 } from './server/ragEngine.ts';
 import {
-  answerRagQueryWithGemini,
-  isGeminiConfigured,
-} from './server/multimodalAi.ts';
-import {
   buildCsvFromHeadersAndRows,
   buildXlsxBufferFromRecords,
   classifyMicrosoftOAuthOrGraphError,
@@ -228,14 +224,13 @@ export function createAppServer(customDataDir?: string) {
   // ── Health & Monitoring ──────────────────────────────────────────────────
   app.get('/health', (_req, res) => {
     const telemetry = worker.getTelemetry();
-    const geminiActive = isGeminiConfigured();
     res.json({
       status: 'ok',
       ready: true,
       database: 'CONNECTED',
       rag_engine: 'READY',
-      vision_provider: geminiActive ? 'gemini_4_hydrogen_and_local_cv' : 'local_cv_hsv_sharp',
-      external_ai_apis: geminiActive ? 'GEMINI_MULTIMODAL_ACTIVE' : 'DISABLED_ZERO_EXTERNAL_CALLS',
+      vision_provider: 'local_cv_hsv_sharp',
+      external_ai_apis: 'DISABLED_ZERO_EXTERNAL_CALLS',
       worker: telemetry,
       version: APP_VERSION,
     });
@@ -266,7 +261,6 @@ export function createAppServer(customDataDir?: string) {
     const sessionVectors = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
     const msCfg = graphClient.getConfig();
     const onlineConn = store.state.onlineConnections[sessionId] || null;
-    const geminiActive = isGeminiConfigured();
     res.json({
       status: 'healthy',
       version: APP_VERSION,
@@ -280,13 +274,12 @@ export function createAppServer(customDataDir?: string) {
       },
       ocr_engine: {
         status: 'READY',
-        provider: geminiActive ? 'gemini_multimodal_and_local_pdfjs_ocr' : 'local_pdfjs_cv_ocr',
+        provider: 'local_pdfjs_cv_ocr',
       },
       vision_engine: {
         status: 'READY',
-        provider: geminiActive ? 'gemini_4_hydrogen_and_local_cv' : 'local_cv_hsv_sharp',
-        gemini_configured: geminiActive,
-        external_api_calls: geminiActive ? 1 : 0,
+        provider: 'local_cv_hsv_sharp',
+        external_api_calls: 0,
       },
       excel_agent: {
         agent_online: false,
@@ -960,42 +953,19 @@ export function createAppServer(customDataDir?: string) {
       scopeKey: crossDoc ? 'session_all' : `doc_${doc.id}`,
     });
 
-    let finalAnswer = result.grounded_answer;
-    let analysisProvider: string = result.analysis_provider;
-    if (isGeminiConfigured() && result.results.length > 0) {
-      const relevantFacts = store.state.records
-        .filter((r) => r.session_id === sessionId && (crossDoc || r.document_id === doc.id))
-        .slice(0, 30)
-        .map((r) => `${r.field_name}: ${r.value}${r.unit ? ` ${r.unit}` : ''}`);
-      finalAnswer = await answerRagQueryWithGemini({
-        query,
-        excerpts: result.results.map((hit) => ({
-          filename: hit.source_ref,
-          page_number: hit.page_number,
-          text: hit.content,
-        })),
-        structuredFacts: relevantFacts,
-      });
-      analysisProvider = 'gemini_4_hydrogen_grounded_rag';
-    }
-
     store.state.ragLogs.unshift({
       id: store.nextId('ragLog'),
       document_id: doc.id,
       session_id: sessionId,
       query_text: query,
       retrieval_strategy: result.retrieval_strategy,
-      analysis_provider: analysisProvider,
+      analysis_provider: result.analysis_provider,
       retrieved_count: result.retrieved_count,
-      context_summary: finalAnswer.slice(0, 240),
+      context_summary: result.grounded_answer.slice(0, 240),
       created_at: new Date().toISOString(),
     });
     store.scheduleSave();
-    res.json({
-      ...result,
-      analysis_provider: analysisProvider,
-      grounded_answer: finalAnswer,
-    });
+    res.json(result);
   });
 
   app.get('/api/documents/:docId/extracted-data', (req, res) => {

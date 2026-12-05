@@ -150,7 +150,7 @@ Key REST & WebSocket Endpoints:
 - `ALLOWED_ORIGINS` — Comma-separated frontend origins (e.g., `https://excelflow-rag-ut.vercel.app`)
 - `ALLOWED_ORIGIN_REGEX` — Origin regex (`^https://[a-zA-Z0-9-]+\.(vercel\.app|tmp\.now)$`)
 - `PUBLIC_API_URL` — Public HTTPS backend URL advertised in agent pairing CLI commands
-- `GEMINI_API_KEY`, `OPENAI_API_KEY`, `VISION_PROVIDER`, `OCR_ENGINE`, `EMBEDDING_MODEL`
+- `VISION_PROVIDER`, `OCR_ENGINE`, `EMBEDDING_MODEL`
 - `DEFAULT_OPERATING_MODE` (`auto` | `review`), `MAX_UPLOAD_SIZE`
 
 ### Frontend (`frontend/.env` / Vercel Environment Variables)
