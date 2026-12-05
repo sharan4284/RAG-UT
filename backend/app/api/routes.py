@@ -110,6 +110,7 @@ from app.services.bidirectional_sync import (
 from app.services.rag_engine import RagDocumentEngine, compute_sha256
 from app.services.processing import DocumentProcessor
 from app.services.job_queue import worker_manager
+from app.services.excel_online_service import ExcelOnlineService
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
