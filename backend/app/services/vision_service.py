@@ -104,24 +104,14 @@ class VisionService:
         grid_intersections = cv2.bitwise_and(h_lines, v_lines)
         grid_count = int(cv2.countNonZero(grid_intersections))
 
-        # Extract any explicit signal/board identifiers from OCR context
+        # Visual geometry inspection only; signal head recognition runs in RailwaySignalAnalyzer
+        # and text/table signals run in SpecializedDomainExtractor without duplicating rows.
         signals: List[Dict[str, Any]] = []
-        seen_ids = set()
-        for match in re.finditer(r"\b((?:SIG|SH|VS|MS|HOME|STARTER|ADV|S)[-_]?\d{1,4}[A-Z]?)\b", ocr_context or "", re.IGNORECASE):
-            sid = match.group(1).upper()
-            if sid not in seen_ids:
-                seen_ids.add(sid)
-                signals.append({
-                    "signal_id": sid,
-                    "signal_type": "OCR_SIGNAL_LABEL",
-                    "location": f"Page {page_number}",
-                    "indication": "Detected in OCR/Visual context",
-                    "value": sid,
-                    "unit": "",
-                    "confidence": 0.84,
-                })
+        has_signal_hint = bool(
+            re.search(r"\b((?:SIG|SH|VS|MS|HOME|STARTER|ADV|S)[-_]?\d{1,4}[A-Z]?)\b", ocr_context or "", re.IGNORECASE)
+        )
 
-        diagram_type = "table_document" if grid_count > 12 else ("signalling_schematic" if signals else "technical_diagram")
+        diagram_type = "table_document" if grid_count > 12 else ("signalling_schematic" if has_signal_hint else "technical_diagram")
         uncertain_fields: List[str] = []
         if sharpness < 50.0:
             uncertain_fields.append(f"Low visual sharpness ({sharpness:.1f}) on page {page_number}")

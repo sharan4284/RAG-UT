@@ -247,6 +247,22 @@ class UnifiedSyncManager:
         )
 
         try:
+            if active_wb is None and not Path(dest_path).exists():
+                await excel_dispatch(
+                    session_id,
+                    "create_workbook",
+                    {
+                        "file_path": dest_path,
+                        "worksheet_name": dest_tab,
+                        "headers": None,
+                        "approved_paths": approved_paths,
+                    },
+                    ExcelAutomationEngine.create_new_workbook,
+                    dest_path,
+                    dest_tab,
+                    None,
+                    approved_paths,
+                )
             res = await excel_dispatch(
                 session_id,
                 "update_workbook",

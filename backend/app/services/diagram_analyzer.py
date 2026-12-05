@@ -51,10 +51,15 @@ class DiagramAnalyzer:
     def __init__(self, preferred_ocr_engine: str = "auto"):
         self.ocr = OCRService(preferred_engine=preferred_ocr_engine)
 
-    def analyze_image(self, image_path: str) -> Dict[str, Any]:
+    def analyze_image(
+        self,
+        image_path: str,
+        precomputed_boxes: Optional[List[Dict[str, Any]]] = None,
+        ocr_already_run: bool = False,
+    ) -> Dict[str, Any]:
         """
-        Analyzes an image or extracted diagram with OpenCV + RapidOCR.
-        Marks low-confidence/unlabeled artifacts with needs_review=True.
+        Analyzes an image or extracted diagram with OpenCV + OCR.
+        Reuses precomputed OCR boxes when available to avoid redundant slow OCR passes.
         """
         p = Path(image_path)
         if not p.exists():
@@ -87,9 +92,15 @@ class DiagramAnalyzer:
         height, width = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-        # 1. Run full-image OCR (non-deskewed so coordinates align directly with shapes!)
-        ocr_res = self.ocr.extract_text_and_boxes(img, preprocess=True, deskew=False)
-        labels = ocr_res.get("boxes", [])
+        # 1. Reuse precomputed full-image OCR boxes if upstream already ran OCR on this image
+        ocr_res: Optional[Dict[str, Any]] = None
+        if precomputed_boxes is not None:
+            labels = list(precomputed_boxes)
+        elif ocr_already_run:
+            labels = []
+        else:
+            ocr_res = self.ocr.extract_text_and_boxes(img, preprocess=True, deskew=False)
+            labels = ocr_res.get("boxes", [])
 
         # 2. Detect diagram type
         diag_type, type_confidence = self._detect_diagram_type(gray, width, height, labels)
@@ -97,8 +108,10 @@ class DiagramAnalyzer:
         # 3. Extract shapes / nodes
         components = self._extract_components(img, gray, labels)
 
-        # 4. Pair OCR text annotations with shapes (plus fallback region OCR if needed)
-        self._associate_labels_with_components(gray, components, labels)
+        # 4. Pair OCR text annotations with shapes (only targeted high-contrast ROI fallback)
+        self._associate_labels_with_components(
+            gray, components, labels, allow_crop_ocr=(not ocr_already_run and precomputed_boxes is None and len(labels) < 2)
+        )
 
         # 5. Detect connections and wires/arrows between components
         connections = self._detect_connections(img, gray, components)
@@ -129,8 +142,8 @@ class DiagramAnalyzer:
             "labels": labels,
             "symbols": symbols,
             "measurements": measurements,
-            "ocr_text": ocr_res.get("text", ""),
-            "ocr_engine": ocr_res.get("engine", "none"),
+            "ocr_text": ocr_res.get("text", "") if ocr_res else " ".join(str(lbl.get("text", "")) for lbl in labels),
+            "ocr_engine": ocr_res.get("engine", "none") if ocr_res else "reused_ocr",
             "confidence": round(type_confidence, 2),
             "needs_review": needs_review,
         }
@@ -271,7 +284,11 @@ class DiagramAnalyzer:
         return components
 
     def _associate_labels_with_components(
-        self, gray: np.ndarray, components: List[Dict[str, Any]], labels: List[Dict[str, Any]]
+        self,
+        gray: np.ndarray,
+        components: List[Dict[str, Any]],
+        labels: List[Dict[str, Any]],
+        allow_crop_ocr: bool = True,
     ):
         height, width = gray.shape[:2]
         crop_attempts = 0
@@ -293,21 +310,22 @@ class DiagramAnalyzer:
                 comp["label"] = " ".join(t[2] for t in chosen[:4])
                 comp["confidence"] = round(sum(t[3] for t in chosen) / len(chosen), 2)
             else:
-                # Targeted crop OCR on inside ROI as second attempt
-                pad_x = max(2, int(cw * 0.05))
-                pad_y = max(2, int(ch * 0.05))
-                roi = gray[
-                    max(0, cy + pad_y): min(height, cy + ch - pad_y),
-                    max(0, cx + pad_x): min(width, cx + cw - pad_x),
-                ]
-                if roi.size > 0 and cw >= 24 and ch >= 16 and crop_attempts < 6:
-                    crop_attempts += 1
-                    crop_res = self.ocr.extract_text_and_boxes(roi, preprocess=True, deskew=False)
-                    txt = crop_res.get("text", "").replace("\n", " ").strip()
-                    if txt:
-                        comp["label"] = txt
-                        comp["confidence"] = crop_res.get("avg_confidence", 0.78)
-                        continue
+                # Targeted crop OCR only on high-contrast ROIs when full-image OCR found <2 labels
+                if allow_crop_ocr and cw >= 28 and ch >= 18 and crop_attempts < 2:
+                    pad_x = max(2, int(cw * 0.05))
+                    pad_y = max(2, int(ch * 0.05))
+                    roi = gray[
+                        max(0, cy + pad_y): min(height, cy + ch - pad_y),
+                        max(0, cx + pad_x): min(width, cx + cw - pad_x),
+                    ]
+                    if roi.size > 0 and float(np.std(roi)) > 28.0:
+                        crop_attempts += 1
+                        crop_res = self.ocr.extract_text_and_boxes(roi, preprocess=False, deskew=False)
+                        txt = crop_res.get("text", "").replace("\n", " ").strip()
+                        if txt:
+                            comp["label"] = txt
+                            comp["confidence"] = crop_res.get("avg_confidence", 0.78)
+                            continue
                 comp["label"] = f"Unlabeled Region ({comp['id']})"
                 comp["confidence"] = 0.55
 

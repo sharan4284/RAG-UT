@@ -35,9 +35,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_DIR = REPO_ROOT / "backend"
 ARTIFACTS_DIR = REPO_ROOT / "tests" / "artifacts" / "prod_suite"
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+
+_ISOLATED_TMP = tempfile.TemporaryDirectory(prefix="excelflow_prod_suite_", ignore_cleanup_errors=True)
+_ISO_ROOT = Path(_ISOLATED_TMP.name)
+os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{(_ISO_ROOT / 'prod_suite.db').as_posix()}"
+os.environ["UPLOAD_DIR"] = str(_ISO_ROOT / "uploads")
+os.environ["OUTPUT_DIR"] = str(_ISO_ROOT / "outputs")
+os.environ["CHROMA_DIR"] = str(_ISO_ROOT / "chroma")
+
 sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings
+get_settings.cache_clear()
 from app.core.database import async_session_factory, create_tables
 from app.core.security import decrypt_secret, encrypt_secret
 from app.main import app
@@ -326,6 +335,8 @@ async def run_all():
                 return httpx.Response(200, json={"value": [
                     {"id": "item_xlsx_1", "name": "Signal_Master.xlsx", "webUrl": "https://onedrive.example/item_xlsx_1", "parentReference": {"driveId": "drv_001"}},
                 ]})
+            if "/sharedWithMe" in url:
+                return httpx.Response(200, json={"value": []})
             if url.endswith("/workbook/createSession"):
                 graph_state["session_created"] = True
                 return httpx.Response(201, json={"id": "sess_abc_999"})
@@ -339,13 +350,19 @@ async def run_all():
                 return httpx.Response(201, json=ws)
             if url.endswith("/workbook/worksheets"):
                 return httpx.Response(200, json={"value": graph_state["worksheets"]})
+            if url.endswith("/tables"):
+                return httpx.Response(200, json={"value": []})
             if "usedRange" in url:
-                return httpx.Response(200, json={"values": graph_state["used_values"]})
+                return httpx.Response(200, json={"values": graph_state["used_values"], "rowIndex": 0, "rowCount": len(graph_state["used_values"])})
             if "range(address=" in url and request.method == "PATCH":
                 payload = json.loads(request.content)
                 graph_state["patched_ranges"].append((url, payload["values"]))
                 graph_state["used_values"].extend(payload["values"])
-                return httpx.Response(200, json={"address": "A1:C2", "values": payload["values"]})
+                return httpx.Response(200, json={"address": "A1:N2", "values": payload["values"]})
+            if "range(address=" in url and request.method == "GET":
+                # Return last patched non-header values for readback verification
+                last_vals = graph_state["patched_ranges"][-1][1] if graph_state["patched_ranges"] else graph_state["used_values"]
+                return httpx.Response(200, json={"address": "A2:N2", "values": last_vals})
             return httpx.Response(404, json={"error": {"message": f"Unhandled {request.method} {url}"}})
 
         mock_transport = httpx.MockTransport(handler)
@@ -541,6 +558,8 @@ async def run_all():
         sess_a_headers = {"X-Workspace-Session": f"tenantA_{uuid.uuid4().hex[:8]}"}
         sess_b_headers = {"X-Workspace-Session": f"tenantB_{uuid.uuid4().hex[:8]}"}
 
+        import time as _time
+        t_start = _time.perf_counter()
         sig_img_bytes = (ARTIFACTS_DIR / "sig_01_red_lit.png").read_bytes()
         r_up = client.post(
             "/api/upload",
@@ -553,12 +572,13 @@ async def run_all():
 
         # Wait up to 20s for worker_manager to finish processing doc_a_id
         doc_status = "queued"
-        for _ in range(40):
+        for _ in range(80):
             r_det = client.get(f"/api/documents/{doc_a_id}", headers=sess_a_headers)
             doc_status = r_det.json().get("status")
             if doc_status in ("completed", "failed"):
                 break
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
+        elapsed_pipe = round(_time.perf_counter() - t_start, 2)
 
         r_sigs = client.get(f"/api/documents/{doc_a_id}/signals", headers=sess_a_headers)
         sigs_list = r_sigs.json().get("signals", []) if r_sigs.status_code == 200 else []
@@ -567,7 +587,7 @@ async def run_all():
             results,
             "railway_signal_upload_pipeline_e2e",
             "completed + >=1 signal with REVIEW_REQUIRED",
-            f"status={doc_status}, signals={len(sigs_list)}, first={sigs_list[0]['visible_light_color'] if sigs_list else None}",
+            f"status={doc_status} in {elapsed_pipe}s, signals={len(sigs_list)}, first={sigs_list[0]['visible_light_color'] if sigs_list else None}",
             pipe_ok,
         )
 
@@ -618,6 +638,11 @@ async def run_all():
                 f"http={r_xlsx.status_code}, rows={ws.max_row}, cols={headers}",
                 xlsx_ok,
             )
+
+    from app.services.rag_engine import RagDocumentEngine
+    RagDocumentEngine._clients.clear()
+    from app.core.database import engine as _db_engine
+    await _db_engine.dispose()
 
     passed_n = sum(1 for r in results if r["status"] == "PASS")
     failed_n = sum(1 for r in results if r["status"] == "FAIL")

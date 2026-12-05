@@ -284,6 +284,8 @@ class MultiFormatDocumentParser:
                                 "original_image_path": str(diag_copy),
                                 "filename": diag_copy.name,
                                 "index": 1,
+                                "ocr_already_run": bool(is_scanned),
+                                "ocr_boxes": list(ocr_boxes) if is_scanned else None,
                             })
                     except Exception:
                         pass
@@ -912,6 +914,7 @@ class MultiFormatDocumentParser:
                 "filename": preview_path.name,
                 "index": 1,
                 "ocr_already_run": True,
+                "ocr_boxes": list(boxes),
             })
 
         return {

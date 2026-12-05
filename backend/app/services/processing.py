@@ -434,7 +434,12 @@ class DocumentProcessor:
                 seen_pages_vision.add(pno)
                 img_p = Path(img_info["image_path"])
                 orig_img_p = Path(img_info.get("original_image_path") or img_info["image_path"])
-                cv_res = await asyncio.to_thread(self.diagram_analyzer.analyze_image, str(img_p))
+                cv_res = await asyncio.to_thread(
+                    self.diagram_analyzer.analyze_image,
+                    str(img_p),
+                    img_info.get("ocr_boxes"),
+                    bool(img_info.get("ocr_already_run")),
+                )
                 page_txt_hint = next((tp["text"] for tp in text_pages if tp.get("page") == pno), "")
 
                 vision_res = await self.vision_service.analyze_page_or_diagram(
@@ -545,6 +550,11 @@ class DocumentProcessor:
                 for tp in text_pages:
                     pno = int(tp.get("page", 1))
                     if pno in seen_pages_vision:
+                        continue
+                    # Skip redundant OpenCV pass on digital text/spreadsheet/tabular pages already parsed
+                    if tp.get("ocr_engine") in ("text", "pandas_excel"):
+                        continue
+                    if not tp.get("is_scanned") and any(t.get("page") == pno for t in tables):
                         continue
                     prev_p = Path(tp.get("preview_path", ""))
                     if prev_p.exists():
@@ -749,6 +759,7 @@ class DocumentProcessor:
                         target_auto_sheet = open_wbs[0].get("active_sheet") or target_auto_sheet
                 except Exception:
                     pass
+                info = None
                 try:
                     info = await excel_dispatch(
                         sid_scope,
@@ -774,6 +785,13 @@ class DocumentProcessor:
                         None,
                         [str(auto_wb)],
                     )
+                except (PermissionError, OSError) as wb_lock_err:
+                    logger.warning(f"Auto-workbook busy/locked during pre-inspect ({wb_lock_err}); deferring to queue on write.")
+                    info = {
+                        "file_path": str(auto_wb),
+                        "workbook_name": auto_wb.name,
+                        "sheets": [{"sheet_name": target_auto_sheet}],
+                    }
                 dest_path = info["file_path"]
                 all_approved_paths.append(dest_path)
                 auto_provisioned = True
@@ -1168,7 +1186,7 @@ class DocumentProcessor:
             logger.error(f"Processing failed for doc #{document_id}: {e}", exc_info=True)
             is_permanent = any(
                 tok in str(e).lower()
-                for tok in ("password", "unsupported", "corrupted", "not found", "cancelled")
+                for tok in ("password", "unsupported", "corrupted", "not found", "cancelled", "permission denied", "locked")
             )
             if re_raise_transient and not is_permanent:
                 await db_session.rollback()
