@@ -10,8 +10,14 @@ import { PersistentStore, resolveSessionContext } from './server/store.ts';
 import {
   EMBEDDING_DIM,
   EMBEDDING_MODEL_NAME,
+  invalidateBm25Cache,
+  mapSignalAspectAndStatus,
   runHybridRagQuery,
 } from './server/ragEngine.ts';
+import {
+  answerRagQueryWithGemini,
+  isGeminiConfigured,
+} from './server/multimodalAi.ts';
 import {
   buildCsvFromHeadersAndRows,
   buildXlsxBufferFromRecords,
@@ -23,6 +29,7 @@ import {
   previewWorkbook,
   recordsToWideRows,
   suggestDynamicColumnMapping,
+  syncAppRecordsFromWorkbook,
   updateWorkbookBuffer,
   validateWorkbookFormatCompatibility,
   writeRowsToWorkbook,
@@ -221,13 +228,14 @@ export function createAppServer(customDataDir?: string) {
   // ── Health & Monitoring ──────────────────────────────────────────────────
   app.get('/health', (_req, res) => {
     const telemetry = worker.getTelemetry();
+    const geminiActive = isGeminiConfigured();
     res.json({
       status: 'ok',
       ready: true,
       database: 'CONNECTED',
       rag_engine: 'READY',
-      vision_provider: 'local_cv_hsv_sharp',
-      external_ai_apis: 'DISABLED_ZERO_EXTERNAL_CALLS',
+      vision_provider: geminiActive ? 'gemini_4_hydrogen_and_local_cv' : 'local_cv_hsv_sharp',
+      external_ai_apis: geminiActive ? 'GEMINI_MULTIMODAL_ACTIVE' : 'DISABLED_ZERO_EXTERNAL_CALLS',
       worker: telemetry,
       version: APP_VERSION,
     });
@@ -258,6 +266,7 @@ export function createAppServer(customDataDir?: string) {
     const sessionVectors = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
     const msCfg = graphClient.getConfig();
     const onlineConn = store.state.onlineConnections[sessionId] || null;
+    const geminiActive = isGeminiConfigured();
     res.json({
       status: 'healthy',
       version: APP_VERSION,
@@ -271,12 +280,13 @@ export function createAppServer(customDataDir?: string) {
       },
       ocr_engine: {
         status: 'READY',
-        provider: 'local_pdfjs_cv_ocr',
+        provider: geminiActive ? 'gemini_multimodal_and_local_pdfjs_ocr' : 'local_pdfjs_cv_ocr',
       },
       vision_engine: {
         status: 'READY',
-        provider: 'local_cv_hsv_sharp',
-        external_api_calls: 0,
+        provider: geminiActive ? 'gemini_4_hydrogen_and_local_cv' : 'local_cv_hsv_sharp',
+        gemini_configured: geminiActive,
+        external_api_calls: geminiActive ? 1 : 0,
       },
       excel_agent: {
         agent_online: false,
@@ -776,13 +786,21 @@ export function createAppServer(customDataDir?: string) {
     if (removed.stored_path && fs.existsSync(removed.stored_path)) {
       fs.unlinkSync(removed.stored_path);
     }
+    const docOutDir = path.join(store.outputsDir, `doc_${docId}`);
+    if (fs.existsSync(docOutDir)) {
+      fs.rmSync(docOutDir, { recursive: true, force: true });
+    }
     delete store.state.documentPages[String(docId)];
     store.state.tables = store.state.tables.filter((t) => t.document_id !== docId);
     store.state.records = store.state.records.filter((r) => r.document_id !== docId);
     store.state.signals = store.state.signals.filter((s) => s.document_id !== docId);
     store.state.diagrams = store.state.diagrams.filter((d) => d.document_id !== docId);
     store.state.ragChunks = store.state.ragChunks.filter((c) => c.document_id !== docId);
+    store.state.ragLogs = store.state.ragLogs.filter((l) => l.document_id !== docId);
+    store.state.jobs = store.state.jobs.filter((j) => j.document_id !== docId);
     store.state.syncStatuses = store.state.syncStatuses.filter((s) => s.document_id !== docId);
+    store.state.conflicts = store.state.conflicts.filter((c) => c.document_id !== docId);
+    invalidateBm25Cache(sessionId);
     store.saveNow();
     res.json({ deleted: true, id: docId });
   });
@@ -916,7 +934,7 @@ export function createAppServer(customDataDir?: string) {
     });
   });
 
-  app.post('/api/documents/:docId/rag-query', (req, res) => {
+  app.post('/api/documents/:docId/rag-query', async (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const doc = store.state.documents.find((d) => d.id === Number(req.params.docId) && d.session_id === sessionId);
     if (!doc) {
@@ -942,19 +960,42 @@ export function createAppServer(customDataDir?: string) {
       scopeKey: crossDoc ? 'session_all' : `doc_${doc.id}`,
     });
 
+    let finalAnswer = result.grounded_answer;
+    let analysisProvider: string = result.analysis_provider;
+    if (isGeminiConfigured() && result.results.length > 0) {
+      const relevantFacts = store.state.records
+        .filter((r) => r.session_id === sessionId && (crossDoc || r.document_id === doc.id))
+        .slice(0, 30)
+        .map((r) => `${r.field_name}: ${r.value}${r.unit ? ` ${r.unit}` : ''}`);
+      finalAnswer = await answerRagQueryWithGemini({
+        query,
+        excerpts: result.results.map((hit) => ({
+          filename: hit.source_ref,
+          page_number: hit.page_number,
+          text: hit.content,
+        })),
+        structuredFacts: relevantFacts,
+      });
+      analysisProvider = 'gemini_4_hydrogen_grounded_rag';
+    }
+
     store.state.ragLogs.unshift({
       id: store.nextId('ragLog'),
       document_id: doc.id,
       session_id: sessionId,
       query_text: query,
       retrieval_strategy: result.retrieval_strategy,
-      analysis_provider: result.analysis_provider,
+      analysis_provider: analysisProvider,
       retrieved_count: result.retrieved_count,
-      context_summary: result.grounded_answer.slice(0, 240),
+      context_summary: finalAnswer.slice(0, 240),
       created_at: new Date().toISOString(),
     });
     store.scheduleSave();
-    res.json(result);
+    res.json({
+      ...result,
+      analysis_provider: analysisProvider,
+      grounded_answer: finalAnswer,
+    });
   });
 
   app.get('/api/documents/:docId/extracted-data', (req, res) => {
@@ -987,13 +1028,14 @@ export function createAppServer(customDataDir?: string) {
     store.saveNow();
 
     if (String(req.query.sync_excel || '') === 'true') {
+      const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
       const docRecs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
       const { headers, rows } = recordsToWideRows(docRecs);
       const activeWb = getActiveWorkbook(sessionId);
       if (activeWb) {
         await writeRowsToWorkbook({
           filePath: activeWb.file_path,
-          worksheetName: activeWb.default_worksheet || 'Extracted_Data',
+          worksheetName: doc?.destination_worksheet || activeWb.default_worksheet || 'Extracted_Data',
           sourceHeaders: headers,
           rows,
           duplicateHandling: 'update_existing',
@@ -1006,6 +1048,7 @@ export function createAppServer(customDataDir?: string) {
           sessionId,
           sourceHeaders: headers,
           rows,
+          worksheetNameOverride: doc?.destination_worksheet || null,
           duplicateHandling: 'update_existing',
           createMissingColumns: true,
         }).catch(() => {});
@@ -1101,9 +1144,14 @@ export function createAppServer(customDataDir?: string) {
     sig.verified_at = new Date().toISOString();
 
     // Propagate human verification directly into structured records for that signal head
+    const mapped = mapSignalAspectAndStatus(sig.visible_light_color, sig.illumination_status);
+    sig.signal_aspect = mapped.signal_aspect;
+    sig.signal_status = mapped.signal_status;
     const groupId = `doc${sig.document_id}_signal_${sig.signal_head_number}`;
     const updates: Record<string, string> = {
       'Signal ID': sig.signal_id || 'UNREAD',
+      'Signal Aspect': mapped.signal_aspect,
+      'Signal Status': mapped.signal_status,
       'Visible Light Color': sig.visible_light_color,
       'Illumination Status': sig.illumination_status,
       'Light Position': sig.light_position,
@@ -1120,6 +1168,7 @@ export function createAppServer(customDataDir?: string) {
     store.saveNow();
 
     // Update connected Microsoft Excel Online workbook and/or local backup workbook
+    const doc = store.state.documents.find((d) => d.id === sig.document_id && d.session_id === sessionId);
     const docRecs = store.state.records.filter((r) => r.document_id === sig.document_id && r.session_id === sessionId);
     const { headers, rows } = recordsToWideRows(docRecs);
     const activeWb = getActiveWorkbook(sessionId);
@@ -1130,6 +1179,7 @@ export function createAppServer(customDataDir?: string) {
         sessionId,
         sourceHeaders: headers,
         rows,
+        worksheetNameOverride: doc?.destination_worksheet || null,
         duplicateHandling: 'update_existing',
         createMissingColumns: true,
       });
@@ -1138,7 +1188,7 @@ export function createAppServer(customDataDir?: string) {
     if (activeWb) {
       await writeRowsToWorkbook({
         filePath: activeWb.file_path,
-        worksheetName: activeWb.default_worksheet || 'Extracted_Data',
+        worksheetName: doc?.destination_worksheet || activeWb.default_worksheet || 'Extracted_Data',
         sourceHeaders: headers,
         rows,
         duplicateHandling: 'update_existing',
@@ -1455,7 +1505,7 @@ export function createAppServer(customDataDir?: string) {
         return;
       }
     }
-    const worksheetName = String(req.body?.worksheet_name || activeWb.default_worksheet || 'Extracted_Data');
+    const worksheetName = String(req.body?.worksheet_name || doc.destination_worksheet || activeWb.default_worksheet || 'Extracted_Data');
 
     const writeRes = await writeRowsToWorkbook({
       filePath,
@@ -1504,7 +1554,7 @@ export function createAppServer(customDataDir?: string) {
         sessionId,
         sourceHeaders: headers,
         rows,
-        worksheetNameOverride: req.body?.worksheet_name || onlineConn.selected_worksheet_name,
+        worksheetNameOverride: req.body?.worksheet_name || doc.destination_worksheet || onlineConn.selected_worksheet_name,
         duplicateHandling: cfg.duplicate_handling,
         createMissingColumns: cfg.create_missing_columns,
       });
@@ -1653,12 +1703,49 @@ export function createAppServer(customDataDir?: string) {
     res.json(store.state.audits.filter((a) => a.session_id === sessionId).slice(0, limit));
   });
 
-  app.post('/api/excel/sync-from-workbook', (_req, res) => {
-    res.json({ rows_scanned: 0, records_updated_in_app: 0, conflicts_created: 0 });
+  app.post('/api/excel/sync-from-workbook', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = req.body?.file_path ? String(req.body.file_path) : activeWb?.file_path || '';
+    if (!rawPath) {
+      res.status(404).json({ detail: 'No connected Excel workbook to sync from.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ detail: 'Connected workbook file does not exist.' });
+      return;
+    }
+    const sheetName = req.body?.worksheet_name ? String(req.body.worksheet_name) : activeWb?.default_worksheet || null;
+    const summary = await syncAppRecordsFromWorkbook({
+      workbookBufferOrPath: safePath,
+      worksheetName: sheetName,
+      store,
+      sessionId,
+    });
+    res.json(summary);
   });
 
-  app.post('/api/excel/sync-from-workbook-bytes', memUpload.single('workbook_file'), (_req, res) => {
-    res.json({ rows_scanned: 0, records_updated_in_app: 0, conflicts_created: 0 });
+  app.post('/api/excel/sync-from-workbook-bytes', memUpload.single('workbook_file'), async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    if (!req.file) {
+      res.status(400).json({ detail: 'workbook_file is required.' });
+      return;
+    }
+    const sheetName = req.body?.worksheet_name ? String(req.body.worksheet_name) : null;
+    const summary = await syncAppRecordsFromWorkbook({
+      workbookBufferOrPath: req.file.buffer,
+      worksheetName: sheetName,
+      store,
+      sessionId,
+    });
+    res.json(summary);
   });
 
   app.get('/api/excel/conflicts', (req, res) => {
@@ -2463,9 +2550,12 @@ export function createAppServer(customDataDir?: string) {
     for (const dest of destinations) {
       if (dest === 'desktop') {
         const { wb } = await ensureDefaultWorkbook(sessionId);
+        const targetDesktopSheet = String(
+          req.body?.target_worksheet || doc.destination_worksheet || wb.default_worksheet || 'Extracted_Data'
+        );
         const wRes = await writeRowsToWorkbook({
           filePath: wb.file_path,
-          worksheetName: String(req.body?.target_worksheet || wb.default_worksheet || 'Extracted_Data'),
+          worksheetName: targetDesktopSheet,
           sourceHeaders: headers,
           rows,
           duplicateHandling: cfg.duplicate_handling,
@@ -2473,9 +2563,11 @@ export function createAppServer(customDataDir?: string) {
         });
         wb.total_rows_inserted += wRes.rows_added;
         wb.last_saved_at = new Date().toISOString();
-        const insp = await inspectWorkbook(wb.file_path, wb.default_worksheet);
+        const insp = await inspectWorkbook(wb.file_path, targetDesktopSheet);
         wb.sheets_json = JSON.stringify(insp.sheets);
         if (!destinations.includes('online')) {
+          doc.destination_workbook = wb.workbook_name;
+          doc.destination_worksheet = wRes.worksheet_name;
           doc.sync_status = wRes.verified ? 'synchronized' : 'failed';
           doc.rows_inserted = wRes.rows_added + wRes.rows_updated;
         }
@@ -2515,7 +2607,7 @@ export function createAppServer(customDataDir?: string) {
           sessionId,
           sourceHeaders: headers,
           rows,
-          worksheetNameOverride: req.body?.target_worksheet || null,
+          worksheetNameOverride: req.body?.target_worksheet || doc.destination_worksheet || null,
           duplicateHandling: cfg.duplicate_handling,
           createMissingColumns: cfg.create_missing_columns,
         });

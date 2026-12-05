@@ -4,6 +4,12 @@ import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { analyzeRailwaySignalImage, type SignalImageAnalysisResult } from './railwaySignalCv.ts';
+import {
+  analyzeDocumentWithGemini,
+  inferMimeTypeFromFilename,
+  isGeminiConfigured,
+  type GeminiDocumentAnalysis,
+} from './multimodalAi.ts';
 import type { DiagramRecord, DocumentPage, ExtractedTableRecord } from './store.ts';
 
 export class PDFPasswordRequiredError extends Error {
@@ -56,6 +62,7 @@ export interface ParsedDocumentOutput {
   }>;
   failedPages: Array<{ page: number; error: string }>;
   contentHash: string;
+  geminiAnalysis?: GeminiDocumentAnalysis | null;
 }
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff']);
@@ -305,7 +312,7 @@ async function parsePdfWithPdfJs(
         const mergedCells: Array<{ x: number; text: string }> = [];
         for (const c of b.cells) {
           const prev = mergedCells[mergedCells.length - 1];
-          if (prev && c.x - (prev.x + prev.text.length * 4.5) < 16) {
+          if (prev && c.x - (prev.x + prev.text.length * 4.2) < 9) {
             prev.text = `${prev.text} ${c.text}`.trim();
           } else {
             mergedCells.push({ ...c });
@@ -321,7 +328,7 @@ async function parsePdfWithPdfJs(
 
       let pageText = pageLines.join('\n').trim();
       let ocrEngine = 'pdfjs_coordinate_extractor';
-      if (!pageText && p === 1) {
+      if (!pageText) {
         const recovered = recoverScannedPdfStreamText(fileBuffer);
         if (recovered.length > 0) {
           pageText = recovered.join('\n');
@@ -403,6 +410,7 @@ export async function parseUploadedDocument(params: {
   const diagrams: Omit<DiagramRecord, 'id' | 'document_id'>[] = [];
   const signalAnalyses: ParsedDocumentOutput['signalAnalyses'] = [];
   const failedPages: Array<{ page: number; error: string }> = [];
+  let geminiAnalysis: GeminiDocumentAnalysis | null = null;
 
   if (IMAGE_EXTS.has(ext)) {
     // Preserve unaltered original image for audit & human railway signal review
@@ -416,7 +424,93 @@ export async function parseUploadedDocument(params: {
     const imageUrl = `/outputs/doc_${documentId}/page_1.png`;
 
     const cvResult = await analyzeRailwaySignalImage(preservedPath, filename, '');
-    if (cvResult.is_railway_signal_scene) {
+    const previewBuffer = fs.readFileSync(previewPath);
+
+    if (isGeminiConfigured()) {
+      const mime = inferMimeTypeFromFilename(filename);
+      const sendBuffer = mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/webp'
+        ? fs.readFileSync(preservedPath)
+        : previewBuffer;
+      const sendMime = mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/webp' ? mime : 'image/png';
+      geminiAnalysis = await analyzeDocumentWithGemini({
+        fileBuffer: sendBuffer,
+        mimeType: sendMime,
+        filename,
+        ocrTextHint: cvResult.summary_description,
+      });
+
+      // Merge Gemini tables into extracted tables
+      let tblCounter = tables.length + 1;
+      for (const gt of geminiAnalysis.tables) {
+        if (gt.headers.length > 0 && gt.rows.length > 0) {
+          tables.push({
+            page_number: 1,
+            table_index: tblCounter++,
+            title: gt.title || `AI Extracted Table #${tblCounter - 1}`,
+            headers: gt.headers.map((h, i) => String(h || '').trim() || `Column_${i + 1}`),
+            rows: gt.rows.map((r) => gt.headers.map((_, idx) => String(r[idx] ?? '').trim())),
+            extraction_method: 'gemini_multimodal_vision',
+            confidence: 0.94,
+          });
+        }
+      }
+
+      // Enrich / merge railway signals from Gemini semantic analysis
+      if (geminiAnalysis.signals.length > 0) {
+        const mergedHeads = geminiAnalysis.signals.map((gs, idx) => {
+          const cvMatch = cvResult.heads[idx];
+          const aspectNorm = String(gs.signal_aspect || 'UNKNOWN').trim().toUpperCase();
+          const colorUpper =
+            aspectNorm.includes('DOUBLE') && aspectNorm.includes('YELLOW')
+              ? 'DOUBLE YELLOW'
+              : aspectNorm.includes('RED')
+                ? 'RED'
+                : aspectNorm.includes('GREEN')
+                  ? 'GREEN'
+                  : aspectNorm.includes('YELLOW')
+                    ? 'YELLOW'
+                    : aspectNorm.includes('UNLIT')
+                      ? 'OFF'
+                      : cvMatch?.visible_light_color || aspectNorm;
+          return {
+            signal_head_number: idx + 1,
+            signal_id: gs.signal_id && gs.signal_id !== 'UNREAD' ? gs.signal_id : cvMatch?.signal_id || '',
+            signal_type: gs.signal_type || cvMatch?.signal_type || 'Railway Signal',
+            visible_light_color: colorUpper,
+            illumination_status: (aspectNorm === 'UNLIT'
+              ? 'UNLIT'
+              : colorUpper === 'UNKNOWN'
+                ? 'UNKNOWN'
+                : 'ILLUMINATED') as any,
+            light_position: gs.light_position || cvMatch?.light_position || 'UNKNOWN',
+            number_of_visible_aspects: cvMatch?.number_of_visible_aspects || 1,
+            confidence_score: Number(gs.confidence || cvMatch?.confidence_score || 0.9),
+            verification_status: (gs.verification_status === 'VERIFIED' ? 'VERIFIED' : 'REVIEW_REQUIRED') as any,
+            extracted_text: [gs.indicators, gs.annotations, cvMatch?.extracted_text].filter(Boolean).join(' | '),
+            bbox: cvMatch?.bbox || { x: 0, y: 0, w: cvResult.image_width, h: cvResult.image_height },
+            detected_lenses: cvMatch?.detected_lenses || [],
+            detected_boards: cvMatch?.detected_boards || cvResult.boards,
+            safety_notice: gs.reasoning || cvMatch?.safety_notice || 'Verified by Gemini Multimodal + Local CV',
+          };
+        });
+        signalAnalyses.push({
+          page: 1,
+          imageUrl,
+          result: {
+            ...cvResult,
+            is_railway_signal_scene: true,
+            heads: mergedHeads as any,
+            summary_description: geminiAnalysis.summary || cvResult.summary_description,
+          },
+        });
+      } else if (cvResult.is_railway_signal_scene) {
+        signalAnalyses.push({
+          page: 1,
+          imageUrl,
+          result: cvResult,
+        });
+      }
+    } else if (cvResult.is_railway_signal_scene) {
       signalAnalyses.push({
         page: 1,
         imageUrl,
@@ -425,14 +519,13 @@ export async function parseUploadedDocument(params: {
     }
 
     const summaryLines = [
-      `Image File: ${filename}`,
-      `Dimensions: ${cvResult.image_width}x${cvResult.image_height}px`,
-      `Vision Engine: ${cvResult.provider}`,
-      cvResult.summary_description,
-    ];
-    for (const h of cvResult.heads) {
+      geminiAnalysis?.summary || cvResult.summary_description,
+      geminiAnalysis?.extracted_text || '',
+    ].filter(Boolean);
+    const activeHeads = signalAnalyses[0]?.result.heads || cvResult.heads;
+    for (const h of activeHeads) {
       summaryLines.push(
-        `Signal Head #${h.signal_head_number}: ${h.visible_light_color} | Illumination: ${h.illumination_status} | Type: ${h.signal_type} | Confidence: ${Math.round(h.confidence_score * 100)}% | Status: ${h.verification_status}`
+        `Signal Head #${h.signal_head_number}: ID=${h.signal_id || 'UNREAD'}, Aspect=${h.visible_light_color}, Illumination=${h.illumination_status}, Type=${h.signal_type}, Confidence=${Math.round(h.confidence_score * 100)}%, Status=${h.verification_status}`
       );
     }
 
@@ -440,23 +533,27 @@ export async function parseUploadedDocument(params: {
     pages.push({
       page: 1,
       text: pageText,
-      word_count: pageText.split(/\s+/).length,
-      ocr_engine: cvResult.provider,
+      word_count: pageText.split(/\s+/).filter(Boolean).length,
+      ocr_engine: geminiAnalysis ? 'gemini_multimodal_and_cv' : cvResult.provider,
       image_path: previewPath,
       original_image_path: preservedPath,
-      confidence: cvResult.heads[0]?.confidence_score ?? 0.85,
+      confidence: activeHeads[0]?.confidence_score ?? 0.88,
     });
 
+    const activeProvider = geminiAnalysis ? 'gemini_multimodal_and_cv' : cvResult.provider;
     diagrams.push({
       page_number: 1,
       filename: path.basename(preservedPath),
       url: imageUrl,
-      provider: cvResult.provider,
+      provider: activeProvider,
       analysis: {
-        diagram_type: cvResult.is_railway_signal_scene ? 'railway_signal_vision' : 'uploaded_image_inspection',
-        confidence: cvResult.heads[0]?.confidence_score ?? 0.8,
-        description: cvResult.summary_description,
-        symbols: cvResult.heads.map((h) => ({
+        diagram_type:
+          signalAnalyses.length > 0
+            ? 'railway_signal_vision'
+            : geminiAnalysis?.document_type || 'uploaded_image_inspection',
+        confidence: activeHeads[0]?.confidence_score ?? 0.85,
+        description: geminiAnalysis?.summary || cvResult.summary_description,
+        symbols: activeHeads.map((h) => ({
           designator: h.signal_id || `HEAD-${h.signal_head_number}`,
           symbol_name: `${h.visible_light_color} (${h.illumination_status})`,
         })),
@@ -469,14 +566,87 @@ export async function parseUploadedDocument(params: {
     tables.push(...pdfRes.tables);
     failedPages.push(...pdfRes.failedPages);
 
-    for (const pg of pdfRes.pages) {
+    if (isGeminiConfigured()) {
+      const pdfBytes = fs.readFileSync(filePath);
+      const totalWordCount = pdfRes.pages.reduce((acc, p) => acc + (p.word_count || 0), 0);
+      const ocrHint = pdfRes.pages.map((p) => `[Page ${p.page}]\n${p.text}`).join('\n\n');
+      // Run Gemini multimodal on PDFs within 18MB inline limit (especially critical for scanned PDFs, diagrams, and cost sheets)
+      if (pdfBytes.length <= 18 * 1024 * 1024) {
+        geminiAnalysis = await analyzeDocumentWithGemini({
+          fileBuffer: pdfBytes,
+          mimeType: 'application/pdf',
+          filename,
+          ocrTextHint: ocrHint,
+        });
+
+        if (totalWordCount < 15 && geminiAnalysis.extracted_text) {
+          if (pages[0]) {
+            pages[0].text = [pages[0].text, geminiAnalysis.extracted_text].filter(Boolean).join('\n');
+            pages[0].word_count = pages[0].text.split(/\s+/).filter(Boolean).length;
+            pages[0].ocr_engine = 'gemini_multimodal_pdf_ocr';
+            pages[0].confidence = 0.94;
+          }
+        }
+
+        if (tables.length === 0 && geminiAnalysis.tables.length > 0) {
+          let tblCounter = 1;
+          for (const gt of geminiAnalysis.tables) {
+            if (gt.headers.length > 0 && gt.rows.length > 0) {
+              tables.push({
+                page_number: 1,
+                table_index: tblCounter++,
+                title: gt.title || `AI Extracted Table #${tblCounter - 1}`,
+                headers: gt.headers.map((h, i) => String(h || '').trim() || `Column_${i + 1}`),
+                rows: gt.rows.map((r) => gt.headers.map((_, idx) => String(r[idx] ?? '').trim())),
+                extraction_method: 'gemini_multimodal_pdf',
+                confidence: 0.94,
+              });
+            }
+          }
+        }
+
+        if (geminiAnalysis.signals.length > 0) {
+          signalAnalyses.push({
+            page: 1,
+            imageUrl: `/outputs/doc_${documentId}/page_1.png`,
+            result: {
+              image_width: 800,
+              image_height: 820,
+              processing_ms: 0,
+              is_railway_signal_scene: true,
+              heads: geminiAnalysis.signals.map((gs, idx) => ({
+                signal_head_number: idx + 1,
+                signal_id: gs.signal_id && gs.signal_id !== 'UNREAD' ? gs.signal_id : '',
+                signal_type: gs.signal_type || 'Railway Signal',
+                visible_light_color: String(gs.signal_aspect || 'UNKNOWN').toUpperCase(),
+                illumination_status: String(gs.signal_aspect || '').toLowerCase() === 'unlit' ? 'UNLIT' : 'ILLUMINATED',
+                light_position: gs.light_position || 'UNKNOWN',
+                number_of_visible_aspects: 1,
+                confidence_score: Number(gs.confidence || 0.9),
+                verification_status: gs.verification_status === 'VERIFIED' ? 'VERIFIED' : 'REVIEW_REQUIRED',
+                extracted_text: [gs.indicators, gs.annotations].filter(Boolean).join(' | '),
+                bbox: { x: 0, y: 0, w: 800, h: 820 },
+                detected_lenses: [],
+                detected_boards: [],
+                safety_notice: gs.reasoning || 'Extracted from PDF signal diagram via Gemini Multimodal',
+              })) as any,
+              boards: [],
+              summary_description: geminiAnalysis.summary || 'PDF Railway Signal Diagram',
+              provider: 'local_cv_hsv_sharp',
+            },
+          });
+        }
+      }
+    }
+
+    for (const pg of pages) {
       const symbols = extractDiagramSymbolsFromText(pg.text);
       if (symbols.length >= 2) {
         diagrams.push({
           page_number: pg.page,
           filename: `page_${pg.page}.png`,
           url: `/outputs/doc_${documentId}/page_${pg.page}.png`,
-          provider: 'local_schematic_symbol_parser',
+          provider: geminiAnalysis ? 'gemini_multimodal_schematic_parser' : 'local_schematic_symbol_parser',
           analysis: {
             diagram_type: 'railway_or_engineering_schematic',
             confidence: 0.88,
@@ -608,5 +778,6 @@ export async function parseUploadedDocument(params: {
     signalAnalyses,
     failedPages,
     contentHash,
+    geminiAnalysis,
   };
 }

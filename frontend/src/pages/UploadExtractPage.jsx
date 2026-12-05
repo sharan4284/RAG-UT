@@ -251,7 +251,7 @@ export default function UploadExtractPage() {
           autoProcess: true,
           operatingMode: dash?.operating_mode || 'auto',
           workbookPath: dash?.workbook_path || null,
-          worksheetName: dash?.worksheet_name || null,
+          worksheetName: null,
           pdfPassword: pdfPassword.trim() || null,
           targetFields: targetFields.trim() || null,
         }
@@ -280,7 +280,7 @@ export default function UploadExtractPage() {
       await processDocument(docId, {
         operatingMode: dash?.operating_mode || 'auto',
         workbookPath: dash?.workbook_path || null,
-        worksheetName: dash?.worksheet_name || null,
+        worksheetName: null,
       });
       setActiveDocId(docId);
       setQueueRefreshKey((k) => k + 1);
@@ -368,9 +368,9 @@ export default function UploadExtractPage() {
       <div className="card" style={{ marginBottom: 14, padding: '12px 16px' }}>
         <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
           <strong style={{ color: 'var(--text-primary)' }}>How Automation Works:</strong>{' '}
-          1. Keep an Excel workbook open (auto-detected) or click <strong>Auto-Connect & Launch Excel</strong> above.{' '}
-          2. Drop PDFs or images below and click <strong>EXTRACT AND UPDATE EXCEL</strong> — ExcelFlow runs OCR, table/vision extraction, and ChromaDB RAG indexing, then automatically inserts & verifies rows inside Microsoft Excel.{' '}
-          3. Running locally on Windows uses direct COM automatically (no Paired Agent required).
+          1. Connect Microsoft Excel Online or use the automatic <code>.xlsx</code> workbook above.{' '}
+          2. Drop PDFs, cost sheets, or railway signal images and click <strong>EXTRACT AND UPDATE EXCEL</strong> — ExcelFlow runs OCR, multimodal AI vision, validation, and RAG indexing.{' '}
+          3. Every successful upload automatically creates a dedicated formatted worksheet inside your connected workbook without overwriting earlier tabs.
         </div>
       </div>
 
@@ -591,7 +591,14 @@ export default function UploadExtractPage() {
                       {d.processing_time_ms ? ` · ${Math.round(d.processing_time_ms)}ms` : ''}
                     </td>
                     <td><span className={`badge badge-${d.status}`}>{d.status}</span></td>
-                    <td><span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span></td>
+                    <td>
+                      <span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span>
+                      {d.destination_worksheet && (
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 3, fontFamily: 'monospace' }}>
+                          Sheet: {d.destination_worksheet}
+                        </div>
+                      )}
+                    </td>
                     <td>
                       <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                         <button

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   PersistentStore,
@@ -12,9 +13,11 @@ import {
   classifyDocumentDomain,
   extractStructuredRecords,
   invalidateBm25Cache,
+  mapSignalAspectAndStatus,
   runHybridRagQuery,
 } from './ragEngine.ts';
 import {
+  buildUniqueWorksheetName,
   createOrEnsureWorkbook,
   inspectWorkbook,
   MicrosoftGraphExcelClient,
@@ -335,14 +338,24 @@ export class BackgroundJobWorker {
       }
 
       this.recordStage(job, 'validating', 'completed', `Validated ${doc.filename} (${(doc.file_size / 1024).toFixed(1)} KB).`, 10);
-      this.recordStage(job, 'reading', 'running', `Parsing ${doc.file_type.toUpperCase()} structure locally...`, 18);
+      this.recordStage(job, 'reading', 'running', `Parsing ${doc.file_type.toUpperCase()} structure with multimodal & OCR extractors...`, 18);
 
-      const parsed = await parseUploadedDocument({
-        documentId: doc.id,
-        filePath: doc.stored_path,
-        filename: doc.filename,
-        outputsDir: this.store.outputsDir,
-        pdfPassword: job.options.pdf_password,
+      let parseTimer: ReturnType<typeof setTimeout> | undefined;
+      const parsed = await Promise.race([
+        parseUploadedDocument({
+          documentId: doc.id,
+          filePath: doc.stored_path,
+          filename: doc.filename,
+          outputsDir: this.store.outputsDir,
+          pdfPassword: job.options.pdf_password,
+        }),
+        new Promise<never>((_, reject) => {
+          parseTimer = setTimeout(() => {
+            reject(new Error(`Document parsing timed out after 120s for ${doc.filename}`));
+          }, 120000);
+        }),
+      ]).finally(() => {
+        if (parseTimer) clearTimeout(parseTimer);
       });
 
       if (job.status === 'cancelled') return;
@@ -386,6 +399,7 @@ export class BackgroundJobWorker {
       const nowIso = new Date().toISOString();
       for (const sa of parsed.signalAnalyses) {
         for (const h of sa.result.heads) {
+          const mapped = mapSignalAspectAndStatus(h.visible_light_color, h.illumination_status);
           storedSignals.push({
             id: this.store.nextId('signal'),
             document_id: doc.id,
@@ -393,12 +407,16 @@ export class BackgroundJobWorker {
             signal_head_number: h.signal_head_number,
             signal_id: h.signal_id,
             signal_type: h.signal_type,
+            signal_aspect: mapped.signal_aspect,
+            signal_status: mapped.signal_status,
+            indicators: parsed.geminiAnalysis?.signals?.[h.signal_head_number - 1]?.indicators || '',
+            annotations: parsed.geminiAnalysis?.signals?.[h.signal_head_number - 1]?.annotations || '',
             visible_light_color: h.visible_light_color,
             illumination_status: h.illumination_status,
             light_position: h.light_position,
             number_of_visible_aspects: h.number_of_visible_aspects,
             confidence_score: h.confidence_score,
-            verification_status: 'REVIEW_REQUIRED',
+            verification_status: parsed.geminiAnalysis ? (h.verification_status as any) : 'REVIEW_REQUIRED',
             extracted_text: h.extracted_text,
             image_url: sa.imageUrl,
             image_width: sa.result.image_width,
@@ -418,14 +436,19 @@ export class BackgroundJobWorker {
         'vision_analysis',
         storedSignals.length > 0 ? 'needs_review' : 'completed',
         storedSignals.length > 0
-          ? `Local CV detected ${storedSignals.length} railway signal head(s) (${storedSignals.map((s) => s.visible_light_color).join(', ')}). Marked REVIEW_REQUIRED.`
-          : `Local vision inspected ${storedDiagrams.length} diagram(s).`,
+          ? `Vision detected ${storedSignals.length} railway signal head(s) (${storedSignals.map((s) => s.visible_light_color).join(', ')}).`
+          : `Vision inspected ${storedDiagrams.length} diagram(s).`,
         52
       );
 
       // Classify domain + build structure-aware chunks + 384-d embeddings
       const fullText = parsed.pages.map((p) => p.text).join('\n');
-      doc.domain = classifyDocumentDomain(doc.filename, fullText, storedSignals.length);
+      doc.domain = classifyDocumentDomain(
+        doc.filename,
+        fullText,
+        storedSignals.length,
+        parsed.geminiAnalysis?.document_type
+      );
 
       const chunks = buildStructureAwareChunks({
         documentId: doc.id,
@@ -476,6 +499,7 @@ export class BackgroundJobWorker {
         pages: parsed.pages,
         tables: storedTables,
         signals: storedSignals,
+        geminiAnalysis: parsed.geminiAnalysis,
         targetFields: job.options.target_fields,
         nextRecordId: () => this.store.nextId('record'),
       });
@@ -515,9 +539,29 @@ export class BackgroundJobWorker {
         if (onlineEnabled && onlineConn) {
           onlineAttempted = true;
           const baseOnlineSheet = job.options.worksheet_name || onlineConn.selected_worksheet_name || 'Extracted_Data';
-          const targetOnlineSheet = cfg.separate_worksheet_per_doc
-            ? `Doc_${doc.id}_${path.basename(doc.filename, path.extname(doc.filename))}`.replace(/[\[\]*?:/\\]/g, '_').slice(0, 31)
-            : baseOnlineSheet;
+          let targetOnlineSheet = baseOnlineSheet;
+          if (cfg.separate_worksheet_per_doc) {
+            if (doc.destination_worksheet && doc.destination_workbook === onlineConn.selected_workbook_name) {
+              targetOnlineSheet = doc.destination_worksheet;
+            } else {
+              const onlineSheets = await this.graphClient
+                .listWorksheets(doc.session_id, onlineConn.selected_item_id, onlineConn.selected_drive_id)
+                .catch(() => []);
+              const existingNames = onlineSheets.map((s: any) => String(s.name || ''));
+              const customPref =
+                job.options.worksheet_name &&
+                job.options.worksheet_name !== 'Extracted_Data' &&
+                job.options.worksheet_name !== onlineConn.selected_worksheet_name
+                  ? job.options.worksheet_name
+                  : null;
+              targetOnlineSheet = buildUniqueWorksheetName({
+                existingSheets: existingNames,
+                domain: doc.domain,
+                filename: doc.filename,
+                preferredName: customPref,
+              });
+            }
+          }
 
           this.recordStage(
             job,
@@ -649,9 +693,29 @@ export class BackgroundJobWorker {
 
           const targetPath = job.options.workbook_path || activeWb.file_path;
           const baseSheet = job.options.worksheet_name || activeWb.default_worksheet || 'Extracted_Data';
-          const targetSheet = cfg.separate_worksheet_per_doc
-            ? `Doc_${doc.id}_${path.basename(doc.filename, path.extname(doc.filename))}`.replace(/[\[\]*?:/\\]/g, '_').slice(0, 31)
-            : baseSheet;
+          let targetSheet = baseSheet;
+          if (cfg.separate_worksheet_per_doc) {
+            if (doc.destination_worksheet && doc.destination_workbook === activeWb.workbook_name) {
+              targetSheet = doc.destination_worksheet;
+            } else {
+              const preInsp = fs.existsSync(targetPath)
+                ? await inspectWorkbook(targetPath).catch(() => null)
+                : null;
+              const existingNames = preInsp ? preInsp.sheets.map((s) => s.sheet_name) : [];
+              const customPref =
+                job.options.worksheet_name &&
+                job.options.worksheet_name !== 'Extracted_Data' &&
+                job.options.worksheet_name !== activeWb.default_worksheet
+                  ? job.options.worksheet_name
+                  : null;
+              targetSheet = buildUniqueWorksheetName({
+                existingSheets: existingNames,
+                domain: doc.domain,
+                filename: doc.filename,
+                preferredName: customPref,
+              });
+            }
+          }
 
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to local backup workbook ${activeWb.workbook_name} [${targetSheet}]...`, 92);

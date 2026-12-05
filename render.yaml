@@ -1,90 +1,30 @@
-databases:
-  - name: excelflow-db
-    plan: starter
-    databaseName: excelflow
-    user: excelflow
-
 services:
   - type: web
-    name: excelflow-backend
-    runtime: docker
-    plan: starter
-    dockerfilePath: ./backend/Dockerfile
-    dockerContext: .
-    healthCheckPath: /health/ready
-    disk:
-      name: excelflow-persistent-data
-      mountPath: /var/data/excelflow
-      sizeGB: 10
+    name: excelflow-rag-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
     envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: excelflow-db
-          property: connectionString
-      - key: UPLOAD_DIR
-        value: /var/data/excelflow/uploads
-      - key: OUTPUT_DIR
-        value: /var/data/excelflow/outputs
-      - key: CHROMA_DIR
-        value: /var/data/excelflow/chroma_db
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: GEMINI_API_KEY
+        sync: false
       - key: EXCELFLOW_SECRET_KEY
         generateValue: true
-      - key: VISION_PROVIDER
-        value: local_cv_ocr
-      - key: OCR_ENGINE
-        value: auto
-      - key: DB_POOL_SIZE
-        value: "8"
-      - key: DB_MAX_OVERFLOW
-        value: "12"
-      - key: WORKER_POLL_INTERVAL_SEC
-        value: "1.2"
-      - key: WORKER_HEARTBEAT_TIMEOUT_SEC
-        value: "90"
-      - key: ALLOWED_ORIGIN_REGEX
-        value: ^https://[a-zA-Z0-9-]+\.(vercel\.app|run\.app|tmp\.now)$
+      - key: MICROSOFT_CLIENT_ID
+        sync: false
+      - key: MICROSOFT_CLIENT_SECRET
+        sync: false
+      - key: MICROSOFT_TENANT_ID
+        value: common
+      - key: PUBLIC_API_URL
+        sync: false
       - key: FRONTEND_URL
-        value: https://excelflow-rag-ut.vercel.app
-      - key: MICROSOFT_TENANT_ID
-        value: common
-      - key: MICROSOFT_REDIRECT_URI
-        value: https://excelflow-backend.onrender.com/api/excel/online/callback
-      - key: MICROSOFT_CLIENT_ID
         sync: false
-      - key: MICROSOFT_CLIENT_SECRET
-        sync: false
-      - key: REDIS_URL
-        sync: false
-
-  - type: worker
-    name: excelflow-worker
-    runtime: docker
-    plan: starter
-    dockerfilePath: ./backend/Dockerfile
-    dockerContext: .
-    dockerCommand: python -m app.services.job_queue
-    envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: excelflow-db
-          property: connectionString
-      - key: UPLOAD_DIR
-        value: /var/data/excelflow/uploads
-      - key: OUTPUT_DIR
-        value: /var/data/excelflow/outputs
-      - key: CHROMA_DIR
-        value: /var/data/excelflow/chroma_db
-      - key: EXCELFLOW_SECRET_KEY
-        sync: false
-      - key: VISION_PROVIDER
-        value: local_cv_ocr
-      - key: OCR_ENGINE
-        value: auto
-      - key: REDIS_URL
-        sync: false
-      - key: MICROSOFT_TENANT_ID
-        value: common
-      - key: MICROSOFT_CLIENT_ID
-        sync: false
-      - key: MICROSOFT_CLIENT_SECRET
-        sync: false
+      - key: ALLOWED_ORIGIN_REGEX
+        value: "^https://.*\\.(vercel\\.app|onrender\\.com)$"

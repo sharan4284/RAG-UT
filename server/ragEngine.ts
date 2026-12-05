@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { GeminiDocumentAnalysis } from './multimodalAi.ts';
 import type {
   DocumentPage,
   ExtractedDataRecord,
@@ -83,19 +84,31 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 export function classifyDocumentDomain(
   filename: string,
   fullText: string,
-  signalsCount: number
+  signalsCount: number,
+  geminiDocType?: string | null
 ): string {
   const hay = `${filename} ${fullText}`.toLowerCase();
   if (
     signalsCount > 0 ||
+    geminiDocType === 'railway_signal_diagram' ||
     /\b(railway|signal|aspect|interlocking|track circuit|shunt|axle counter|colour light|double yellow|station master)\b/.test(hay)
   ) {
     return 'railway_signalling';
   }
+  if (
+    geminiDocType === 'cost_sheet' ||
+    geminiDocType === 'quotation' ||
+    /\b(cost sheet|boq|bill of quantities|quotation|estimate|unit price|unit rate|grand total|item no|qty|subtotal)\b/.test(hay)
+  ) {
+    return 'cost_sheet';
+  }
   if (/\b(account number|opening balance|closing balance|debit|credit|statement period|iban|ifsc)\b/.test(hay)) {
     return 'banking_statement';
   }
-  if (/\b(invoice|bill to|subtotal|tax|total due|purchase order|qty|unit price)\b/.test(hay)) {
+  if (
+    geminiDocType === 'invoice' ||
+    /\b(invoice|bill to|subtotal|tax|total due|purchase order|qty|unit price)\b/.test(hay)
+  ) {
     return 'financial_invoice';
   }
   if (/\b(voltage|frequency|tolerance|specification|impedance|schematic|relay|watt|ampere|khz|mhz)\b/.test(hay)) {
@@ -421,13 +434,79 @@ export function runHybridRagQuery(params: {
 
 function splitValueAndUnit(rawVal: string): { value: string; unit: string } {
   const trimmed = String(rawVal ?? '').trim();
-  const unitMatch = /^(-?\d[\d,]*(?:\.\d+)?)\s*(kV|V|mV|A|mA|kW|MW|W|Hz|kHz|MHz|km\/h|mph|km|m|mm|cm|kg|g|ms|s|%|USD|EUR|GBP|INR|Ω|Ohm)$/i.exec(
+  const unitMatch = /^(-?\d[\d,]*(?:\.\d+)?)\s*(kV|V|mV|A|mA|kW|MW|W|Hz|kHz|MHz|km\/h|mph|km|m|mm|cm|kg|g|ms|s|%|USD|EUR|GBP|INR|Ω|Ohm|Nos|Meter|Meters|Lot|Set|Sets|Pcs|Units)$/i.exec(
     trimmed
   );
   if (unitMatch) {
     return { value: unitMatch[1], unit: unitMatch[2] };
   }
   return { value: trimmed, unit: '' };
+}
+
+export function isForbiddenCellArtifact(val: string): boolean {
+  const s = String(val ?? '').trim();
+  if (!s) return false;
+  if (/^https?:\/\/\S+/i.test(s) || /^file:\/\/\S+/i.test(s)) return true;
+  if (/^\/(?:tmp|app|var|home|outputs|uploads)\//i.test(s)) return true;
+  if (/^[A-Za-z]:\\(?:Users|Windows|Temp|app)/i.test(s)) return true;
+  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+    try {
+      JSON.parse(s);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function mapSignalAspectAndStatus(
+  visibleLightColor: string,
+  illuminationStatus: string
+): { signal_aspect: string; signal_status: string } {
+  const col = String(visibleLightColor || '').trim().toUpperCase();
+  const illum = String(illuminationStatus || '').trim().toUpperCase();
+  if (illum === 'UNLIT' || col === 'OFF' || col === 'UNLIT') {
+    return { signal_aspect: 'Unlit', signal_status: 'Verify Required' };
+  }
+  if (col.includes('DOUBLE') && col.includes('YELLOW')) {
+    return { signal_aspect: 'Double Yellow', signal_status: 'Preliminary Caution' };
+  }
+  if (col.includes('RED')) {
+    return { signal_aspect: 'Red', signal_status: 'Stop' };
+  }
+  if (col.includes('GREEN')) {
+    return { signal_aspect: 'Green', signal_status: 'Proceed' };
+  }
+  if (col.includes('YELLOW')) {
+    return { signal_aspect: 'Yellow', signal_status: 'Caution' };
+  }
+  return { signal_aspect: col || 'Unknown', signal_status: 'Verify Required' };
+}
+
+function parseNumericAmount(val: string): number | null {
+  const cleaned = String(val ?? '')
+    .replace(/[$€£₹,\s]/g, '')
+    .replace(/%$/, '')
+    .trim();
+  if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function findHeaderCol(headers: string[], patterns: RegExp[]): number {
+  for (const pat of patterns) {
+    const idx = headers.findIndex((h) => pat.test(h.trim()));
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+
+export function isCostSheetHeaders(headers: string[]): boolean {
+  const qtyCol = findHeaderCol(headers, [/^qty$/i, /\bquantity\b/i]);
+  const rateCol = findHeaderCol(headers, [/\brate\b/i, /\bunit\s*(price|cost|rate)\b/i]);
+  const amtCol = findHeaderCol(headers, [/\bamount\b/i, /\btotal(\s*cost)?\b/i, /\bprice\b/i]);
+  return (qtyCol >= 0 && rateCol >= 0) || (qtyCol >= 0 && amtCol >= 0) || (rateCol >= 0 && amtCol >= 0);
 }
 
 export function extractStructuredRecords(params: {
@@ -438,10 +517,11 @@ export function extractStructuredRecords(params: {
   pages: DocumentPage[];
   tables: ExtractedTableRecord[];
   signals: RailwaySignalRecord[];
+  geminiAnalysis?: GeminiDocumentAnalysis | null;
   targetFields?: string | null;
   nextRecordId: () => number;
 }): ExtractedDataRecord[] {
-  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, nextRecordId } = params;
+  const { documentId, sessionId, filename, domain, pages, tables, signals, geminiAnalysis, targetFields, nextRecordId } = params;
   const nowIso = new Date().toISOString();
   const records: ExtractedDataRecord[] = [];
   const requestedSet = new Set(
@@ -453,19 +533,33 @@ export function extractStructuredRecords(params: {
 
   // 1. Railway Signal records (one row_group per detected head)
   for (const sig of signals) {
+    const mapped = mapSignalAspectAndStatus(sig.visible_light_color, sig.illumination_status);
+    const aspectLabel = sig.signal_aspect || mapped.signal_aspect;
+    const statusLabel = sig.signal_status || mapped.signal_status;
     const groupId = `doc${documentId}_signal_${sig.signal_head_number}`;
     const pairs: Array<[string, string, number, 'valid' | 'needs_review', string]> = [
       ['Source Document', filename, 0.99, 'valid', ''],
       ['Signal Head', `Head #${sig.signal_head_number}`, 0.98, 'valid', ''],
-      ['Signal ID', sig.signal_id || 'UNREAD', sig.signal_id ? 0.88 : 0.55, sig.signal_id ? 'valid' : 'needs_review', sig.signal_id ? '' : 'Signal mast ID not detected; operator input optional'],
-      ['Signal Type', sig.signal_type, sig.confidence_score, 'needs_review', 'Railway signal CV observation requires human verification'],
-      ['Visible Light Color', sig.visible_light_color, sig.confidence_score, 'needs_review', sig.safety_notice],
-      ['Illumination Status', sig.illumination_status, sig.confidence_score, 'needs_review', 'Verify illumination under ambient lighting'],
+      ['Signal ID', sig.signal_id || 'UNREAD', sig.signal_id && sig.signal_id !== 'UNREAD' ? 0.9 : 0.55, sig.signal_id && sig.signal_id !== 'UNREAD' ? 'valid' : 'needs_review', sig.signal_id && sig.signal_id !== 'UNREAD' ? '' : 'Signal mast ID not detected; operator verification advised'],
+      ['Signal Type', sig.signal_type, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Railway signal observation requires human verification'],
+      ['Signal Aspect', aspectLabel, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.safety_notice],
+      ['Signal Status', statusLabel, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', 'Aspect meaning mapped from detected signal light'],
+      ['Visible Light Color', sig.visible_light_color, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.safety_notice],
+      ['Illumination Status', sig.illumination_status, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', 'Verify illumination under ambient lighting'],
       ['Light Position', sig.light_position, sig.confidence_score, 'valid', ''],
       ['Visible Aspects', String(sig.number_of_visible_aspects), sig.confidence_score, 'valid', ''],
       ['Confidence Score', `${Math.round(sig.confidence_score * 100)}%`, sig.confidence_score, 'valid', ''],
-      ['Verification Status', sig.verification_status, 1.0, 'needs_review', 'Human operator review required'],
+      ['Verification Status', sig.verification_status, 1.0, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Human operator review required'],
     ];
+    if (sig.indicators || sig.annotations || sig.extracted_text) {
+      pairs.push([
+        'Technical Annotations',
+        [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | '),
+        sig.confidence_score,
+        'valid',
+        '',
+      ]);
+    }
     for (const [field, val, conf, vStatus, vNote] of pairs) {
       records.push({
         id: nextRecordId(),
@@ -488,16 +582,74 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  // 2. Table records (each row becomes a row_group so Excel builds clean wide tabular rows!)
-  for (const tbl of tables) {
+  // 2. Gemini structured cost sheet line items (when tables didn't already capture them)
+  const workingTables: ExtractedTableRecord[] = [...tables];
+  if (geminiAnalysis && geminiAnalysis.cost_items.length > 0 && tables.length === 0) {
+    workingTables.push({
+      id: 0,
+      document_id: documentId,
+      page_number: 1,
+      table_index: 1,
+      title: 'Cost Sheet Breakdown',
+      headers: ['Item No', 'Description', 'Specification', 'Quantity', 'Unit', 'Rate', 'Amount', 'Tax', 'Total', 'Remarks'],
+      rows: geminiAnalysis.cost_items.map((ci, idx) => [
+        ci.item_no || String(idx + 1),
+        ci.description || '',
+        ci.specification || '',
+        ci.quantity || '',
+        ci.unit || '',
+        ci.rate || '',
+        ci.amount || '',
+        ci.tax || '',
+        ci.total || '',
+        ci.remarks || '',
+      ]),
+      extraction_method: 'gemini_multimodal_cost_sheet',
+      confidence: 0.94,
+    });
+  }
+
+  // 3. Table records (each row becomes a row_group so Excel builds clean wide tabular rows + arithmetic checks!)
+  for (const tbl of workingTables) {
+    const isCost = isCostSheetHeaders(tbl.headers);
+    const qtyIdx = isCost ? findHeaderCol(tbl.headers, [/^qty$/i, /\bquantity\b/i]) : -1;
+    const rateIdx = isCost ? findHeaderCol(tbl.headers, [/\brate\b/i, /\bunit\s*(price|cost|rate)\b/i]) : -1;
+    const amtIdx = isCost ? findHeaderCol(tbl.headers, [/\bamount\b/i, /\bline\s*total\b/i, /\bsubtotal\b/i]) : -1;
+
     for (let rIdx = 0; rIdx < tbl.rows.length; rIdx++) {
       const row = tbl.rows[rIdx];
       const groupId = `doc${documentId}_t${tbl.table_index}_r${rIdx + 1}`;
+      let rowArithmeticMismatchNote = '';
+
+      if (isCost && qtyIdx >= 0 && rateIdx >= 0 && amtIdx >= 0) {
+        const qNum = parseNumericAmount(row[qtyIdx] ?? '');
+        const rNum = parseNumericAmount(row[rateIdx] ?? '');
+        const aNum = parseNumericAmount(row[amtIdx] ?? '');
+        if (qNum !== null && rNum !== null && aNum !== null) {
+          const expected = Number((qNum * rNum).toFixed(2));
+          const tol = Math.max(0.05, Math.abs(expected) * 0.005);
+          if (Math.abs(expected - aNum) > tol) {
+            rowArithmeticMismatchNote = `Arithmetic check failed: ${qNum} × ${rNum} = ${expected}, extracted Amount is ${aNum}`;
+          }
+        }
+      }
+
       for (let cIdx = 0; cIdx < tbl.headers.length; cIdx++) {
         const header = (tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim();
         const rawCell = String(row[cIdx] ?? '').trim();
-        const { value, unit } = splitValueAndUnit(rawCell);
+        if (isForbiddenCellArtifact(rawCell)) continue;
+        // Preserve unit column intact when a dedicated Unit column exists on a cost sheet
+        const hasDedicatedUnitCol = tbl.headers.some((h) => /^unit$/i.test(h.trim()));
+        const { value, unit } = hasDedicatedUnitCol ? { value: rawCell, unit: '' } : splitValueAndUnit(rawCell);
         const isEmpty = !value;
+        const isMismatchCell = Boolean(rowArithmeticMismatchNote && cIdx === amtIdx);
+        const vStatus: 'valid' | 'needs_review' = isMismatchCell || isEmpty ? 'needs_review' : 'valid';
+        const vNote = isMismatchCell
+          ? rowArithmeticMismatchNote
+          : isEmpty
+            ? 'Empty cell detected in table row'
+            : '';
+
         records.push({
           id: nextRecordId(),
           document_id: documentId,
@@ -506,12 +658,12 @@ export function extractStructuredRecords(params: {
           field_name: header,
           value,
           unit,
-          category: domain,
+          category: isCost ? 'cost_sheet' : domain,
           page_number: tbl.page_number,
-          confidence: isEmpty ? 0.55 : Number((tbl.confidence || 0.92).toFixed(3)),
-          validation_status: isEmpty ? 'needs_review' : 'valid',
-          validation_note: isEmpty ? 'Empty cell detected in table row' : '',
-          is_approved: !isEmpty,
+          confidence: isMismatchCell ? 0.62 : isEmpty ? 0.55 : Number((tbl.confidence || 0.92).toFixed(3)),
+          validation_status: vStatus,
+          validation_note: vNote,
+          is_approved: vStatus === 'valid',
           source_ref: `${filename} · Page ${tbl.page_number} · ${tbl.title} Row ${rIdx + 1}`,
           synced_to_excel: false,
           updated_at: nowIso,
@@ -520,24 +672,39 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  // 3. Key-Value specification extraction from page text (skip synthetic image metadata when railway signals already extracted)
+  // 4. Key-Value extraction from Gemini key_values + local page text
   const seenKeys = new Set<string>();
-  const kvPairs: Array<{ key: string; value: string; unit: string; page: number }> = [];
+  const kvPairs: Array<{ key: string; value: string; unit: string; page: number; conf?: number }> = [];
+
+  if (geminiAnalysis && geminiAnalysis.key_values.length > 0 && signals.length === 0) {
+    for (const kv of geminiAnalysis.key_values) {
+      const k = String(kv.field_name || '').trim();
+      const v = String(kv.value || '').trim();
+      if (!k || !v || isForbiddenCellArtifact(v)) continue;
+      const normKey = k.toLowerCase();
+      if (seenKeys.has(normKey)) continue;
+      if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
+        continue;
+      }
+      seenKeys.add(normKey);
+      kvPairs.push({ key: k, value: v, unit: String(kv.unit || '').trim(), page: 1, conf: kv.confidence || 0.92 });
+    }
+  }
+
   if (signals.length === 0) {
     for (const page of pages) {
       const lines = (page.text || '').split(/\r?\n/);
       for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line || line.length < 4 || line.length > 220) continue;
-        // Support multiple pairs separated by "|" or ";"
         const segments = line.includes(' | ') ? line.split(' | ') : [line];
         for (const seg of segments) {
           const match = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
           if (!match) continue;
           const key = match[1].trim().replace(/\s+/g, ' ');
           const valRaw = match[2].replace(/^[=]+/, '').trim();
-          if (!valRaw || valRaw.length > 140) continue;
-          if (/^(http|https|mailto|note|warning)$/i.test(key)) continue;
+          if (!valRaw || valRaw.length > 140 || isForbiddenCellArtifact(valRaw)) continue;
+          if (/^(http|https|mailto|note|warning|image file|dimensions|vision engine)$/i.test(key)) continue;
           const normKey = key.toLowerCase();
           if (seenKeys.has(normKey)) continue;
           if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
@@ -551,9 +718,8 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  if (kvPairs.length > 0) {
+  if (kvPairs.length > 0 && workingTables.length === 0) {
     const kvGroupId = `doc${documentId}_summary_kv`;
-    // Always include source document reference on KV summary row if not already present
     if (!seenKeys.has('source document') && !seenKeys.has('document')) {
       records.push({
         id: nextRecordId(),
@@ -585,7 +751,7 @@ export function extractStructuredRecords(params: {
         unit: kv.unit,
         category: domain,
         page_number: kv.page,
-        confidence: 0.91,
+        confidence: Number((kv.conf ?? 0.91).toFixed(3)),
         validation_status: 'valid',
         validation_note: '',
         is_approved: true,
@@ -598,7 +764,10 @@ export function extractStructuredRecords(params: {
 
   // Fallback if document had plain prose text without tables/KV/signals
   if (records.length === 0) {
-    const firstText = pages.map((p) => p.text).join(' ').trim().slice(0, 260) || 'No machine-readable text found';
+    const firstText =
+      geminiAnalysis?.summary ||
+      pages.map((p) => p.text).join(' ').trim().slice(0, 260) ||
+      'No machine-readable text found';
     const groupId = `doc${documentId}_summary_1`;
     const fallbackPairs: Array<[string, string, number, 'valid' | 'needs_review']> = [
       ['Source Document', filename, 0.99, 'valid'],

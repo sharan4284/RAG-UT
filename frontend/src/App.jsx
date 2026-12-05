@@ -311,7 +311,7 @@ export default function App() {
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
                     {!health
                       ? 'Automatic health retry runs every 6s while the Render backend wakes from idle. You can also connect a custom backend URL below.'
-                      : 'This Vercel site hosts the UI. Paste your deployed Render / FastAPI backend URL below so uploads, RAG search, and Excel exports run for everyone.'}
+                      : 'This Vercel site hosts the UI. Paste your deployed Render backend URL below so uploads, RAG search, and Excel exports run for everyone.'}
                   </div>
                 </div>
                 <a

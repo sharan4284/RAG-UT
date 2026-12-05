@@ -623,6 +623,7 @@ test('Real-time pipeline: Multiple PDFs + Railway Signal Image -> Automatic Micr
   const cfg = store.getOrCreateSettings('sess_live');
   cfg.auto_sync_online = true;
   cfg.auto_sync_desktop = false; // Prove sync works purely through Microsoft Graph API (no local .xlsx substitute!)
+  cfg.separate_worksheet_per_doc = false; // Explicit Mode 1 same-sheet append & duplicate prevention test
   store.saveNow();
 
   const worker = new BackgroundJobWorker({ store, graphClient: client, maxConcurrency: 1 });

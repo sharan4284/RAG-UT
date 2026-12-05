@@ -108,7 +108,7 @@ export default function ExtractionResultsPage() {
         {
           documentId: Number(selectedId),
           recordIds: [rec.id],
-          worksheetName: dash?.worksheet_name || 'Extracted_Data',
+          worksheetName: docDetail?.destination_worksheet || dash?.worksheet_name || 'Extracted_Data',
         },
         false
       ).catch(() => null);
@@ -164,7 +164,7 @@ export default function ExtractionResultsPage() {
       const res = await updateExcelWorkbook({
         document_id: Number(selectedId),
         file_path: latestDash.workbook_path,
-        worksheet_name: latestDash.worksheet_name,
+        worksheet_name: docDetail?.destination_worksheet || latestDash.worksheet_name,
         column_mapping: customMapping,
         force_incompatible_columns: true,
       });
@@ -214,10 +214,11 @@ export default function ExtractionResultsPage() {
         setBanner({ type: 'warning', text: 'Connect an Excel workbook or authorize a local Excel file under Excel Connection.' });
         return;
       }
+      const targetSheet = docDetail?.destination_worksheet || effectiveDash.worksheet_name;
       const res = await updateExcelWorkbook({
         document_id: Number(selectedId),
         file_path: effectiveDash.workbook_path,
-        worksheet_name: effectiveDash.worksheet_name,
+        worksheet_name: targetSheet,
         column_mapping: customMapping,
         force_incompatible_columns: forceCompat,
       });
@@ -225,7 +226,7 @@ export default function ExtractionResultsPage() {
         {
           documentId: Number(selectedId),
           recordIds: selectedRecordIds.length ? selectedRecordIds : null,
-          worksheetName: res.worksheet_name || effectiveDash.worksheet_name || 'Extracted_Data',
+          worksheetName: res.worksheet_name || targetSheet || 'Extracted_Data',
         },
         false
       ).catch(() => null);

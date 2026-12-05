@@ -42,7 +42,7 @@ export default function ExcelConnectionPage() {
   const [connectPath, setConnectPath] = useState('');
   const [connectSheet, setConnectSheet] = useState('');
   const [operatingMode, setOperatingMode] = useState('auto');
-  const [separateTabPerDoc, setSeparateTabPerDoc] = useState(false);
+  const [separateTabPerDoc, setSeparateTabPerDoc] = useState(true);
   const [duplicateHandling, setDuplicateHandling] = useState('update_existing');
   const [createMissingCols, setCreateMissingCols] = useState(true);
 

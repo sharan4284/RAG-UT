@@ -1,5 +1,8 @@
 {
   "name": "RAG UT — Document, Railway Signal & Excel Automation",
   "description": "Local-only RAG document intelligence, railway signal computer vision recognition, persistent job queue, and Microsoft Excel / Graph API workbook automation.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

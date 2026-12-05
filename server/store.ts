@@ -86,6 +86,10 @@ export interface RailwaySignalRecord {
   signal_head_number: number;
   signal_id: string;
   signal_type: string;
+  signal_aspect?: string;
+  signal_status?: string;
+  indicators?: string;
+  annotations?: string;
   visible_light_color: string;
   illumination_status: 'ILLUMINATED' | 'UNLIT' | 'PARTIAL_GLARE' | 'UNKNOWN';
   light_position: string;
@@ -575,7 +579,7 @@ export class PersistentStore {
         default_workbook_path: '',
         default_workbook_name: '',
         default_worksheet_name: 'Extracted_Data',
-        separate_worksheet_per_doc: false,
+        separate_worksheet_per_doc: true,
         duplicate_handling: 'update_existing',
         create_missing_columns: true,
         auto_sync_desktop: true,

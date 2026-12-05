@@ -225,7 +225,7 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         const msg = formatApiError(err);
         if (/already been used|AADSTS70000/i.test(msg)) {
           try {
-            const fresh = await requestExcelOnlineDeviceCode(deviceFlow.tenant_used || 'consumers');
+            const fresh = await startExcelOnlineDeviceCode(deviceFlow.tenant_used || 'consumers');
             if (active && fresh?.user_code) {
               setDeviceFlow(fresh);
               return;

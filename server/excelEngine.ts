@@ -101,6 +101,241 @@ export function suggestDynamicColumnMapping(
   return mapping;
 }
 
+const FORBIDDEN_CELL_RX = /^(?:https?:\/\/\S+|file:\/\/\S+|\/(?:tmp|app|var|home|outputs|uploads)\/\S+|[A-Za-z]:\\(?:Users|Windows|Temp|app)\\\S+)$/i;
+
+function scrubForbiddenCellText(val: unknown): string {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  if (FORBIDDEN_CELL_RX.test(s)) return '';
+  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+    try {
+      JSON.parse(s);
+      return '';
+    } catch {
+      // not JSON
+    }
+  }
+  return s;
+}
+
+export function buildUniqueWorksheetName(params: {
+  existingSheets: string[];
+  domain?: string;
+  filename?: string;
+  preferredName?: string | null;
+}): string {
+  const cleanExcelSheet = (s: string) =>
+    String(s || 'Upload')
+      .replace(/[\[\]*?:/\\]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 31) || 'Upload';
+
+  const existingLower = new Set(params.existingSheets.map((s) => s.trim().toLowerCase()));
+
+  if (params.preferredName && params.preferredName.trim()) {
+    const basePref = cleanExcelSheet(params.preferredName.trim());
+    if (!existingLower.has(basePref.toLowerCase())) return basePref;
+    for (let i = 2; i < 1000; i++) {
+      const suffix = `_${String(i).padStart(3, '0')}`;
+      const cand = `${basePref.slice(0, 31 - suffix.length)}${suffix}`;
+      if (!existingLower.has(cand.toLowerCase())) return cand;
+    }
+  }
+
+  let prefix = 'Upload';
+  const dom = String(params.domain || '').toLowerCase();
+  if (dom.includes('railway')) prefix = 'Railway_Signals';
+  else if (dom.includes('cost_sheet')) prefix = 'Cost_Sheet';
+  else if (dom.includes('invoice')) prefix = 'Invoice';
+  else if (dom.includes('banking')) prefix = 'Statement';
+  else if (dom.includes('engineering')) prefix = 'Engineering';
+
+  for (let i = 1; i < 10000; i++) {
+    const suffix = `_${String(i).padStart(3, '0')}`;
+    const cand = `${prefix.slice(0, 31 - suffix.length)}${suffix}`;
+    if (!existingLower.has(cand.toLowerCase())) return cand;
+  }
+  return cleanExcelSheet(`Upload_${Date.now()}`);
+}
+
+function parseTypedExcelValue(
+  headerName: string,
+  rawStr: string
+): { value: ExcelJS.CellValue; numFmt?: string; isNumeric: boolean } {
+  const s = scrubForbiddenCellText(rawStr);
+  if (!s) return { value: '', isNumeric: false };
+  const h = headerName.trim().toLowerCase();
+  const isTextIdHeader = /\b(id|code|no|number|phone|signal|date|ref|gst|pan|ifsc|confidence)\b/.test(h) && !/\b(item\s*no|qty|quantity|amount|rate|price|total|tax|subtotal|cost)\b/.test(h);
+  if (isTextIdHeader) {
+    return { value: s, isNumeric: false };
+  }
+
+  // Currency formatted numbers e.g. $1,250.50 or ₹2500
+  const currMatch = /^([$€£₹])\s*(-?\d[\d,]*(?:\.\d+)?)$/.exec(s);
+  if (currMatch) {
+    const sym = currMatch[1];
+    const num = Number(currMatch[2].replace(/,/g, ''));
+    if (Number.isFinite(num)) {
+      const hasDec = currMatch[2].includes('.');
+      return {
+        value: num,
+        numFmt: `${sym}#,##0${hasDec ? '.00' : ''}`,
+        isNumeric: true,
+      };
+    }
+  }
+
+  // Pure numeric values in numeric/cost/qty columns or clear decimals
+  const isNumericHeader = /\b(qty|quantity|rate|amount|price|total|subtotal|cost|tax|discount|value|balance|debit|credit|item\s*no)\b/.test(h);
+  if (isNumericHeader && /^-?\d[\d,]*(?:\.\d+)?$/.test(s)) {
+    const num = Number(s.replace(/,/g, ''));
+    if (Number.isFinite(num)) {
+      const hasDec = s.includes('.');
+      return {
+        value: num,
+        numFmt: hasDec ? '#,##0.00' : '#,##0',
+        isNumeric: true,
+      };
+    }
+  }
+
+  // ISO dates YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const d = new Date(`${s}T00:00:00Z`);
+    if (!Number.isNaN(d.getTime())) {
+      return { value: d, numFmt: 'yyyy-mm-dd', isNumeric: false };
+    }
+  }
+
+  return { value: s, isNumeric: false };
+}
+
+function applyProfessionalSheetStyling(
+  ws: ExcelJS.Worksheet,
+  headers: string[],
+  options: { addCostSummaryRow?: boolean } = {}
+): void {
+  if (headers.length === 0) return;
+
+  // Style header row (Row 1)
+  const hr = ws.getRow(1);
+  hr.height = 24;
+  for (let c = 1; c <= headers.length; c++) {
+    const cell = hr.getCell(c);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF1E3A8A' },
+    };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FF1E3A8A' } },
+      left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+      right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    };
+  }
+
+  // Optionally append =SUM(...) totals row for new cost sheets without an existing Grand/Total footer
+  if (options.addCostSummaryRow && ws.rowCount >= 2) {
+    const amtCols: number[] = [];
+    headers.forEach((h, i) => {
+      if (/\b(amount|total|line\s*total|subtotal)\b/i.test(h) && !/\btax\s*%/i.test(h)) {
+        amtCols.push(i + 1);
+      }
+    });
+    const lastRowText = cellToString(ws.getRow(ws.rowCount).getCell(1)) + ' ' + cellToString(ws.getRow(ws.rowCount).getCell(2));
+    const alreadyHasTotalFooter = /\b(total|grand total|subtotal)\b/i.test(lastRowText);
+    if (amtCols.length > 0 && !alreadyHasTotalFooter) {
+      const dataEndRow = ws.rowCount;
+      const sumRowNum = dataEndRow + 1;
+      const sumRow = ws.getRow(sumRowNum);
+      const labelCol = headers.findIndex((h) => /\b(description|item|name|particulars)\b/i.test(h));
+      sumRow.getCell(labelCol >= 0 ? labelCol + 1 : 1).value = 'TOTAL';
+      for (const colNum of amtCols) {
+        const colLetter = colIndexToLetterStatic(colNum);
+        const targetCell = sumRow.getCell(colNum);
+        targetCell.value = { formula: `SUM(${colLetter}2:${colLetter}${dataEndRow})` };
+        targetCell.numFmt = '#,##0.00';
+      }
+      for (let c = 1; c <= headers.length; c++) {
+        const sc = sumRow.getCell(c);
+        sc.font = { bold: true, color: { argb: 'FF0F172A' } };
+        sc.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        sc.border = {
+          top: { style: 'thin', color: { argb: 'FF0F172A' } },
+          bottom: { style: 'double', color: { argb: 'FF0F172A' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      }
+      sumRow.commit();
+    }
+  }
+
+  // Style data rows + auto-calculate column widths
+  const widths = headers.map((h) => Math.max(12, h.length + 4));
+  const scanRows = Math.min(ws.rowCount, 500);
+  for (let r = 2; r <= scanRows; r++) {
+    const row = ws.getRow(r);
+    for (let c = 1; c <= headers.length; c++) {
+      const cell = row.getCell(c);
+      const txt = cellToString(cell);
+      widths[c - 1] = Math.min(48, Math.max(widths[c - 1], txt.length + 4));
+      if (!cell.border) {
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      }
+      if (!cell.alignment) {
+        const isNum = typeof cell.value === 'number' || (cell.value && typeof cell.value === 'object' && 'formula' in cell.value);
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: isNum ? 'right' : 'left',
+          wrapText: txt.length > 40,
+        };
+      }
+    }
+  }
+
+  for (let c = 1; c <= headers.length; c++) {
+    ws.getColumn(c).width = widths[c - 1];
+  }
+
+  // Freeze Row 1 and add AutoFilter
+  ws.views = [{ state: 'frozen', ySplit: 1 }];
+  ws.autoFilter = {
+    from: { row: 1, column: 1 },
+    to: { row: 1, column: headers.length },
+  };
+}
+
+function colIndexToLetterStatic(colIndex: number): string {
+  let col = colIndex;
+  let letter = '';
+  while (col > 0) {
+    const rem = (col - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    col = Math.floor((col - 1) / 26);
+  }
+  return letter || 'A';
+}
+
+function normalizeVerificationString(s: string): string {
+  const cleaned = String(s ?? '').trim();
+  const numOnly = cleaned.replace(/[$€£₹,\s]/g, '');
+  if (/^-?\d+(?:\.\d+)?$/.test(numOnly)) {
+    const n = Number(numOnly);
+    if (Number.isFinite(n)) return String(n);
+  }
+  return cleaned;
+}
+
 export function recordsToWideRows(records: ExtractedDataRecord[]): {
   headers: string[];
   rows: Array<Record<string, string>>;
@@ -118,11 +353,12 @@ export function recordsToWideRows(records: ExtractedDataRecord[]): {
       groups.set(gid, rowObj);
     }
     const colName = rec.field_name.trim() || 'Field';
+    const rawCombined = rec.unit ? `${rec.value} ${rec.unit}`.trim() : rec.value;
+    const formattedVal = scrubForbiddenCellText(rawCombined);
     if (!headerSet.has(colName)) {
       headerSet.add(colName);
       headerOrder.push(colName);
     }
-    const formattedVal = rec.unit ? `${rec.value} ${rec.unit}`.trim() : rec.value;
     rowObj[colName] = formattedVal;
   }
 
@@ -137,6 +373,7 @@ function cellToString(cell: ExcelJS.Cell): string {
   if (val === null || val === undefined) return '';
   if (typeof val === 'object') {
     if ('result' in val && (val as any).result !== undefined) return String((val as any).result ?? '');
+    if ('formula' in val && (val as any).formula) return String((val as any).formula ?? '');
     if ('richText' in val && Array.isArray((val as any).richText)) {
       return (val as any).richText.map((r: any) => r.text || '').join('');
     }
@@ -479,7 +716,9 @@ export async function writeRowsToWorkbook(params: {
           const cell = targetRow.getCell(idx + 1);
           // Never overwrite existing formulas
           if (cell.value && typeof cell.value === 'object' && 'formula' in cell.value) return;
-          cell.value = v;
+          const typed = parseTypedExcelValue(effectiveHeaders[idx] || '', v);
+          cell.value = typed.value;
+          if (typed.numFmt) cell.numFmt = typed.numFmt;
         });
         targetRow.commit();
         existingFingerprints.add(fp);
@@ -492,7 +731,10 @@ export async function writeRowsToWorkbook(params: {
       highestNonEmptyRow = nextRowNum;
       const addedRow = ws.getRow(nextRowNum);
       mappedVals.forEach((v, idx) => {
-        addedRow.getCell(idx + 1).value = v;
+        const cell = addedRow.getCell(idx + 1);
+        const typed = parseTypedExcelValue(effectiveHeaders[idx] || '', v);
+        cell.value = typed.value;
+        if (typed.numFmt) cell.numFmt = typed.numFmt;
       });
       addedRow.commit();
       existingFingerprints.add(fp);
@@ -500,6 +742,13 @@ export async function writeRowsToWorkbook(params: {
       rowsAdded += 1;
       writtenCheckTargets.push({ rowNum: nextRowNum, expected: mappedVals });
     }
+
+    const isCostSheet =
+      effectiveHeaders.some((h) => /\b(qty|quantity|rate|unit price)\b/i.test(h)) &&
+      effectiveHeaders.some((h) => /\b(amount|total|price)\b/i.test(h));
+    applyProfessionalSheetStyling(ws, effectiveHeaders, {
+      addCostSummaryRow: existingHeaders.length === 0 && isCostSheet,
+    });
 
     // Atomic file write so workbook is never corrupted mid-save
     const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
@@ -518,8 +767,8 @@ export async function writeRowsToWorkbook(params: {
         const r = verifyWs.getRow(target.rowNum);
         for (let c = 0; c < target.expected.length; c++) {
           checkedCells += 1;
-          const actual = cellToString(r.getCell(c + 1)).trim();
-          const exp = String(target.expected[c] ?? '').trim();
+          const actual = normalizeVerificationString(cellToString(r.getCell(c + 1)));
+          const exp = normalizeVerificationString(String(target.expected[c] ?? ''));
           if (actual === exp) verifiedCells += 1;
         }
       }
@@ -586,14 +835,151 @@ export async function buildXlsxBufferFromRecords(
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet(sheetName.slice(0, 31) || 'Extracted_Data');
   if (headers.length > 0) {
-    const hRow = ws.addRow(headers);
-    hRow.font = { bold: true };
+    ws.addRow(headers);
     for (const r of rows) {
-      ws.addRow(headers.map((h) => r[h] ?? ''));
+      const added = ws.addRow(
+        headers.map((h) => parseTypedExcelValue(h, r[h] ?? '').value)
+      );
+      headers.forEach((h, idx) => {
+        const typed = parseTypedExcelValue(h, r[h] ?? '');
+        if (typed.numFmt) added.getCell(idx + 1).numFmt = typed.numFmt;
+      });
     }
+    const isCostSheet =
+      headers.some((h) => /\b(qty|quantity|rate|unit price)\b/i.test(h)) &&
+      headers.some((h) => /\b(amount|total|price)\b/i.test(h));
+    applyProfessionalSheetStyling(ws, headers, { addCostSummaryRow: isCostSheet });
   }
   const arr = await wb.xlsx.writeBuffer();
   return Buffer.from(arr);
+}
+
+export async function syncAppRecordsFromWorkbook(params: {
+  workbookBufferOrPath: Buffer | string;
+  worksheetName?: string | null;
+  store: PersistentStore;
+  sessionId: string;
+}): Promise<{
+  rows_scanned: number;
+  records_updated_in_app: number;
+  conflicts_created: number;
+  worksheet_name: string;
+}> {
+  const wb = new ExcelJS.Workbook();
+  if (typeof params.workbookBufferOrPath === 'string') {
+    await wb.xlsx.readFile(params.workbookBufferOrPath);
+  } else {
+    await wb.xlsx.load(params.workbookBufferOrPath as any);
+  }
+
+  const ws =
+    (params.worksheetName ? wb.getWorksheet(params.worksheetName) : undefined) ||
+    wb.worksheets[0];
+  if (!ws || ws.rowCount < 2) {
+    return {
+      rows_scanned: 0,
+      records_updated_in_app: 0,
+      conflicts_created: 0,
+      worksheet_name: params.worksheetName || ws?.name || '',
+    };
+  }
+
+  const headerRow = ws.getRow(1);
+  const headers: string[] = [];
+  const colCount = Math.max(headerRow.cellCount, ws.columnCount || 0);
+  for (let c = 1; c <= colCount; c++) {
+    const h = cellToString(headerRow.getCell(c)).trim();
+    if (h) headers.push(h);
+  }
+  if (headers.length === 0) {
+    return { rows_scanned: 0, records_updated_in_app: 0, conflicts_created: 0, worksheet_name: ws.name };
+  }
+
+  const pkIdx = pickPrimaryKeyIndex(headers);
+  const sessionDocs = params.store.state.documents.filter((d) => d.session_id === params.sessionId);
+  const sessionRecords = params.store.state.records.filter((r) => r.session_id === params.sessionId);
+
+  // Group app records by row_group_id
+  const groups = new Map<string, ExtractedDataRecord[]>();
+  for (const r of sessionRecords) {
+    const list = groups.get(r.row_group_id) || [];
+    list.push(r);
+    groups.set(r.row_group_id, list);
+  }
+
+  let rowsScanned = 0;
+  let recordsUpdated = 0;
+  let conflictsCreated = 0;
+  const nowIso = new Date().toISOString();
+
+  for (let r = 2; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    const vals = headers.map((_, idx) => cellToString(row.getCell(idx + 1)).trim());
+    if (!vals.some(Boolean)) continue;
+    if (/^(total|grand total)$/i.test(vals[0] || '') || /^(total|grand total)$/i.test(vals[1] || '')) continue;
+    rowsScanned += 1;
+
+    const pkHeader = headers[pkIdx];
+    const pkVal = (vals[pkIdx] || '').trim().toLowerCase();
+    if (!pkVal) continue;
+
+    // Find matching row_group in app records by PK header+value
+    let matchedGroup: ExtractedDataRecord[] | undefined;
+    for (const grp of groups.values()) {
+      const pkRec = grp.find((rec) => headerSimilarity(rec.field_name, pkHeader) >= 0.78);
+      if (pkRec && pkRec.value.trim().toLowerCase() === pkVal) {
+        matchedGroup = grp;
+        break;
+      }
+    }
+    if (!matchedGroup) continue;
+
+    const targetDoc = sessionDocs.find((d) => d.id === matchedGroup![0].document_id);
+    for (let c = 0; c < headers.length; c++) {
+      const hdr = headers[c];
+      const excelVal = vals[c];
+      const rec = matchedGroup.find((x) => headerSimilarity(x.field_name, hdr) >= 0.78);
+      if (!rec) continue;
+      if (normalizeVerificationString(rec.value) !== normalizeVerificationString(excelVal)) {
+        // Record bidirectional sync update + conflict if app value changed after last sync
+        const alreadyOpen = params.store.state.conflicts.find(
+          (cf) =>
+            cf.session_id === params.sessionId &&
+            cf.record_id === rec.id &&
+            cf.status === 'open'
+        );
+        if (!alreadyOpen && targetDoc?.sync_status === 'synchronized' && rec.validation_status === 'approved') {
+          params.store.state.conflicts.unshift({
+            id: params.store.nextId('conflict'),
+            session_id: params.sessionId,
+            document_id: rec.document_id,
+            record_id: rec.id,
+            field_name: rec.field_name,
+            app_value: rec.value,
+            excel_value: excelVal,
+            status: 'open',
+            created_at: nowIso,
+          });
+          conflictsCreated += 1;
+        } else {
+          rec.value = excelVal;
+          rec.updated_at = nowIso;
+          recordsUpdated += 1;
+        }
+      }
+    }
+  }
+
+  if (recordsUpdated > 0 || conflictsCreated > 0) {
+    params.store.saveNow();
+  }
+
+  return {
+    rows_scanned: rowsScanned,
+    records_updated_in_app: recordsUpdated,
+    conflicts_created: conflictsCreated,
+    worksheet_name: ws.name,
+  };
 }
 
 export function buildCsvFromHeadersAndRows(headers: string[], rows: string[][]): string {
@@ -2382,17 +2768,15 @@ export class MicrosoftGraphExcelClient {
       scopes: cfg.scopes,
       redirect_uri: redirectUri,
       supported_redirect_uris: [
+        ...(process.env.PUBLIC_API_URL
+          ? [{ environment: 'Configured Public API URL', redirect_uri: `${process.env.PUBLIC_API_URL.replace(/\/$/, '')}/api/excel/online/callback` }]
+          : []),
+        ...(process.env.RENDER_EXTERNAL_URL
+          ? [{ environment: 'Render Production Backend', redirect_uri: `${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/api/excel/online/callback` }]
+          : []),
         {
-          environment: 'AI Studio Dev Runtime',
-          redirect_uri: 'https://ais-dev-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app/api/excel/online/callback',
-        },
-        {
-          environment: 'AI Studio Shared App URL',
-          redirect_uri: 'https://ais-pre-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app/api/excel/online/callback',
-        },
-        {
-          environment: 'Render Production Backend',
-          redirect_uri: 'https://excelflow-backend.onrender.com/api/excel/online/callback',
+          environment: 'Active Runtime Redirect URI',
+          redirect_uri: redirectUri,
         },
         {
           environment: 'Local Development',
@@ -2801,6 +3185,64 @@ export class MicrosoftGraphExcelClient {
         }
         verificationQueue.push({ rangeAddr, expected: chunk });
         nextWriteRow = endRow + 1;
+      }
+
+      // Apply professional formatting (TableStyleMedium2 for Graph Tables or bold navy header fill + freezePanes + autofit) best-effort via Graph
+      if (headers.length > 0 && headerNeedsWrite) {
+        if (activeTableId) {
+          await this.authorizedGraphFetch(
+            sessionId,
+            `${tableApiBase}/workbook/tables/${encodeURIComponent(activeTableId)}`,
+            {
+              method: 'PATCH',
+              headers: sessionHeaders,
+              body: JSON.stringify({
+                style: 'TableStyleMedium2',
+                showHeaders: true,
+                showBandedRows: true,
+                showFilterButton: true,
+              }),
+            }
+          ).catch(() => null);
+        } else {
+          const hdrRangeAddr = `A${headerRowNum}:${endColLetter}${headerRowNum}`;
+          await this.authorizedGraphFetch(
+            sessionId,
+            `${base}/workbook/worksheets('${sheetEnc}')/range(address='${hdrRangeAddr}')/format/fill`,
+            {
+              method: 'PATCH',
+              headers: sessionHeaders,
+              body: JSON.stringify({ color: '#1E3A8A' }),
+            }
+          ).catch(() => null);
+          await this.authorizedGraphFetch(
+            sessionId,
+            `${base}/workbook/worksheets('${sheetEnc}')/range(address='${hdrRangeAddr}')/format/font`,
+            {
+              method: 'PATCH',
+              headers: sessionHeaders,
+              body: JSON.stringify({ bold: true, color: '#FFFFFF' }),
+            }
+          ).catch(() => null);
+        }
+        await this.authorizedGraphFetch(
+          sessionId,
+          `${base}/workbook/worksheets('${sheetEnc}')/freezePanes/freeze`,
+          {
+            method: 'POST',
+            headers: sessionHeaders,
+            body: JSON.stringify({ location: `A${headerRowNum + 1}` }),
+          }
+        ).catch(() => null);
+        await this.authorizedGraphFetch(
+          sessionId,
+          `${base}/workbook/worksheets('${sheetEnc}')/range(address='A1:${endColLetter}${Math.max(headerRowNum + 1, nextWriteRow - 1)}')/format/autofitColumns`,
+          {
+            method: 'POST',
+            headers: sessionHeaders,
+            body: '{}',
+          }
+        ).catch(() => null);
       }
 
       const summaryRange =

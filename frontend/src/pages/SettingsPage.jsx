@@ -10,7 +10,7 @@ export default function SettingsPage() {
     operating_mode: 'auto',
     default_workbook_path: '',
     default_worksheet_name: 'Extracted_Data',
-    separate_worksheet_per_doc: false,
+    separate_worksheet_per_doc: true,
     duplicate_handling: 'update_existing',
     create_missing_columns: true,
     auto_sync_desktop: true,
@@ -255,7 +255,7 @@ export default function SettingsPage() {
       <div className="card" style={{ maxWidth: 820, marginTop: 18 }}>
         <h3 className="card-title" style={{ marginBottom: 6 }}>Cloud Backend Endpoint (Hosted UI)</h3>
         <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
-          Leave blank when running locally (Vite proxies <code>/api</code> automatically). On a hosted Vercel URL, paste your deployed FastAPI backend URL (e.g. from Render) to connect immediately.
+          Leave blank when running locally (Vite proxies <code>/api</code> automatically). On a hosted Vercel URL, paste your deployed Node.js backend URL (e.g. from Render) to connect immediately.
         </p>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <input
