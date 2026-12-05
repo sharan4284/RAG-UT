@@ -235,6 +235,43 @@ export default function UploadExtractPage() {
     }
   };
 
+  useEffect(() => {
+    const onPaste = (e) => {
+      const target = e.target;
+      const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      const filesFromClipboard = [];
+      const toUniqueFile = (blob) => {
+        const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        if (blob.name && blob.name !== 'image.png' && blob.name !== 'image.jpg') return blob;
+        return new File([blob], `pasted_image_${Date.now()}_${filesFromClipboard.length + 1}.${ext}`, {
+          type: blob.type || 'image/png',
+        });
+      };
+      if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
+        for (const f of e.clipboardData.files) {
+          filesFromClipboard.push(toUniqueFile(f));
+        }
+      } else if (items) {
+        for (const item of items) {
+          if (item.kind === 'file') {
+            const blob = item.getAsFile();
+            if (blob) filesFromClipboard.push(toUniqueFile(blob));
+          }
+        }
+      }
+      if (filesFromClipboard.length > 0) {
+        e.preventDefault();
+        handleFilesSelected(filesFromClipboard);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
   const handleExtractAndUpdateExcel = async () => {
     if (queuedFiles.length === 0) return;
     try {
@@ -392,7 +429,7 @@ export default function UploadExtractPage() {
             onChange={(e) => handleFilesSelected(e.target.files)}
           />
           <UploadCloud size={36} color="var(--primary)" style={{ marginBottom: 10 }} />
-          <div style={{ fontSize: '1rem', fontWeight: 600 }}>Drag &amp; drop documents or images here</div>
+          <div style={{ fontSize: '1rem', fontWeight: 600 }}>Drag &amp; drop, browse, or paste (Ctrl+V) documents or images here</div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 4, marginBottom: 14 }}>
             Supports PDF (digital &amp; scanned), DOCX, DOC, XLSX, XLS, CSV, TXT, JPG, PNG, and TIFF
           </p>

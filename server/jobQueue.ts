@@ -24,6 +24,8 @@ import {
   recordsToWideRows,
   writeRowsToWorkbook,
 } from './excelEngine.ts';
+import { searchApprovedReferenceDatasets } from './datasetEngine.ts';
+import { matchApprovedSkillsForDomain } from './skillsEngine.ts';
 
 export const CANONICAL_PROCESSING_STAGES = [
   'UPLOADED',
@@ -472,6 +474,20 @@ export class BackgroundJobWorker {
         topK: 4,
         scopeKey: `doc_${doc.id}`,
       });
+      const refCategory =
+        doc.domain === 'railway_signalling'
+          ? 'railway_signal'
+          : doc.domain === 'cost_sheet'
+            ? 'cost_dataset'
+            : undefined;
+      const referenceHits = searchApprovedReferenceDatasets({
+        store: this.store,
+        sessionId: doc.session_id,
+        query: seedQuery,
+        category: refCategory,
+        topK: 4,
+      });
+
       this.store.state.ragLogs.unshift({
         id: this.store.nextId('ragLog'),
         document_id: doc.id,
@@ -479,11 +495,17 @@ export class BackgroundJobWorker {
         query_text: seedQuery,
         retrieval_strategy: retrievalRes.retrieval_strategy,
         analysis_provider: retrievalRes.analysis_provider,
-        retrieved_count: retrievalRes.retrieved_count,
-        context_summary: retrievalRes.grounded_answer.slice(0, 260),
+        retrieved_count: retrievalRes.retrieved_count + referenceHits.length,
+        context_summary: `${retrievalRes.grounded_answer.slice(0, 220)}${referenceHits.length > 0 ? ` | Approved dataset refs: ${referenceHits.map((r) => r.dataset_name).join(', ')}` : ''}`,
         created_at: new Date().toISOString(),
       });
-      this.recordStage(job, 'retrieval', 'completed', `Hybrid BM25+Cosine RRF retrieved ${retrievalRes.retrieved_count} grounding chunk(s) in ${retrievalRes.latency_ms}ms.`, 78);
+      this.recordStage(
+        job,
+        'retrieval',
+        'completed',
+        `Hybrid BM25+Cosine RRF retrieved ${retrievalRes.retrieved_count} doc chunk(s) + ${referenceHits.length} approved reference chunk(s) in ${retrievalRes.latency_ms}ms.`,
+        78
+      );
 
       // Structured extraction & validation
       const extracted = extractStructuredRecords({
@@ -495,6 +517,7 @@ export class BackgroundJobWorker {
         tables: storedTables,
         signals: storedSignals,
         targetFields: job.options.target_fields,
+        referenceHits,
         nextRecordId: () => this.store.nextId('record'),
       });
       this.store.state.records.push(...extracted);
@@ -520,8 +543,29 @@ export class BackgroundJobWorker {
         doc.sync_status = 'awaiting_review';
         this.recordStage(job, 'excel_mapping', 'completed', 'Review mode active — awaiting user approval before Excel sync.', 95, 'awaiting_review');
       } else {
-        const { headers: sourceHeaders, rows: wideRows } = recordsToWideRows(extracted);
-        this.recordStage(job, 'excel_mapping', 'completed', `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s).`, 90);
+        const { headers: rawHeaders, rows: wideRows } = recordsToWideRows(extracted);
+        const approvedSkills = matchApprovedSkillsForDomain(this.store, doc.session_id, doc.domain);
+        let sourceHeaders = rawHeaders;
+        if (approvedSkills.length > 0) {
+          const preferredOrder = approvedSkills[0].columns.map((c) => c.header.toLowerCase());
+          sourceHeaders = [...rawHeaders].sort((a, b) => {
+            const ia = preferredOrder.indexOf(a.toLowerCase());
+            const ib = preferredOrder.indexOf(b.toLowerCase());
+            if (ia >= 0 && ib >= 0) return ia - ib;
+            if (ia >= 0) return -1;
+            if (ib >= 0) return 1;
+            return 0;
+          });
+        }
+        this.recordStage(
+          job,
+          'excel_mapping',
+          'completed',
+          approvedSkills.length > 0
+            ? `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s) using approved Excel skill "${approvedSkills[0].name}" (v${approvedSkills[0].version}).`
+            : `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s).`,
+          90
+        );
 
         let anySynced = false;
         const onlineConn = this.store.state.onlineConnections[doc.session_id];

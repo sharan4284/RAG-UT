@@ -41,6 +41,7 @@ export default function ExtractionResultsPage() {
   const [banner, setBanner] = useState(null);
   const [recordSearch, setRecordSearch] = useState('');
   const [recordStatusFilter, setRecordStatusFilter] = useState('all');
+  const [provenanceFilter, setProvenanceFilter] = useState('all');
   const [selectedRecordIds, setSelectedRecordIds] = useState([]);
 
   const loadAll = async (docId) => {
@@ -252,13 +253,15 @@ export default function ExtractionResultsPage() {
     const q = recordSearch.trim().toLowerCase();
     return records.filter((r) => {
       if (recordStatusFilter !== 'all' && r.validation_status !== recordStatusFilter) return false;
+      const origin = r.source_origin || 'document_extracted';
+      if (provenanceFilter !== 'all' && origin !== provenanceFilter) return false;
       if (q) {
-        const hay = `${r.field_name || ''} ${r.value || ''} ${r.category || ''}`.toLowerCase();
+        const hay = `${r.field_name || ''} ${r.value || ''} ${r.category || ''} ${origin}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [records, recordSearch, recordStatusFilter]);
+  }, [records, recordSearch, recordStatusFilter, provenanceFilter]);
 
   const toggleRecordSelection = (recId) => {
     setSelectedRecordIds((prev) => (prev.includes(recId) ? prev.filter((id) => id !== recId) : [...prev, recId]));
@@ -420,6 +423,13 @@ export default function ExtractionResultsPage() {
                     <option value="needs_review">Needs Review</option>
                     <option value="rejected">Rejected</option>
                   </select>
+                  <select className="input" style={{ width: 'auto' }} value={provenanceFilter} onChange={(e) => setProvenanceFilter(e.target.value)}>
+                    <option value="all">All Origins</option>
+                    <option value="document_extracted">Document Extracted</option>
+                    <option value="reference_retrieved">Reference Retrieved</option>
+                    <option value="ai_inferred">AI Inferred</option>
+                    <option value="uncertain">Uncertain</option>
+                  </select>
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -439,7 +449,7 @@ export default function ExtractionResultsPage() {
                         <th style={{ width: 34 }}></th>
                         <th>Field / Label</th>
                         <th>Value</th>
-                        <th>Page Ref</th>
+                        <th>Origin & Ref</th>
                         <th>Confidence</th>
                         <th>Validation</th>
                         <th style={{ textAlign: 'right' }}>Actions</th>
@@ -448,6 +458,15 @@ export default function ExtractionResultsPage() {
                     <tbody>
                       {filteredRecords.map((r) => {
                         const ed = editing[r.id];
+                        const origin = r.source_origin || 'document_extracted';
+                        const originLabel =
+                          origin === 'reference_retrieved'
+                            ? 'Ref Dataset'
+                            : origin === 'ai_inferred'
+                              ? 'AI Inferred'
+                              : origin === 'uncertain'
+                                ? 'Uncertain'
+                                : 'Doc Extracted';
                         return (
                           <tr key={r.id}>
                             <td>
@@ -473,8 +492,10 @@ export default function ExtractionResultsPage() {
                                 </span>
                               )}
                             </td>
-                            <td>Page {r.page_number || 1}</td>
-                            <td>{Math.round((r.confidence || 0) * 100)}%</td>
+                            <td style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                              {originLabel} · Page {r.page_number || 1}
+                            </td>
+                            <td style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.78rem' }}>{Math.round((r.confidence || 0) * 100)}%</td>
                             <td>
                               <span className={`badge badge-${r.validation_status}`}>{r.validation_status.replace(/_/g, ' ')}</span>
                               {r.validation_note && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{r.validation_note}</div>}

@@ -17,6 +17,8 @@ import {
   ExternalLink,
   ShieldAlert,
   RotateCcw,
+  Database,
+  BookOpen,
 } from 'lucide-react';
 
 import { getBasicHealth, getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
@@ -27,6 +29,8 @@ import UploadExtractPage from './pages/UploadExtractPage';
 import LiveProcessingPage from './pages/LiveProcessingPage';
 import ExtractionResultsPage from './pages/ExtractionResultsPage';
 import RagProcessingPage from './pages/RagProcessingPage';
+import DatasetsPage from './pages/DatasetsPage';
+import SkillsLibraryPage from './pages/SkillsLibraryPage';
 import ExcelPreviewPage from './pages/ExcelPreviewPage';
 import ExcelConnectionPage from './pages/ExcelConnectionPage';
 import DownloadCenterPage from './pages/DownloadCenterPage';
@@ -48,6 +52,8 @@ const NAV_SECTIONS = [
     items: [
       { path: '/extracted-data', label: 'Extracted & Signals', icon: Table2 },
       { path: '/rag', label: 'RAG Search', icon: Cpu },
+      { path: '/datasets', label: 'Dataset Intelligence', icon: Database },
+      { path: '/skills', label: 'Excel Skills Library', icon: BookOpen },
       { path: '/processing', label: 'Live Processing', icon: Activity },
     ],
   },
@@ -348,6 +354,8 @@ export default function App() {
               <Route path="/processing" element={<LiveProcessingPage />} />
               <Route path="/extracted-data" element={<ExtractionResultsPage />} />
               <Route path="/rag" element={<RagProcessingPage />} />
+              <Route path="/datasets" element={<DatasetsPage />} />
+              <Route path="/skills" element={<SkillsLibraryPage />} />
               <Route path="/excel-preview" element={<ExcelPreviewPage />} />
               <Route path="/excel" element={<ExcelConnectionPage />} />
               <Route path="/downloads" element={<DownloadCenterPage />} />

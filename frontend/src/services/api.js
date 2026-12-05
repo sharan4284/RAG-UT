@@ -474,6 +474,52 @@ export const getUnifiedSyncStatus = async (docId = null) =>
 export const triggerUnifiedSync = async (payload) => (await api.post('/sync/trigger', payload)).data;
 export const retryUnifiedSync = async (payload) => (await api.post('/sync/retry', payload)).data;
 
+// ── Dataset Intelligence System ────────────────────────────────────────────
+export const getLocalInferenceStatus = async () => (await api.get('/inference/status')).data;
+export const listDatasets = async (category = 'all', approvalStatus = 'all') =>
+  (await api.get('/datasets', {
+    params: {
+      ...(category && category !== 'all' ? { category } : {}),
+      ...(approvalStatus && approvalStatus !== 'all' ? { approval_status: approvalStatus } : {}),
+    },
+  })).data;
+export const getDatasetDetails = async (datasetId) => (await api.get(`/datasets/${datasetId}`)).data;
+export const uploadReferenceDataset = async (fileObj, { category = 'professional_excel', name = '', autoApprove = false } = {}) => {
+  const fd = new FormData();
+  fd.append('file', fileObj);
+  fd.append('category', category);
+  if (name) fd.append('name', name);
+  fd.append('auto_approve', autoApprove ? 'true' : 'false');
+  return (await api.post('/datasets/upload', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data;
+};
+export const approveDataset = async (datasetId) => (await api.post(`/datasets/${datasetId}/approve`)).data;
+export const rejectDataset = async (datasetId) => (await api.post(`/datasets/${datasetId}/reject`)).data;
+export const reindexDataset = async (datasetId) => (await api.post(`/datasets/${datasetId}/reindex`)).data;
+export const searchDatasets = async (query, category = null, topK = 6) =>
+  (await api.post('/datasets/search', { query, ...(category && category !== 'all' ? { category } : {}), top_k: topK })).data;
+export const deleteDataset = async (datasetId) => (await api.delete(`/datasets/${datasetId}`)).data;
+
+// ── Excel Skills Library & Workflow Learning ───────────────────────────────
+export const listExcelSkills = async (category = 'all') =>
+  (await api.get('/skills', {
+    params: category && category !== 'all' ? { category } : {},
+  })).data;
+export const learnSkillFromWorkbook = async (fileObj, { category = '', autoApprove = false } = {}) => {
+  const fd = new FormData();
+  fd.append('file', fileObj);
+  if (category) fd.append('category', category);
+  fd.append('auto_approve', autoApprove ? 'true' : 'false');
+  return (await api.post('/skills/learn-workbook', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data;
+};
+export const approveExcelSkill = async (skillId) => (await api.post(`/skills/${skillId}/approve`)).data;
+export const rejectExcelSkill = async (skillId) => (await api.post(`/skills/${skillId}/reject`)).data;
+export const updateExcelSkill = async (skillId, payload) => (await api.put(`/skills/${skillId}`, payload)).data;
+export const deleteExcelSkill = async (skillId) => (await api.delete(`/skills/${skillId}`)).data;
+
 function deriveWsBase() {
   if (RAW_WS_URL) return RAW_WS_URL;
   const origin = getEffectiveApiOrigin();

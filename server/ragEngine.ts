@@ -512,9 +512,10 @@ export function extractStructuredRecords(params: {
   tables: ExtractedTableRecord[];
   signals: RailwaySignalRecord[];
   targetFields?: string | null;
+  referenceHits?: Array<{ dataset_id: number; dataset_name: string; title: string; content: string; score: number }>;
   nextRecordId: () => number;
 }): ExtractedDataRecord[] {
-  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, nextRecordId } = params;
+  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, referenceHits = [], nextRecordId } = params;
   const nowIso = new Date().toISOString();
   const records: ExtractedDataRecord[] = [];
   const requestedSet = new Set(
@@ -554,6 +555,12 @@ export function extractStructuredRecords(params: {
       ]);
     }
     for (const [field, val, conf, vStatus, vNote] of pairs) {
+      const origin: ExtractedDataRecord['source_origin'] =
+        vStatus === 'needs_review'
+          ? 'uncertain'
+          : field === 'Signal Status' || field === 'Signal Aspect'
+            ? 'ai_inferred'
+            : 'document_extracted';
       records.push({
         id: nextRecordId(),
         document_id: documentId,
@@ -569,6 +576,8 @@ export function extractStructuredRecords(params: {
         validation_note: vNote,
         is_approved: vStatus === 'valid',
         source_ref: `${filename} · Signal Head #${sig.signal_head_number}`,
+        source_origin: origin,
+        reference_dataset_id: null,
         synced_to_excel: false,
         updated_at: nowIso,
       });
@@ -582,11 +591,14 @@ export function extractStructuredRecords(params: {
     const qtyIdx = isCost ? findHeaderCol(tbl.headers, [/^qty$/i, /\bquantity\b/i]) : -1;
     const rateIdx = isCost ? findHeaderCol(tbl.headers, [/\brate\b/i, /\bunit\s*(price|cost|rate)\b/i]) : -1;
     const amtIdx = isCost ? findHeaderCol(tbl.headers, [/\bamount\b/i, /\bline\s*total\b/i, /\bsubtotal\b/i]) : -1;
+    const taxIdx = isCost ? findHeaderCol(tbl.headers, [/^tax(\s*amount)?$/i, /\bgst\s*amount\b/i, /\bvat\b/i]) : -1;
+    const totalIdx = isCost ? findHeaderCol(tbl.headers, [/\bgrand\s*total\b/i, /^total$/i]) : -1;
 
     for (let rIdx = 0; rIdx < tbl.rows.length; rIdx++) {
       const row = tbl.rows[rIdx];
       const groupId = `doc${documentId}_t${tbl.table_index}_r${rIdx + 1}`;
       let rowArithmeticMismatchNote = '';
+      let rowTotalMismatchNote = '';
 
       if (isCost && qtyIdx >= 0 && rateIdx >= 0 && amtIdx >= 0) {
         const qNum = parseNumericAmount(row[qtyIdx] ?? '');
@@ -601,6 +613,19 @@ export function extractStructuredRecords(params: {
         }
       }
 
+      if (isCost && amtIdx >= 0 && taxIdx >= 0 && totalIdx >= 0) {
+        const aNum = parseNumericAmount(row[amtIdx] ?? '');
+        const tNum = parseNumericAmount(row[taxIdx] ?? '');
+        const totNum = parseNumericAmount(row[totalIdx] ?? '');
+        if (aNum !== null && tNum !== null && totNum !== null) {
+          const expectedTot = Number((aNum + tNum).toFixed(2));
+          const tol = Math.max(0.05, Math.abs(expectedTot) * 0.005);
+          if (Math.abs(expectedTot - totNum) > tol) {
+            rowTotalMismatchNote = `Total check failed: ${aNum} + ${tNum} = ${expectedTot}, extracted Total is ${totNum}`;
+          }
+        }
+      }
+
       for (let cIdx = 0; cIdx < tbl.headers.length; cIdx++) {
         const header = (tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim();
         const rawCell = String(row[cIdx] ?? '').trim();
@@ -609,13 +634,17 @@ export function extractStructuredRecords(params: {
         const hasDedicatedUnitCol = tbl.headers.some((h) => /^unit$/i.test(h.trim()));
         const { value, unit } = hasDedicatedUnitCol ? { value: rawCell, unit: '' } : splitValueAndUnit(rawCell);
         const isEmpty = !value;
-        const isMismatchCell = Boolean(rowArithmeticMismatchNote && cIdx === amtIdx);
+        const isAmtMismatch = Boolean(rowArithmeticMismatchNote && cIdx === amtIdx);
+        const isTotMismatch = Boolean(rowTotalMismatchNote && cIdx === totalIdx);
+        const isMismatchCell = isAmtMismatch || isTotMismatch;
         const vStatus: 'valid' | 'needs_review' = isMismatchCell || isEmpty ? 'needs_review' : 'valid';
-        const vNote = isMismatchCell
+        const vNote = isAmtMismatch
           ? rowArithmeticMismatchNote
-          : isEmpty
-            ? 'Empty cell detected in table row'
-            : '';
+          : isTotMismatch
+            ? rowTotalMismatchNote
+            : isEmpty
+              ? 'Empty cell detected in table row'
+              : '';
 
         records.push({
           id: nextRecordId(),
@@ -632,6 +661,8 @@ export function extractStructuredRecords(params: {
           validation_note: vNote,
           is_approved: vStatus === 'valid',
           source_ref: `${filename} · Page ${tbl.page_number} · ${tbl.title} Row ${rIdx + 1}`,
+          source_origin: vStatus === 'needs_review' ? 'uncertain' : 'document_extracted',
+          reference_dataset_id: null,
           synced_to_excel: false,
           updated_at: nowIso,
         });
@@ -688,6 +719,8 @@ export function extractStructuredRecords(params: {
         validation_note: '',
         is_approved: true,
         source_ref: `${filename} · Page 1`,
+        source_origin: 'document_extracted',
+        reference_dataset_id: null,
         synced_to_excel: false,
         updated_at: nowIso,
       });
@@ -708,6 +741,8 @@ export function extractStructuredRecords(params: {
         validation_note: '',
         is_approved: true,
         source_ref: `${filename} · Page ${kv.page}`,
+        source_origin: 'document_extracted',
+        reference_dataset_id: null,
         synced_to_excel: false,
         updated_at: nowIso,
       });
@@ -741,6 +776,36 @@ export function extractStructuredRecords(params: {
         validation_note: st === 'needs_review' ? 'Verify scanned or sparse document content' : '',
         is_approved: st === 'valid',
         source_ref: `${filename} · Page 1`,
+        source_origin: st === 'needs_review' ? 'uncertain' : 'document_extracted',
+        reference_dataset_id: null,
+        synced_to_excel: false,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  // Attach approved reference dataset grounding hints separately (marked 'reference_retrieved' — never mixed with extracted source values)
+  if (referenceHits.length > 0 && records.length > 0) {
+    const firstGroup = records[0].row_group_id;
+    const topRef = referenceHits[0];
+    if (topRef && !records.some((r) => r.field_name === 'Reference Match')) {
+      records.push({
+        id: nextRecordId(),
+        document_id: documentId,
+        session_id: sessionId,
+        row_group_id: firstGroup,
+        field_name: 'Reference Match',
+        value: `${topRef.dataset_name}: ${topRef.title}`.slice(0, 120),
+        unit: '',
+        category: domain,
+        page_number: 1,
+        confidence: Number(Math.min(0.95, Math.max(0.65, topRef.score)).toFixed(3)),
+        validation_status: 'valid',
+        validation_note: `Grounded from approved reference dataset #${topRef.dataset_id}`,
+        is_approved: true,
+        source_ref: `Approved Dataset: ${topRef.dataset_name}`,
+        source_origin: 'reference_retrieved',
+        reference_dataset_id: topRef.dataset_id,
         synced_to_excel: false,
         updated_at: nowIso,
       });

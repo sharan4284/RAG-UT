@@ -6,7 +6,12 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PersistentStore, resolveSessionContext } from './server/store.ts';
+import {
+  PersistentStore,
+  resolveSessionContext,
+  type DatasetCategory,
+  type ExcelSkillCategory,
+} from './server/store.ts';
 import {
   EMBEDDING_DIM,
   EMBEDDING_MODEL_NAME,
@@ -35,6 +40,18 @@ import {
   CANONICAL_PROCESSING_STAGES,
   mapStageToCanonicalStage,
 } from './server/jobQueue.ts';
+import { getLocalInferenceStatus } from './server/localInference.ts';
+import {
+  deleteDataset,
+  ingestReferenceDataset,
+  reindexDataset,
+  searchApprovedReferenceDatasets,
+  setDatasetApproval,
+} from './server/datasetEngine.ts';
+import {
+  analyzeReferenceWorkbook,
+  recordSkillCorrectionFeedback,
+} from './server/skillsEngine.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_VERSION = '2.4.0';
@@ -109,6 +126,21 @@ export function createAppServer(customDataDir?: string) {
   });
 
   const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
+
+  const datasetUpload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, store.datasetsDir),
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        const safeStem = path
+          .basename(file.originalname || 'dataset', ext)
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .slice(0, 60);
+        cb(null, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeStem}${ext}`);
+      },
+    }),
+    limits: { fileSize: 50 * 1024 * 1024 },
+  });
 
   function isLocalhostUrl(urlOrHost: string): boolean {
     return /(?:^|\/\/)(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(String(urlOrHost || '').trim());
@@ -255,12 +287,19 @@ export function createAppServer(customDataDir?: string) {
     res.json({ status: 'healthy', version: APP_VERSION });
   });
 
+  app.get('/api/inference/status', (_req, res) => {
+    res.json(getLocalInferenceStatus());
+  });
+
   app.get('/api/health/detailed', (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const activeWb = getActiveWorkbook(sessionId);
     const sessionVectors = store.state.ragChunks.filter((c) => c.session_id === sessionId).length;
+    const sessionDatasets = store.state.datasets.filter((d) => d.session_id === sessionId);
+    const sessionSkills = store.state.excelSkills.filter((s) => s.session_id === sessionId);
     const msCfg = graphClient.getConfig();
     const onlineConn = store.state.onlineConnections[sessionId] || null;
+    const localInf = getLocalInferenceStatus();
     res.json({
       status: 'healthy',
       version: APP_VERSION,
@@ -271,15 +310,28 @@ export function createAppServer(customDataDir?: string) {
         embedding_model: EMBEDDING_MODEL_NAME,
         dimension: EMBEDDING_DIM,
         indexed_vectors: sessionVectors,
+        reference_vectors: store.state.referenceChunks.filter((c) => c.session_id === sessionId).length,
       },
       ocr_engine: {
         status: 'READY',
-        provider: 'local_pdfjs_cv_ocr',
+        provider: localInf.ocr_engine,
       },
       vision_engine: {
         status: 'READY',
-        provider: 'local_cv_hsv_sharp',
+        provider: localInf.vision_model,
+        mode: localInf.mode,
         external_api_calls: 0,
+      },
+      local_inference: localInf,
+      datasets_summary: {
+        total: sessionDatasets.length,
+        approved: sessionDatasets.filter((d) => d.approval_status === 'approved').length,
+        pending_review: sessionDatasets.filter((d) => d.approval_status === 'pending_review').length,
+      },
+      skills_summary: {
+        total: sessionSkills.length,
+        approved: sessionSkills.filter((s) => s.approval_status === 'approved').length,
+        pending_review: sessionSkills.filter((s) => s.approval_status === 'pending_review').length,
       },
       excel_agent: {
         agent_online: false,
@@ -482,11 +534,25 @@ export function createAppServer(customDataDir?: string) {
     const { sessionId } = resolveSessionContext(store, req, res);
     const recs = store.state.records.filter((r) => r.session_id === sessionId);
     const avgConf = recs.length ? recs.reduce((s, r) => s + r.confidence, 0) / recs.length : 0;
+    const sessionDatasets = store.state.datasets.filter((d) => d.session_id === sessionId);
+    const sessionSkills = store.state.excelSkills.filter((s) => s.session_id === sessionId);
+    const sessionAudits = store.state.audits.filter((a) => a.session_id === sessionId);
     res.json({
       total_records: recs.length,
       average_confidence: Number(avgConf.toFixed(3)),
       needs_review_count: recs.filter((r) => r.validation_status === 'needs_review').length,
       signals_detected: store.state.signals.filter((s) => s.session_id === sessionId).length,
+      datasets_total: sessionDatasets.length,
+      datasets_approved: sessionDatasets.filter((d) => d.approval_status === 'approved').length,
+      skills_total: sessionSkills.length,
+      skills_approved: sessionSkills.filter((s) => s.approval_status === 'approved').length,
+      verified_sync_count: sessionAudits.filter((a) => a.status === 'synchronized').length,
+      provenance_counts: {
+        document_extracted: recs.filter((r) => (r.source_origin || 'document_extracted') === 'document_extracted').length,
+        reference_retrieved: recs.filter((r) => r.source_origin === 'reference_retrieved').length,
+        ai_inferred: recs.filter((r) => r.source_origin === 'ai_inferred').length,
+        uncertain: recs.filter((r) => r.source_origin === 'uncertain').length,
+      },
     });
   });
 
@@ -990,15 +1056,29 @@ export function createAppServer(customDataDir?: string) {
       return;
     }
     const patch = req.body || {};
+    const previousValue = rec.value;
     if (typeof patch.field_name === 'string') rec.field_name = patch.field_name.trim();
     if (typeof patch.value === 'string') rec.value = patch.value;
     if (typeof patch.validation_status === 'string') rec.validation_status = patch.validation_status;
     if (typeof patch.is_approved === 'boolean') rec.is_approved = patch.is_approved;
+    if (typeof patch.value === 'string' && patch.value !== previousValue) {
+      rec.source_origin = 'document_extracted';
+    }
     rec.updated_at = new Date().toISOString();
+    const docForFeedback = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+    if (docForFeedback && (patch.value !== undefined || patch.is_approved === true)) {
+      recordSkillCorrectionFeedback({
+        store,
+        sessionId,
+        domain: docForFeedback.domain,
+        fieldName: rec.field_name,
+        note: `Updated "${rec.field_name}" (${rec.validation_status})`,
+      });
+    }
     store.saveNow();
 
     if (String(req.query.sync_excel || '') === 'true') {
-      const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+      const doc = docForFeedback;
       const docRecs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
       const { headers, rows } = recordsToWideRows(docRecs);
       const activeWb = getActiveWorkbook(sessionId);
@@ -1132,9 +1212,17 @@ export function createAppServer(customDataDir?: string) {
         if (updates[r.field_name] !== undefined) r.value = updates[r.field_name];
         r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : sig.verification_status === 'REJECTED' ? 'rejected' : 'needs_review';
         r.is_approved = sig.verification_status === 'VERIFIED';
+        r.source_origin = sig.verification_status === 'VERIFIED' ? 'document_extracted' : r.source_origin;
         r.updated_at = sig.verified_at;
       }
     }
+    recordSkillCorrectionFeedback({
+      store,
+      sessionId,
+      domain: 'railway_signalling',
+      fieldName: sig.signal_id || `Head #${sig.signal_head_number}`,
+      note: `Operator ${sig.verification_status}: ${sig.visible_light_color} (${sig.illumination_status})`,
+    });
     store.saveNow();
 
     // Update connected Microsoft Excel Online workbook and/or local backup workbook
@@ -2486,6 +2574,319 @@ export function createAppServer(customDataDir?: string) {
     } catch (err: any) {
       res.status(400).json({ detail: String(err?.message || err) });
     }
+  });
+
+  // ── Dataset Intelligence System ──────────────────────────────────────────
+  const VALID_DATASET_CATEGORIES = new Set<DatasetCategory>([
+    'railway_signal',
+    'cost_dataset',
+    'professional_excel',
+  ]);
+  const VALID_SKILL_CATEGORIES = new Set<ExcelSkillCategory>([
+    'railway_excel',
+    'cost_excel',
+    'professional_excel',
+  ]);
+
+  app.get('/api/datasets', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const categoryFilter = req.query.category ? String(req.query.category) : null;
+    const statusFilter = req.query.approval_status ? String(req.query.approval_status) : null;
+    const items = store.state.datasets.filter(
+      (d) =>
+        d.session_id === sessionId &&
+        (!categoryFilter || categoryFilter === 'all' || d.category === categoryFilter) &&
+        (!statusFilter || statusFilter === 'all' || d.approval_status === statusFilter)
+    );
+    res.json({
+      datasets: items,
+      summary: {
+        total: items.length,
+        approved: items.filter((d) => d.approval_status === 'approved').length,
+        pending_review: items.filter((d) => d.approval_status === 'pending_review').length,
+        rejected: items.filter((d) => d.approval_status === 'rejected').length,
+        reference_vectors: store.state.referenceChunks.filter((c) => c.session_id === sessionId).length,
+      },
+    });
+  });
+
+  app.get('/api/datasets/:datasetId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const datasetId = Number(req.params.datasetId);
+    const ds = store.state.datasets.find((d) => d.id === datasetId && d.session_id === sessionId);
+    if (!ds) {
+      res.status(404).json({ detail: 'Reference dataset not found.' });
+      return;
+    }
+    const items = store.state.datasetItems.filter((i) => i.dataset_id === datasetId && i.session_id === sessionId);
+    const chunks = store.state.referenceChunks
+      .filter((c) => c.dataset_id === datasetId && c.session_id === sessionId)
+      .map(({ embedding: _emb, ...rest }) => rest);
+    res.json({ dataset: ds, items: items.slice(0, 200), total_items: items.length, chunks });
+  });
+
+  app.post('/api/datasets/upload', datasetUpload.single('file'), async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ detail: 'Dataset file is required.' });
+      return;
+    }
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_EXTS.has(ext)) {
+      if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      res.status(400).json({ detail: `Unsupported dataset file type: ${file.originalname}` });
+      return;
+    }
+    if (!file.size || file.size <= 0) {
+      if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      res.status(400).json({ detail: 'Uploaded dataset file is empty (0 bytes).' });
+      return;
+    }
+    const rawCat = String(req.body?.category || req.query.category || 'professional_excel').trim() as DatasetCategory;
+    if (!VALID_DATASET_CATEGORIES.has(rawCat)) {
+      if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      res.status(400).json({ detail: `Invalid dataset category "${rawCat}". Use railway_signal, cost_dataset, or professional_excel.` });
+      return;
+    }
+    const autoApprove = String(req.body?.auto_approve ?? req.query.auto_approve ?? 'false') === 'true';
+    try {
+      const ds = await ingestReferenceDataset({
+        store,
+        sessionId,
+        filePath: file.path,
+        filename: file.originalname || path.basename(file.path),
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        category: rawCat,
+        autoApprove,
+      });
+      res.json({ dataset: ds });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/approve', (req, res) => {
+    const { sessionId, user } = resolveSessionContext(store, req, res);
+    const ds = setDatasetApproval({
+      store,
+      sessionId,
+      datasetId: Number(req.params.datasetId),
+      approvalStatus: 'approved',
+      reviewer: user?.username || 'operator',
+    });
+    if (!ds) {
+      res.status(404).json({ detail: 'Reference dataset not found.' });
+      return;
+    }
+    res.json({ dataset: ds });
+  });
+
+  app.post('/api/datasets/:datasetId/reject', (req, res) => {
+    const { sessionId, user } = resolveSessionContext(store, req, res);
+    const ds = setDatasetApproval({
+      store,
+      sessionId,
+      datasetId: Number(req.params.datasetId),
+      approvalStatus: 'rejected',
+      reviewer: user?.username || 'operator',
+    });
+    if (!ds) {
+      res.status(404).json({ detail: 'Reference dataset not found.' });
+      return;
+    }
+    res.json({ dataset: ds });
+  });
+
+  app.post('/api/datasets/:datasetId/reindex', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    try {
+      const ds = await reindexDataset({
+        store,
+        sessionId,
+        datasetId: Number(req.params.datasetId),
+      });
+      if (!ds) {
+        res.status(404).json({ detail: 'Reference dataset not found.' });
+        return;
+      }
+      res.json({ dataset: ds });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
+  app.post('/api/datasets/search', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const query = String(req.body?.query || '').trim();
+    if (!query) {
+      res.status(400).json({ detail: 'Search query is required.' });
+      return;
+    }
+    const rawCat = req.body?.category ? (String(req.body.category) as DatasetCategory) : undefined;
+    const category = rawCat && VALID_DATASET_CATEGORIES.has(rawCat) ? rawCat : undefined;
+    const topK = Math.min(20, Math.max(1, Number(req.body?.top_k || 6)));
+    const results = searchApprovedReferenceDatasets({
+      store,
+      sessionId,
+      query,
+      category,
+      topK,
+    });
+    res.json({ query, approved_only: true, count: results.length, results });
+  });
+
+  app.delete('/api/datasets/:datasetId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const ok = deleteDataset({
+      store,
+      sessionId,
+      datasetId: Number(req.params.datasetId),
+    });
+    if (!ok) {
+      res.status(404).json({ detail: 'Reference dataset not found.' });
+      return;
+    }
+    res.json({ deleted: true, dataset_id: Number(req.params.datasetId) });
+  });
+
+  // ── Excel Skills Library & Human Workflow Learning ───────────────────────
+  app.get('/api/skills', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const categoryFilter = req.query.category ? String(req.query.category) : null;
+    const skills = store.state.excelSkills.filter(
+      (s) =>
+        s.session_id === sessionId &&
+        (!categoryFilter || categoryFilter === 'all' || s.category === categoryFilter)
+    );
+    res.json({
+      skills,
+      summary: {
+        total: skills.length,
+        approved: skills.filter((s) => s.approval_status === 'approved').length,
+        pending_review: skills.filter((s) => s.approval_status === 'pending_review').length,
+        rejected: skills.filter((s) => s.approval_status === 'rejected').length,
+      },
+    });
+  });
+
+  app.post('/api/skills/learn-workbook', upload.single('file'), async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ detail: 'Reference .xlsx or .xlsm workbook file is required.' });
+      return;
+    }
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ext !== '.xlsx' && ext !== '.xlsm') {
+      if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      res.status(400).json({ detail: 'Only .xlsx or .xlsm Excel workbooks can be analyzed for conventions.' });
+      return;
+    }
+    const rawCat = req.body?.category ? (String(req.body.category) as ExcelSkillCategory) : undefined;
+    const requestedCategory = rawCat && VALID_SKILL_CATEGORIES.has(rawCat) ? rawCat : undefined;
+    const autoApprove = String(req.body?.auto_approve ?? req.query.auto_approve ?? 'false') === 'true';
+    try {
+      const learned = await analyzeReferenceWorkbook({
+        store,
+        sessionId,
+        filePath: file.path,
+        workbookName: file.originalname || path.basename(file.path),
+        requestedCategory,
+        autoApprove,
+      });
+      res.json({ skills: learned, learned_count: learned.length });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    } finally {
+      // Delete uploaded workbook immediately so we never retain business data from skill templates
+      if (fs.existsSync(file.path)) {
+        try {
+          fs.unlinkSync(file.path);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  app.post('/api/skills/:skillId/approve', (req, res) => {
+    const { sessionId, user } = resolveSessionContext(store, req, res);
+    const skill = store.state.excelSkills.find(
+      (s) => s.id === Number(req.params.skillId) && s.session_id === sessionId
+    );
+    if (!skill) {
+      res.status(404).json({ detail: 'Excel skill rule not found.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    skill.approval_status = 'approved';
+    skill.approved_by = user?.username || 'operator';
+    skill.approved_at = nowIso;
+    skill.updated_at = nowIso;
+    store.saveNow();
+    res.json({ skill });
+  });
+
+  app.post('/api/skills/:skillId/reject', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const skill = store.state.excelSkills.find(
+      (s) => s.id === Number(req.params.skillId) && s.session_id === sessionId
+    );
+    if (!skill) {
+      res.status(404).json({ detail: 'Excel skill rule not found.' });
+      return;
+    }
+    skill.approval_status = 'rejected';
+    skill.approved_by = '';
+    skill.approved_at = null;
+    skill.updated_at = new Date().toISOString();
+    store.saveNow();
+    res.json({ skill });
+  });
+
+  app.put('/api/skills/:skillId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const skill = store.state.excelSkills.find(
+      (s) => s.id === Number(req.params.skillId) && s.session_id === sessionId
+    );
+    if (!skill) {
+      res.status(404).json({ detail: 'Excel skill rule not found.' });
+      return;
+    }
+    const patch = req.body || {};
+    const nowIso = new Date().toISOString();
+    if (typeof patch.name === 'string' && patch.name.trim()) skill.name = patch.name.trim();
+    if (typeof patch.worksheet_prefix === 'string' && patch.worksheet_prefix.trim()) {
+      skill.worksheet_prefix = patch.worksheet_prefix.trim().replace(/[^A-Za-z0-9_]+/g, '_').slice(0, 24);
+    }
+    if (typeof patch.naming_convention === 'string' && patch.naming_convention.trim()) {
+      skill.naming_convention = patch.naming_convention.trim();
+    }
+    if (Array.isArray(patch.columns)) skill.columns = patch.columns;
+    if (Array.isArray(patch.validation_rules)) skill.validation_rules = patch.validation_rules;
+    skill.version += 1;
+    skill.updated_at = nowIso;
+    skill.version_history.push({
+      version: skill.version,
+      updated_at: nowIso,
+      note: typeof patch.note === 'string' && patch.note.trim() ? patch.note.trim() : 'Edited skill conventions.',
+    });
+    store.saveNow();
+    res.json({ skill });
+  });
+
+  app.delete('/api/skills/:skillId', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const skillId = Number(req.params.skillId);
+    const idx = store.state.excelSkills.findIndex((s) => s.id === skillId && s.session_id === sessionId);
+    if (idx === -1) {
+      res.status(404).json({ detail: 'Excel skill rule not found.' });
+      return;
+    }
+    store.state.excelSkills.splice(idx, 1);
+    store.saveNow();
+    res.json({ deleted: true, skill_id: skillId });
   });
 
   // ── Unified Dual-Destination Sync Manager ────────────────────────────────

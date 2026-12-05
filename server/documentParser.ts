@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { analyzeRailwaySignalImage, type SignalImageAnalysisResult } from './railwaySignalCv.ts';
+import { analyzeImageWithSelfHostedVlm, getSelfHostedInferenceConfig } from './localInference.ts';
 import type { DiagramRecord, DocumentPage, ExtractedTableRecord } from './store.ts';
 
 export class PDFPasswordRequiredError extends Error {
@@ -416,6 +417,48 @@ export async function parseUploadedDocument(params: {
     const imageUrl = `/outputs/doc_${documentId}/page_1.png`;
 
     const cvResult = await analyzeRailwaySignalImage(preservedPath, filename, '');
+    const vlmCfg = getSelfHostedInferenceConfig();
+    let vlmResult: Awaited<ReturnType<typeof analyzeImageWithSelfHostedVlm>> = null;
+    if (vlmCfg.configured) {
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      vlmResult = await analyzeImageWithSelfHostedVlm({
+        imageBuffer: fs.readFileSync(preservedPath),
+        mimeType: mime,
+        filename,
+        ocrHint: cvResult.summary_description,
+      });
+      if (vlmResult?.tables?.length) {
+        let tblNum = tables.length + 1;
+        for (const t of vlmResult.tables) {
+          if (t.headers.length > 0 && t.rows.length > 0) {
+            tables.push({
+              page_number: 1,
+              table_index: tblNum++,
+              title: t.title || 'Image Table',
+              headers: t.headers,
+              rows: t.rows,
+              extraction_method: `self_hosted_vlm_${vlmCfg.visionModel}`,
+              confidence: 0.9,
+            });
+          }
+        }
+      }
+      if (vlmResult?.signals?.length && cvResult.heads.length > 0) {
+        for (let i = 0; i < Math.min(cvResult.heads.length, vlmResult.signals.length); i++) {
+          const vs = vlmResult.signals[i];
+          const hd = cvResult.heads[i];
+          if ((!hd.signal_id || hd.signal_id === 'UNREAD') && vs.signal_id && vs.signal_id !== 'UNREAD') {
+            hd.signal_id = vs.signal_id;
+          }
+          if (vs.indication || vs.annotations || vs.technical_code) {
+            hd.extracted_text = [hd.extracted_text, vs.indication, vs.technical_code, vs.annotations]
+              .filter(Boolean)
+              .join(' · ');
+          }
+        }
+      }
+    }
+
     if (cvResult.is_railway_signal_scene) {
       signalAnalyses.push({
         page: 1,
@@ -424,7 +467,7 @@ export async function parseUploadedDocument(params: {
       });
     }
 
-    const summaryLines = [cvResult.summary_description].filter(Boolean);
+    const summaryLines = [cvResult.summary_description, vlmResult?.extracted_text || '', vlmResult?.summary || ''].filter(Boolean);
     const activeHeads = signalAnalyses[0]?.result.heads || cvResult.heads;
     for (const h of activeHeads) {
       summaryLines.push(
@@ -433,11 +476,12 @@ export async function parseUploadedDocument(params: {
     }
 
     const pageText = summaryLines.join('\n');
+    const usedEngine = vlmResult ? `${cvResult.provider}+${vlmCfg.visionModel}` : cvResult.provider;
     pages.push({
       page: 1,
       text: pageText,
       word_count: pageText.split(/\s+/).filter(Boolean).length,
-      ocr_engine: cvResult.provider,
+      ocr_engine: usedEngine,
       image_path: previewPath,
       original_image_path: preservedPath,
       confidence: activeHeads[0]?.confidence_score ?? 0.88,
@@ -447,11 +491,11 @@ export async function parseUploadedDocument(params: {
       page_number: 1,
       filename: path.basename(preservedPath),
       url: imageUrl,
-      provider: cvResult.provider,
+      provider: usedEngine,
       analysis: {
         diagram_type: signalAnalyses.length > 0 ? 'railway_signal_vision' : 'uploaded_image_inspection',
         confidence: activeHeads[0]?.confidence_score ?? 0.85,
-        description: cvResult.summary_description,
+        description: vlmResult?.summary || cvResult.summary_description,
         symbols: activeHeads.map((h) => ({
           designator: h.signal_id || `HEAD-${h.signal_head_number}`,
           symbol_name: `${h.visible_light_color} (${h.illumination_status})`,

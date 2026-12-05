@@ -49,6 +49,8 @@ export interface ExtractedDataRecord {
   validation_note: string;
   is_approved: boolean;
   source_ref: string;
+  source_origin?: 'document_extracted' | 'reference_retrieved' | 'ai_inferred' | 'uncertain';
+  reference_dataset_id?: number | null;
   synced_to_excel: boolean;
   excel_row_number?: number;
   updated_at: string;
@@ -90,6 +92,10 @@ export interface RailwaySignalRecord {
   signal_status?: string;
   indicators?: string;
   annotations?: string;
+  location?: string;
+  direction?: string;
+  technical_code?: string;
+  remarks?: string;
   visible_light_color: string;
   illumination_status: 'ILLUMINATED' | 'UNLIT' | 'PARTIAL_GLARE' | 'UNKNOWN';
   light_position: string;
@@ -336,6 +342,107 @@ export interface OAuthStateRecord {
   created_at: number;
 }
 
+export type DatasetCategory = 'railway_signal' | 'cost_dataset' | 'professional_excel';
+
+export interface ReferenceDatasetRecord {
+  id: number;
+  session_id: string;
+  name: string;
+  category: DatasetCategory;
+  filename: string;
+  file_type: string;
+  file_size: number;
+  stored_path: string;
+  content_hash: string;
+  version: number;
+  duplicate_of_id: number | null;
+  domain: string;
+  status: 'processing' | 'ready' | 'failed';
+  approval_status: 'pending_review' | 'approved' | 'rejected';
+  approved_by: string;
+  approved_at: string | null;
+  records_count: number;
+  tables_count: number;
+  chunks_count: number;
+  metadata: Record<string, any>;
+  processing_history: Array<{ timestamp: string; action: string; details: string }>;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReferenceDatasetItem {
+  id: number;
+  dataset_id: number;
+  session_id: string;
+  category: DatasetCategory;
+  item_type: 'signal_rule' | 'cost_item' | 'excel_convention' | 'table_row' | 'terminology';
+  key_code: string;
+  title: string;
+  value: string;
+  unit: string;
+  attributes: Record<string, string>;
+  page_number: number;
+  source_ref: string;
+  confidence: number;
+  approved: boolean;
+}
+
+export interface ReferenceChunkRecord {
+  vector_id: string;
+  dataset_id: number;
+  session_id: string;
+  category: DatasetCategory;
+  dataset_name: string;
+  approval_status: 'pending_review' | 'approved' | 'rejected';
+  chunk_index: number;
+  page_number: number;
+  title: string;
+  content: string;
+  embedding_dim: number;
+  embedding: number[];
+}
+
+export type ExcelSkillCategory = 'railway_excel' | 'cost_excel' | 'professional_excel';
+
+export interface ExcelSkillColumnConvention {
+  header: string;
+  normalized_key: string;
+  data_type: 'text' | 'code_text' | 'number' | 'currency' | 'percentage' | 'date';
+  num_fmt: string;
+  formula_hint?: string;
+  required?: boolean;
+}
+
+export interface ExcelSkillRuleRecord {
+  id: number;
+  session_id: string;
+  name: string;
+  category: ExcelSkillCategory;
+  domain: string;
+  source_dataset_id: number | null;
+  source_workbook_name: string;
+  worksheet_prefix: string;
+  columns: ExcelSkillColumnConvention[];
+  formula_patterns: string[];
+  naming_convention: string;
+  formatting_rules: {
+    header_fill: string;
+    freeze_row: number;
+    auto_filter: boolean;
+    border_style: string;
+  };
+  validation_rules: string[];
+  learned_from_corrections_count: number;
+  version: number;
+  version_history: Array<{ version: number; updated_at: string; note: string }>;
+  approval_status: 'pending_review' | 'approved' | 'rejected';
+  approved_by: string;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AppState {
   counters: Record<string, number>;
   users: UserRecord[];
@@ -356,6 +463,10 @@ export interface AppState {
   jobs: ProcessingJobRecord[];
   settings: Record<string, UserSettingsRecord>;
   oauthStates: Record<string, OAuthStateRecord>;
+  datasets: ReferenceDatasetRecord[];
+  datasetItems: ReferenceDatasetItem[];
+  referenceChunks: ReferenceChunkRecord[];
+  excelSkills: ExcelSkillRuleRecord[];
 }
 
 function resolveDataDir(): string {
@@ -376,6 +487,7 @@ export class PersistentStore {
   public readonly uploadsDir: string;
   public readonly outputsDir: string;
   public readonly workbooksDir: string;
+  public readonly datasetsDir: string;
   private readonly statePath: string;
   private readonly secretKey: Buffer;
   public state: AppState;
@@ -386,11 +498,13 @@ export class PersistentStore {
     this.uploadsDir = path.join(this.dataDir, 'uploads');
     this.outputsDir = path.join(this.dataDir, 'outputs');
     this.workbooksDir = path.join(this.dataDir, 'workbooks');
+    this.datasetsDir = path.join(this.dataDir, 'datasets');
     this.statePath = path.join(this.dataDir, 'app_state.json');
 
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     fs.mkdirSync(this.outputsDir, { recursive: true });
     fs.mkdirSync(this.workbooksDir, { recursive: true });
+    fs.mkdirSync(this.datasetsDir, { recursive: true });
 
     this.secretKey = this.loadOrGenerateSecretKey();
     this.state = this.loadState();
@@ -433,6 +547,9 @@ export class PersistentStore {
         pending: 1,
         conflict: 1,
         syncStatus: 1,
+        dataset: 1,
+        datasetItem: 1,
+        excelSkill: 1,
       },
       users: [],
       documents: [],
@@ -452,6 +569,10 @@ export class PersistentStore {
       jobs: [],
       settings: {},
       oauthStates: {},
+      datasets: [],
+      datasetItems: [],
+      referenceChunks: [],
+      excelSkills: [],
     };
   }
 

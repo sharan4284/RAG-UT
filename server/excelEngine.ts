@@ -166,9 +166,28 @@ function parseTypedExcelValue(
   const s = scrubForbiddenCellText(rawStr);
   if (!s) return { value: '', isNumeric: false };
   const h = headerName.trim().toLowerCase();
-  const isTextIdHeader = /\b(id|code|no|number|phone|signal|date|ref|gst|pan|ifsc|confidence)\b/.test(h) && !/\b(item\s*no|qty|quantity|amount|rate|price|total|tax|subtotal|cost)\b/.test(h);
+  // Preserve leading-zero identifiers (e.g. "0042", "0105") strictly as text
+  if (/^0\d+$/.test(s)) {
+    return { value: s, numFmt: '@', isNumeric: false };
+  }
+  const isTextIdHeader =
+    /\b(id|code|no|number|phone|signal|date|ref|gst|pan|ifsc|technical)\b/.test(h) &&
+    !/\b(item\s*no|qty|quantity|amount|rate|price|total|tax|subtotal|cost)\b/.test(h);
   if (isTextIdHeader) {
-    return { value: s, isNumeric: false };
+    return { value: s, numFmt: '@', isNumeric: false };
+  }
+
+  // Percentage values e.g. 18% or 18.5%
+  const pctMatch = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(s);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (Number.isFinite(pct)) {
+      return {
+        value: pct / 100,
+        numFmt: pctMatch[1].includes('.') ? '0.00%' : '0%',
+        isNumeric: true,
+      };
+    }
   }
 
   // Currency formatted numbers e.g. $1,250.50 or ₹2500
