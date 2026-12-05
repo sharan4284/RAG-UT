@@ -362,12 +362,12 @@ export default function ExcelPreviewPage() {
               <Table2 size={17} color="var(--primary)" />
               {grid.workbook_name} · {grid.active_sheet}
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <span className={`badge ${isOnlineGrid ? 'badge-success' : 'badge-neutral'}`}>
                 {isOnlineGrid ? 'Live Microsoft Graph Read-Back' : 'Local Backup (.xlsx)'}
               </span>
-              <span className="badge badge-neutral">Showing {filteredRows.length} / {grid.total_rows} rows</span>
-              <span className="badge badge-neutral">{grid.headers?.length || 0} columns</span>
+              <span className="meta-tag">Showing {filteredRows.length} / {grid.total_rows} rows</span>
+              <span className="meta-tag">{grid.headers?.length || 0} columns</span>
               {missingCellCount > 0 && (
                 <span className="badge badge-warning"><AlertTriangle size={11} /> {missingCellCount} empty cell(s)</span>
               )}

@@ -59,19 +59,29 @@ export const API_ORIGIN = getEffectiveApiOrigin();
 
 let memoryAccessToken = '';
 let memoryRefreshToken = '';
+let memoryPreviewToken = '';
 
 export function getStoredToken() {
   return memoryAccessToken;
 }
 
-export function setAuthTokens(accessToken, refreshToken) {
+export function setAuthTokens(accessToken, refreshToken, previewToken = '') {
   if (accessToken) memoryAccessToken = String(accessToken);
   if (refreshToken) memoryRefreshToken = String(refreshToken);
+  if (previewToken) memoryPreviewToken = String(previewToken);
 }
 
 export function clearAuthTokens() {
   memoryAccessToken = '';
   memoryRefreshToken = '';
+  memoryPreviewToken = '';
+}
+
+export function appendPreviewToken(rawUrl) {
+  if (!rawUrl || !memoryPreviewToken) return rawUrl;
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  if (/[?&]pt=/.test(rawUrl)) return rawUrl;
+  return `${rawUrl}${sep}pt=${encodeURIComponent(memoryPreviewToken)}`;
 }
 
 const WORKSPACE_SID_KEY = 'excelflow_ws_sid';
@@ -114,7 +124,7 @@ api.interceptors.response.use(
       resp.data.trim().startsWith('<')
     ) {
       return Promise.reject(
-        new Error('Backend API URL is not connected. Enter your deployed Render/FastAPI Backend URL above or set VITE_API_URL.')
+        new Error('Backend API URL is not connected. Check your backend endpoint in Settings or set VITE_API_URL.')
       );
     }
     return resp;
@@ -149,7 +159,7 @@ export function formatApiError(err) {
   if (status === 500 || status === 502 || status === 504 || err.code === 'ERR_NETWORK') {
     return effOrigin
       ? `Backend server (${effOrigin}) is unreachable right now. Retry shortly.`
-      : 'Backend server is not reachable. Connect a live backend URL or run locally on port 8000.';
+      : 'Backend server is not reachable. Verify the server is running on port 3000 or set a backend URL in Settings.';
   }
   return err.message || 'Request failed.';
 }
@@ -157,19 +167,23 @@ export function formatApiError(err) {
 // ── Authentication & Multi-User Isolation ──────────────────────────────────
 export const registerUser = async (payload) => {
   const res = (await api.post('/auth/register', payload)).data;
-  if (res.access_token) setAuthTokens(res.access_token, res.refresh_token);
+  if (res.access_token) setAuthTokens(res.access_token, res.refresh_token, res.preview_token || '');
   return res;
 };
 export const loginUser = async (payload) => {
   const res = (await api.post('/auth/login', payload)).data;
-  if (res.access_token) setAuthTokens(res.access_token, res.refresh_token);
+  if (res.access_token) setAuthTokens(res.access_token, res.refresh_token, res.preview_token || '');
   return res;
 };
 export const logoutUser = async () => {
   clearAuthTokens();
   return (await api.post('/auth/logout')).data;
 };
-export const getCurrentUser = async () => (await api.get('/auth/me')).data;
+export const getCurrentUser = async () => {
+  const res = (await api.get('/auth/me')).data;
+  if (res?.preview_token) memoryPreviewToken = String(res.preview_token);
+  return res;
+};
 
 // ── Health, Readiness & Dashboard ──────────────────────────────────────────
 export const getBasicHealth = async () => {
@@ -229,7 +243,8 @@ export const getDocumentStructuredJson = async (docId) => (await api.get(`/docum
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;
-export const getPagePreviewUrl = (docId, pageNum = 1) => `${getApiBase()}/documents/${docId}/pages/${pageNum}/preview`;
+export const getPagePreviewUrl = (docId, pageNum = 1) =>
+  appendPreviewToken(`${getApiBase()}/documents/${docId}/pages/${pageNum}/preview`);
 
 export const getExtractedData = async (docId, validationStatus = null) => {
   const params = {};

@@ -216,7 +216,7 @@ export default function DownloadCenterPage() {
                       />
                     </td>
                     <td style={{ fontWeight: 600 }}>{d.filename}</td>
-                    <td><span className="badge badge-neutral">{(d.file_type || 'doc').toUpperCase()}</span></td>
+                    <td><span className="meta-tag">{(d.file_type || 'doc').toUpperCase()}</span></td>
                     <td style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>{d.domain || 'general'}</td>
                     <td><span className={`badge badge-${d.sync_status}`}>{d.sync_status.replace(/_/g, ' ')}</span></td>
                     <td>

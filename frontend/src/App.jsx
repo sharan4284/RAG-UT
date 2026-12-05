@@ -291,7 +291,7 @@ export default function App() {
 
             {authInfo?.authenticated && authInfo.user ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span className="badge badge-neutral">
+                <span className="meta-tag">
                   <User size={12} /> {authInfo.user.username}
                 </span>
                 <button className="btn btn-secondary btn-sm" onClick={handleLogout} title="Sign Out">

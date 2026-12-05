@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { createAppServer } from '../server.ts';
@@ -226,9 +227,9 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
     await t.test('03, 04, 05: Railway Signal PNG vision recognizes Red, Green, Yellow, Double Yellow', async () => {
       const cases: Array<{ name: string; color: 'RED' | 'GREEN' | 'YELLOW' | 'DOUBLE YELLOW'; aspect: string; status: string }> = [
         { name: 'S101_red_signal.png', color: 'RED', aspect: 'Red', status: 'Stop' },
-        { name: 'S102_green_signal.png', color: 'GREEN', aspect: 'Green', status: 'Clear / Proceed' },
+        { name: 'S102_green_signal.png', color: 'GREEN', aspect: 'Green', status: 'Proceed' },
         { name: 'S103_yellow_signal.png', color: 'YELLOW', aspect: 'Yellow', status: 'Caution' },
-        { name: 'S104_double_yellow.png', color: 'DOUBLE YELLOW', aspect: 'Double Yellow', status: 'Attention / Preliminary Caution' },
+        { name: 'S104_double_yellow.png', color: 'DOUBLE YELLOW', aspect: 'Double Yellow', status: 'Preliminary Caution' },
       ];
       for (const c of cases) {
         const imgPath = path.join(store.uploadsDir, c.name);
@@ -533,11 +534,13 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
     // ── Test 24: Mock Microsoft Graph Excel Online End-to-End Flow ──────────
     await t.test('24: Microsoft Graph Excel Online creates worksheet, appends rows, and reads back verified range', async () => {
       const sheetsState: Array<{ name: string; rows: any[][] }> = [{ name: 'Sheet1', rows: [['Init']] }];
+      const tableSheetMap = new Map<string, string>();
       const mockGraph = http.createServer((req, res) => {
         let body = '';
         req.on('data', (chunk) => (body += chunk));
         req.on('end', () => {
-          const url = req.url || '';
+          const rawUrl = req.url || '';
+          const url = rawUrl.split('?')[0];
           res.setHeader('Content-Type', 'application/json');
           if (req.method === 'POST' && url.endsWith('/workbook/createSession')) {
             res.end(JSON.stringify({ id: 'mock_wb_session_1' }));
@@ -552,9 +555,11 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             res.end(JSON.stringify({ value: sheetsState.map((s, i) => ({ id: `ws_${i}`, name: s.name })) }));
             return;
           }
-          if (req.method === 'POST' && url.endsWith('/workbook/worksheets')) {
+          if (req.method === 'POST' && (url.endsWith('/workbook/worksheets/add') || url.endsWith('/workbook/worksheets'))) {
             const parsed = JSON.parse(body || '{}');
-            sheetsState.push({ name: parsed.name, rows: [] });
+            if (!sheetsState.some((s) => s.name === parsed.name)) {
+              sheetsState.push({ name: parsed.name, rows: [] });
+            }
             res.statusCode = 201;
             res.end(JSON.stringify({ id: `ws_${sheetsState.length}`, name: parsed.name }));
             return;
@@ -564,8 +569,28 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             return;
           }
           if (req.method === 'POST' && url.includes('/tables/add')) {
+            const parsed = JSON.parse(body || '{}');
+            const addrSheet = String(parsed.address || '').split('!')[0] || sheetsState[sheetsState.length - 1]?.name || 'Sheet1';
+            tableSheetMap.set('tbl_1', addrSheet);
             res.statusCode = 201;
             res.end(JSON.stringify({ id: 'tbl_1', name: 'Table1' }));
+            return;
+          }
+          if (req.method === 'POST' && /\/workbook\/tables\/[^/]+\/rows\/add$/.test(url)) {
+            const tblMatch = /\/workbook\/tables\/([^/]+)\/rows\/add$/.exec(url);
+            const tblId = decodeURIComponent(tblMatch?.[1] || 'tbl_1');
+            const wsName = tableSheetMap.get(tblId) || sheetsState[sheetsState.length - 1]?.name || 'Sheet1';
+            const found = sheetsState.find((s) => s.name === wsName);
+            const parsed = JSON.parse(body || '{}');
+            if (found && Array.isArray(parsed.values)) {
+              found.rows.push(...parsed.values);
+            }
+            res.statusCode = 201;
+            res.end(JSON.stringify({ values: parsed.values || [] }));
+            return;
+          }
+          if (req.method === 'PATCH' && /\/workbook\/tables\/[^/]+$/.test(url)) {
+            res.end(JSON.stringify({ id: 'tbl_1', name: 'Table1', style: 'TableStyleMedium2' }));
             return;
           }
           if (url.includes('/usedRange')) {
@@ -577,12 +602,23 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             return;
           }
           if (req.method === 'PATCH' && url.includes('/range(') && !url.includes('/format/')) {
-            const m = /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/range/.exec(url) || /worksheets\/([^/]+)\/range/.exec(url);
+            const m = /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/range\(address='([^']+)'\)/.exec(url)
+              || /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/range/.exec(url)
+              || /worksheets\/([^/]+)\/range/.exec(url);
             const wsName = decodeURIComponent(m?.[1] || 'Sheet1').replace(/'/g, '');
+            const addr = m?.[2] ? decodeURIComponent(m[2]) : '';
             const found = sheetsState.find((s) => s.name === wsName);
             const parsed = JSON.parse(body || '{}');
             if (found && Array.isArray(parsed.values)) {
-              found.rows.push(...parsed.values);
+              const rowRangeMatch = /^[A-Z]+(\d+):[A-Z]+(\d+)$/i.exec(addr);
+              if (rowRangeMatch) {
+                const startRowIdx = Math.max(0, Number(rowRangeMatch[1]) - 1);
+                parsed.values.forEach((rowVals: any[], offset: number) => {
+                  found.rows[startRowIdx + offset] = rowVals;
+                });
+              } else {
+                found.rows.push(...parsed.values);
+              }
             }
             res.end(JSON.stringify({ values: parsed.values }));
             return;
@@ -608,7 +644,7 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             return;
           }
           res.statusCode = 404;
-          res.end(JSON.stringify({ error: { message: `Unhandled mock Graph endpoint: ${req.method} ${url}` } }));
+          res.end(JSON.stringify({ error: { message: `Unhandled mock Graph endpoint: ${req.method} ${rawUrl}` } }));
         });
       });
 
@@ -650,6 +686,219 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
         assert.equal(syncRes.worksheet_name, 'Signal_Online_001');
       } finally {
         await new Promise<void>((resolve) => mockGraph.close(() => resolve()));
+      }
+    });
+
+    await t.test('25: Pure-Node OOXML DOCX parser extracts Word paragraphs & tables and rejects corrupt archives', async () => {
+      const buildMinimalDocx = (documentXml: string): Buffer => {
+        const entryName = Buffer.from('word/document.xml', 'utf8');
+        const payload = Buffer.from(documentXml, 'utf8');
+        const compressed = zlib.deflateRawSync(payload);
+        // CRC32 helper
+        let crc = 0xffffffff;
+        for (let i = 0; i < payload.length; i += 1) {
+          crc ^= payload[i];
+          for (let j = 0; j < 8; j += 1) {
+            crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+          }
+        }
+        crc = (crc ^ 0xffffffff) >>> 0;
+
+        const localHeader = Buffer.alloc(30 + entryName.length);
+        localHeader.writeUInt32LE(0x04034b50, 0);
+        localHeader.writeUInt16LE(20, 4);
+        localHeader.writeUInt16LE(0, 6);
+        localHeader.writeUInt16LE(8, 8); // deflate
+        localHeader.writeUInt32LE(crc, 14);
+        localHeader.writeUInt32LE(compressed.length, 18);
+        localHeader.writeUInt32LE(payload.length, 22);
+        localHeader.writeUInt16LE(entryName.length, 26);
+        localHeader.writeUInt16LE(0, 28);
+        entryName.copy(localHeader, 30);
+
+        const centralOffset = localHeader.length + compressed.length;
+        const centralHeader = Buffer.alloc(46 + entryName.length);
+        centralHeader.writeUInt32LE(0x02014b50, 0);
+        centralHeader.writeUInt16LE(20, 4);
+        centralHeader.writeUInt16LE(20, 6);
+        centralHeader.writeUInt16LE(8, 10);
+        centralHeader.writeUInt32LE(crc, 16);
+        centralHeader.writeUInt32LE(compressed.length, 20);
+        centralHeader.writeUInt32LE(payload.length, 24);
+        centralHeader.writeUInt16LE(entryName.length, 28);
+        centralHeader.writeUInt32LE(0, 42);
+        entryName.copy(centralHeader, 46);
+
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0);
+        eocd.writeUInt16LE(1, 8);
+        eocd.writeUInt16LE(1, 10);
+        eocd.writeUInt32LE(centralHeader.length, 12);
+        eocd.writeUInt32LE(centralOffset, 16);
+        return Buffer.concat([localHeader, compressed, centralHeader, eocd]);
+      };
+
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p><w:r><w:t>Project Spec: Rail Yard Signalling Upgrade</w:t></w:r></w:p>
+            <w:tbl>
+              <w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Qty</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Unit Cost</w:t></w:r></w:p></w:tc></w:tr>
+              <w:tr><w:tc><w:p><w:r><w:t>Signal Relay</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>4</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1250</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl>
+          </w:body>
+        </w:document>`;
+      const docxPath = path.join(tmpDir, 'sample_boq.docx');
+      fs.writeFileSync(docxPath, buildMinimalDocx(xml));
+      const parsed = await parseUploadedDocument({
+        documentId: 901,
+        filePath: docxPath,
+        filename: 'sample_boq.docx',
+        outputsDir: tmpDir,
+      });
+      assert.equal(parsed.tables.length, 1);
+      assert.deepEqual(parsed.tables[0].headers, ['Item', 'Qty', 'Unit Cost']);
+      assert.deepEqual(parsed.tables[0].rows[0], ['Signal Relay', '4', '1250']);
+      assert.ok((parsed.pages[0]?.text || '').includes('Rail Yard Signalling Upgrade'));
+
+      const badDocx = path.join(tmpDir, 'corrupt.docx');
+      fs.writeFileSync(badDocx, Buffer.from('not a real zip archive', 'utf8'));
+      await assert.rejects(
+        () => parseUploadedDocument({ documentId: 902, filePath: badDocx, filename: 'corrupt.docx', outputsDir: tmpDir }),
+        /corrupt|invalid/i
+      );
+    });
+
+    await t.test('26: Multi-page continued PDF table merges seamlessly and approved skill styling applies', async () => {
+      const multiPagePdf = buildMinimalPdf([
+        ['Item   Qty   Unit Price   Total', 'Relay A   2   100.00   200.00'],
+        ['Item   Qty   Unit Price   Total', 'Relay B   3   150.00   450.00'],
+      ]);
+      const mpPath = path.join(tmpDir, 'continued_boq.pdf');
+      fs.writeFileSync(mpPath, multiPagePdf);
+      const parsed = await parseUploadedDocument({
+        documentId: 903,
+        filePath: mpPath,
+        filename: 'continued_boq.pdf',
+        outputsDir: tmpDir,
+      });
+      assert.equal(parsed.pages.length, 2);
+      assert.ok(parsed.tables.length >= 1);
+      const mergedRows = parsed.tables[0].rows;
+      assert.ok(mergedRows.length >= 2, `Expected merged table >=2 rows, got ${mergedRows.length}`);
+
+      const styledPath = path.join(tmpDir, 'skill_styled.xlsx');
+      const writeRes = await writeRowsToWorkbook({
+        filePath: styledPath,
+        worksheetName: 'Cost_Styled_001',
+        sourceHeaders: ['Item', 'Amount'],
+        rows: [{ Item: 'Cable', Amount: '1250.50' }],
+        skillStyling: {
+          header_fill: '#0F766E',
+          freeze_row: 1,
+          auto_filter: true,
+          column_num_fmts: { Amount: '$#,##0.00' },
+        },
+      });
+      assert.equal(writeRes.verified, true);
+
+      const verifyWb = new ExcelJS.Workbook();
+      await verifyWb.xlsx.readFile(styledPath);
+      const ws = verifyWb.getWorksheet('Cost_Styled_001')!;
+      assert.ok(ws, 'Styled sheet should exist');
+      assert.equal((ws.getRow(1).getCell(1).fill as any)?.fgColor?.argb, 'FF0F766E');
+      assert.equal(ws.getRow(2).getCell(2).numFmt, '$#,##0.00');
+    });
+
+    await t.test('27: Preview token isolation, dashboard telemetry, and browse-fs file_path contract', async () => {
+      const apiDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-ut-sec27-'));
+      const srvCtx = createAppServer(apiDir2);
+      await new Promise<void>((resolve) => srvCtx.server.listen(0, '127.0.0.1', () => resolve()));
+      const addr = srvCtx.server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        const meRes = await fetch(`${baseUrl}/api/auth/me`, { headers: { 'X-Workspace-Session': sessionId } });
+        assert.equal(meRes.status, 200);
+        const meJson = await meRes.json() as any;
+        assert.ok(typeof meJson.preview_token === 'string' && meJson.preview_token.length > 20);
+
+        // Create a dummy document owned by sessionId with a rendered preview PNG
+        const docId = srvCtx.store.nextId('document');
+        const docOutDir = path.join(srvCtx.store.outputsDir, `doc_${docId}`);
+        fs.mkdirSync(docOutDir, { recursive: true });
+        const previewPng = await sharp({
+          create: { width: 64, height: 64, channels: 3, background: { r: 20, g: 120, b: 80 } },
+        }).png().toBuffer();
+        const previewFile = path.join(docOutDir, 'page_1.png');
+        fs.writeFileSync(previewFile, previewPng);
+        srvCtx.store.state.documents.push({
+          id: docId,
+          session_id: sessionId,
+          filename: 'preview_check.png',
+          stored_path: previewFile,
+          file_type: 'png',
+          file_size: previewPng.length,
+          content_hash: 'abc123',
+          duplicate_of_document_id: null,
+          domain: 'general',
+          page_count: 1,
+          status: 'completed',
+          sync_status: 'synchronized',
+          records_extracted: 1,
+          tables_detected: 0,
+          signals_detected: 0,
+          rows_inserted: 1,
+          destination_workbook: 'Test.xlsx',
+          destination_worksheet: 'Sheet1',
+          destination_path: '',
+          engine_used: 'local_backup_xlsx',
+          processing_time_ms: 42,
+          failed_pages: [],
+          error_message: '',
+          upload_time: new Date().toISOString(),
+          completed_at: new Date().toISOString(),
+        });
+
+        // Cross-session access without preview token is denied
+        const crossRes = await fetch(`${baseUrl}/outputs/doc_${docId}/page_1.png`, {
+          headers: { 'X-Workspace-Session': 'ws_intruder_99999' },
+        });
+        assert.equal(crossRes.status, 403);
+
+        // Signed ?pt=<token> grants authorized <img> access
+        const okRes = await fetch(`${baseUrl}/outputs/doc_${docId}/page_1.png?pt=${encodeURIComponent(meJson.preview_token)}`, {
+          headers: { 'X-Workspace-Session': 'ws_intruder_99999' },
+        });
+        assert.equal(okRes.status, 200);
+
+        // Dashboard returns complete telemetry fields
+        const dashRes = await fetch(`${baseUrl}/api/dashboard`, { headers: { 'X-Workspace-Session': sessionId } });
+        assert.equal(dashRes.status, 200);
+        const dashJson = await dashRes.json() as any;
+        assert.equal(dashJson.backend_health.status, 'healthy');
+        assert.ok('avg_processing_ms' in dashJson);
+        assert.ok('failed_jobs' in dashJson);
+        assert.ok('successful_excel_writes' in dashJson);
+        assert.ok('datasets_summary' in dashJson);
+        assert.ok('skills_summary' in dashJson);
+
+        // browse-fs returns file_path on workbooks
+        const sampleWbPath = path.join(srvCtx.store.workbooksDir, 'browse_contract_test.xlsx');
+        await writeRowsToWorkbook({
+          filePath: sampleWbPath,
+          worksheetName: 'Sheet1',
+          sourceHeaders: ['Key'],
+          rows: [{ Key: 'OK' }],
+        });
+        const fsRes = await fetch(`${baseUrl}/api/excel/browse-fs`, { headers: { 'X-Workspace-Session': sessionId } });
+        assert.equal(fsRes.status, 200);
+        const fsJson = await fsRes.json() as any;
+        assert.ok(fsJson.workbooks.some((w: any) => w.file_path === sampleWbPath && w.path === sampleWbPath));
+      } finally {
+        srvCtx.worker.stop();
+        await new Promise<void>((resolve) => srvCtx.server.close(() => resolve()));
+        fs.rmSync(apiDir2, { recursive: true, force: true });
       }
     });
   } finally {

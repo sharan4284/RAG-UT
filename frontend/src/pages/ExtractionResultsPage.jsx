@@ -7,7 +7,7 @@ import {
   listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
   getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
-  updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, downloadActiveExcel,
+  updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, appendPreviewToken, downloadActiveExcel,
   downloadDocumentExcel, downloadDocumentCsv, getDocumentSignals, verifyRailwaySignal, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
@@ -566,7 +566,7 @@ export default function ExtractionResultsPage() {
                         <div style={{ position: 'relative', width: '100%', maxHeight: 280, display: 'flex', justifyContent: 'center', overflow: 'hidden', borderRadius: 6, background: '#020617' }}>
                           <div style={{ position: 'relative', display: 'inline-block', maxHeight: 280 }}>
                             <img
-                              src={railwaySignals[0].image_url}
+                              src={appendPreviewToken(railwaySignals[0].image_url)}
                               alt="Railway Signal Detection"
                               style={{ display: 'block', maxHeight: 280, maxWidth: '100%', width: 'auto', height: 'auto' }}
                             />
@@ -776,10 +776,10 @@ export default function ExtractionResultsPage() {
                         <strong>Page {d.page_number} · {d.analysis?.diagram_type?.replace(/_/g, ' ')}</strong>
                         <span className="badge badge-neutral">{d.provider} · {Math.round((d.analysis?.confidence || 0) * 100)}%</span>
                       </div>
-                      <img src={d.url} alt={d.filename} style={{ width: '100%', maxHeight: 200, objectFit: 'contain', background: '#0F172A', borderRadius: 6, marginBottom: 10 }} />
+                      <img src={appendPreviewToken(d.url)} alt={d.filename} style={{ width: '100%', maxHeight: 200, objectFit: 'contain', background: '#0F172A', borderRadius: 6, marginBottom: 10 }} />
                       {(d.analysis?.symbols || []).length > 0 && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-                          {d.analysis.symbols.map((s, i) => <span key={i} className="badge badge-success">{s.designator} ({s.symbol_name})</span>)}
+                          {d.analysis.symbols.map((s, i) => <span key={i} className="meta-tag">{s.designator} ({s.symbol_name})</span>)}
                         </div>
                       )}
                       {d.analysis?.description && <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>{d.analysis.description}</p>}
@@ -791,12 +791,12 @@ export default function ExtractionResultsPage() {
 
             {tab === 'rag' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 540, overflowY: 'auto' }}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', fontSize: '0.8rem' }}>
-                  <span className="badge badge-success">{ragContext?.vector_store?.vector_db || 'ChromaDB'}</span>
-                  <span className="badge badge-neutral">Model: {ragContext?.vector_store?.embedding_model || 'all-MiniLM-L6-v2'} ({ragContext?.vector_store?.dimension || 384}-d)</span>
-                  <span className="badge badge-neutral">Chunks: {ragContext?.chunks_count || 0}</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  <span className="badge badge-success">{ragContext?.vector_store?.vector_db || 'Local Persistent Vector Index'}</span>
+                  <span>Model: <strong style={{ color: 'var(--text-primary)' }}>{ragContext?.vector_store?.embedding_model || 'all-MiniLM-L6-v2'}</strong> ({ragContext?.vector_store?.dimension || 384}-d)</span>
+                  <span>Chunks: <strong style={{ color: 'var(--text-primary)' }}>{ragContext?.chunks_count || 0}</strong></span>
                   {ragContext?.content_hash && (
-                    <span className="badge badge-neutral" style={{ fontFamily: 'monospace' }}>SHA256: {ragContext.content_hash.slice(0, 12)}</span>
+                    <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.75rem' }}>SHA256: {ragContext.content_hash.slice(0, 12)}</span>
                   )}
                   {ragContext?.duplicate_of_document_id && (
                     <span className="badge badge-warning">Duplicate of Doc #{ragContext.duplicate_of_document_id}</span>

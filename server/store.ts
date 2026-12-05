@@ -527,9 +527,9 @@ export class PersistentStore {
     if (existing) {
       return existing;
     }
-    const deterministic = crypto.createHash('sha256').update(`excelflow-vault-key:${this.dataDir}`).digest();
-    inMemoryFallbackKeys.set(this.dataDir, deterministic);
-    return deterministic;
+    const generated = crypto.randomBytes(32);
+    inMemoryFallbackKeys.set(this.dataDir, generated);
+    return generated;
   }
 
   private createEmptyState(): AppState {
@@ -603,9 +603,19 @@ export class PersistentStore {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const tmpPath = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmpPath, this.statePath);
+    const tmpPath = `${this.statePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(this.state), 'utf8');
+      fs.renameSync(tmpPath, this.statePath);
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
   }
 
   public scheduleSave(): void {
@@ -633,24 +643,16 @@ export class PersistentStore {
     if (!ciphertext) return '';
     const parts = ciphertext.split('.');
     if (parts.length !== 3) return '';
-    const iv = Buffer.from(parts[0], 'base64');
-    const tag = Buffer.from(parts[1], 'base64');
-    const data = Buffer.from(parts[2], 'base64');
-    const candidateKeys = [
-      this.secretKey,
-      Buffer.from('dd0c3accbd55c769da2214cd2bb17dae0cd0b0f1c84390d607bb0a7620096df0', 'hex'),
-      Buffer.from('518049b3ffc840f4d36e3b9ffffe85cc6d225b66c144e40cb5a98a99d891bc12', 'hex'),
-    ];
-    for (const key of candidateKeys) {
-      try {
-        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-        decipher.setAuthTag(tag);
-        return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-      } catch {
-        // try next candidate key
-      }
+    try {
+      const iv = Buffer.from(parts[0], 'base64');
+      const tag = Buffer.from(parts[1], 'base64');
+      const data = Buffer.from(parts[2], 'base64');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', this.secretKey, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    } catch {
+      return '';
     }
-    return '';
   }
 
   public hashPassword(password: string): string {
@@ -686,6 +688,31 @@ export class PersistentStore {
       const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
       if (typeof parsed.exp !== 'number' || parsed.exp < Math.floor(Date.now() / 1000)) return null;
       return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  public signPreviewToken(sessionId: string, ttlSeconds = 3600): string {
+    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const body = Buffer.from(JSON.stringify({ sid: sessionId, exp }), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', this.secretKey).update(`preview:${body}`).digest('base64url');
+    return `${body}.${sig}`;
+  }
+
+  public verifyPreviewToken(token: string): string | null {
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 2) return null;
+    const [body, sig] = parts;
+    const expected = crypto.createHmac('sha256', this.secretKey).update(`preview:${body}`).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+      if (typeof parsed?.sid !== 'string' || typeof parsed?.exp !== 'number') return null;
+      if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+      return parsed.sid;
     } catch {
       return null;
     }

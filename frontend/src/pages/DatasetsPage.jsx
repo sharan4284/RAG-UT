@@ -375,12 +375,16 @@ export default function DatasetsPage() {
                       {ds.records_count} items · {ds.tables_count} tables · {ds.chunks_count} vectors
                     </td>
                     <td style={{ fontSize: '0.8rem', fontWeight: 600, color: APPROVAL_COLORS[ds.approval_status] || 'var(--text-secondary)' }}>
-                      {ds.approval_status.replace(/_/g, ' ').toUpperCase()}
-                      {ds.approved_by ? (
-                        <div style={{ fontSize: '0.72rem', fontWeight: 400, color: 'var(--text-muted)' }}>
-                          by {ds.approved_by}
+                      <div>{ds.approval_status.replace(/_/g, ' ').toUpperCase()}</div>
+                      <div style={{ fontSize: '0.72rem', fontWeight: 400, color: 'var(--text-muted)' }}>
+                        Index: {ds.status || 'ready'}
+                        {ds.approved_by ? ` · by ${ds.approved_by}` : ''}
+                      </div>
+                      {ds.error_message && (
+                        <div style={{ fontSize: '0.72rem', fontWeight: 500, color: 'var(--danger-text)', marginTop: 2 }}>
+                          {ds.error_message}
                         </div>
-                      ) : null}
+                      )}
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
@@ -441,13 +445,38 @@ export default function DatasetsPage() {
                 {selectedDetail.dataset.name} · Inspection ({selectedDetail.total_items} items)
               </h3>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                v{selectedDetail.dataset.version} · {selectedDetail.dataset.domain} · {(selectedDetail.dataset.processing_history || []).length} lifecycle event(s)
+                v{selectedDetail.dataset.version} · {selectedDetail.dataset.domain} · Index: {selectedDetail.dataset.status || 'ready'} · {(selectedDetail.dataset.processing_history || []).length} lifecycle event(s)
               </div>
             </div>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedDetail(null)}>
               Close
             </button>
           </div>
+
+          {selectedDetail.dataset.error_message && (
+            <div className="alerts alert-danger" style={{ marginBottom: 12 }}>
+              {selectedDetail.dataset.error_message}
+            </div>
+          )}
+
+          {(selectedDetail.dataset.processing_history || []).length > 0 && (
+            <div style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
+              <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                Dataset Processing &amp; Indexing History
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {(selectedDetail.dataset.processing_history || []).map((ev, idx) => (
+                  <div key={idx} style={{ display: 'flex', gap: 10, fontSize: '0.76rem', alignItems: 'baseline', flexWrap: 'wrap' }}>
+                    <span className="meta-tag">{ev.action || ev.stage || 'event'}</span>
+                    <span style={{ color: 'var(--text-primary)' }}>{ev.details || ev.message || ''}</span>
+                    <span style={{ color: 'var(--text-muted)', marginLeft: 'auto', fontFamily: 'JetBrains Mono, monospace', fontSize: '0.71rem' }}>
+                      {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="table-wrap" style={{ maxHeight: 300, overflowY: 'auto' }}>
             <table className="data-table">

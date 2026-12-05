@@ -503,7 +503,7 @@ export async function analyzeRailwaySignalImage(
 
     heads.push({
       signal_head_number: idx + 1,
-      signal_id: idx === 0 ? parsedSignalId : parsedSignalId ? `${parsedSignalId}-H${idx + 1}` : '',
+      signal_id: idx === 0 ? parsedSignalId || 'UNREAD' : parsedSignalId ? `${parsedSignalId}-H${idx + 1}` : 'UNREAD',
       signal_type: signalType,
       visible_light_color: visibleColor,
       illumination_status: illuminationStatus,
@@ -563,7 +563,7 @@ export async function analyzeRailwaySignalImage(
     const unlitConf = Number((candidateBoards.length > 0 ? 0.62 : 0.48).toFixed(3));
     heads.push({
       signal_head_number: 1,
-      signal_id: parsedSignalId,
+      signal_id: parsedSignalId || 'UNREAD',
       signal_type: candidateBoards.length > 0 ? 'SIGNAL_BOARD_OR_UNLIT_HEAD' : 'COLOUR_LIGHT_UNLIT_OR_DARK',
       visible_light_color: 'UNLIT',
       illumination_status: 'UNLIT',

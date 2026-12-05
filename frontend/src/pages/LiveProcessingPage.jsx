@@ -200,7 +200,7 @@ export default function LiveProcessingPage() {
             <Activity size={12} /> {wsConnected ? 'Live Stream Active' : 'Stream Idle'}
           </span>
           {workerInfo && (
-            <span className="badge badge-neutral" title={`Memory: ${workerInfo.memory_mb || '?'} MB · Recovered jobs: ${workerInfo.recovered_jobs ?? 0}`}>
+            <span className="meta-tag" title={`Memory: ${workerInfo.memory_mb || '?'} MB · Recovered jobs: ${workerInfo.recovered_jobs ?? 0}`}>
               Worker: {workerInfo.status} ({workerInfo.queue_backend}) · {workerInfo.memory_mb ?? '—'} MB
             </span>
           )}

@@ -1216,7 +1216,8 @@ export default function ExcelConnectionPage() {
                   onClick={() => {
                     const existingName = newBookPath.trim().split(/[\\/]/).pop() || 'ExcelFlow_Workbook.xlsx';
                     const fname = existingName.includes('.') ? existingName : `${existingName}.xlsx`;
-                    setNewBookPath(`${fsData.current_dir}\\${fname}`);
+                    const sep = fsData.current_dir.includes('\\') ? '\\' : '/';
+                    setNewBookPath(`${fsData.current_dir.replace(/[\\/]+$/, '')}${sep}${fname}`);
                     setFsModalOpen(false);
                   }}
                 >

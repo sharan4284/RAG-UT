@@ -583,7 +583,7 @@ export default function UploadExtractPage() {
                   {s.canonical_stage && (
                     <span className="badge badge-info" style={{ fontSize: '0.68rem', fontWeight: 700 }}>{s.canonical_stage}</span>
                   )}
-                  <span className="badge badge-neutral" style={{ fontFamily: 'monospace', fontSize: '0.7rem' }}>{s.stage}</span>
+                  <span className="meta-tag">{s.stage}</span>
                   <span>{s.message}</span>
                 </div>
                 <span style={{ color: 'var(--text-muted)', fontSize: '0.74rem', whiteSpace: 'nowrap' }}>{s.timestamp ? new Date(s.timestamp).toLocaleTimeString() : ''}</span>

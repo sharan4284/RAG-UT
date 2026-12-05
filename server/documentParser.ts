@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { analyzeRailwaySignalImage, type SignalImageAnalysisResult } from './railwaySignalCv.ts';
@@ -215,10 +216,13 @@ function extractDiagramSymbolsFromText(text: string): Array<{ designator: string
   const seen = new Set<string>();
   const patterns: Array<[RegExp, string]> = [
     [/\b(SIG[-_]?\d+[A-Z]?)\b/gi, 'Railway Signal Head'],
+    [/\b(S[-_]?\d{2,}[A-Z]?)\b/gi, 'Railway Signal Head'],
     [/\b(TR[-_]?\d+[A-Z]?)\b/gi, 'Track Circuit / Transformer'],
+    [/\b(TC[-_]?\d+[A-Z]?)\b/gi, 'Track Circuit'],
     [/\b(RLY[-_]?\d+[A-Z]?|K\d{1,3})\b/gi, 'Interlocking Relay'],
     [/\b(AXC[-_]?\d+[A-Z]?)\b/gi, 'Axle Counter'],
-    [/\b(PT[-_]?\d+[A-Z]?|SW[-_]?\d+[A-Z]?)\b/gi, 'Point Machine / Switch'],
+    [/\b(PT[-_]?\d+[A-Z]?|SW[-_]?\d+[A-Z]?|P[-_]\d+[A-Z]?)\b/gi, 'Point Machine / Switch'],
+    [/\b(LC[-_]?\d+[A-Z]?|TPWS[-_]?\d+[A-Z]?)\b/gi, 'Trackside Safety Equipment'],
     [/\b(R\d{1,3})\b/g, 'Resistor'],
     [/\b(C\d{1,3})\b/g, 'Capacitor'],
   ];
@@ -235,6 +239,134 @@ function extractDiagramSymbolsFromText(text: string): Array<{ designator: string
     }
   }
   return symbols;
+}
+
+function decodeXmlEntities(xmlText: string): string {
+  return xmlText
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function extractZipEntryText(zipBuf: Buffer, entryName: string): string | null {
+  // Locate End of Central Directory (PK\x05\x06)
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65558); i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return null;
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  let pos = cdOffset;
+
+  for (let idx = 0; idx < totalEntries && pos + 46 <= zipBuf.length; idx++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const compMethod = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const name = zipBuf.toString('utf8', pos + 46, pos + 46 + nameLen);
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (name !== entryName) continue;
+    if (localHeaderOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      return null;
+    }
+    const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const compressed = zipBuf.subarray(dataStart, dataStart + compSize);
+    if (compMethod === 0) return compressed.toString('utf8');
+    if (compMethod === 8) return zlib.inflateRawSync(compressed).toString('utf8');
+    return null;
+  }
+  return null;
+}
+
+function parseWordXmlText(xmlFragment: string): string {
+  const withBreaks = xmlFragment
+    .replace(/<w:tab\b[^>]*\/>/g, '\t')
+    .replace(/<w:(?:br|cr)\b[^>]*\/>/g, '\n');
+  const texts: string[] = [];
+  const tRx = /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g;
+  let m: RegExpExecArray | null;
+  while ((m = tRx.exec(withBreaks)) !== null) {
+    texts.push(decodeXmlEntities(m[1]));
+  }
+  return texts.join('').replace(/\s+/g, ' ').trim();
+}
+
+function parseDocxOoxmlBuffer(zipBuf: Buffer): {
+  fullText: string;
+  tables: Array<{ headers: string[]; rows: string[][] }>;
+} {
+  if (zipBuf.length < 22 || zipBuf.readUInt16LE(0) !== 0x4b50) {
+    throw new CorruptDocumentError('CORRUPT_OR_INVALID_DOCUMENT: Uploaded .docx file is not a valid ZIP/OOXML container.');
+  }
+  const docXml = extractZipEntryText(zipBuf, 'word/document.xml');
+  if (!docXml) {
+    throw new CorruptDocumentError('CORRUPT_OR_INVALID_DOCUMENT: Uploaded .docx archive is missing word/document.xml.');
+  }
+
+  const parsedTables: Array<{ headers: string[]; rows: string[][] }> = [];
+  const tblRx = /<w:tbl\b[\s\S]*?<\/w:tbl>/g;
+  const nonTableXml = docXml.replace(tblRx, (tblXml) => {
+    const matrix: string[][] = [];
+    const trRx = /<w:tr\b[\s\S]*?<\/w:tr>/g;
+    let trM: RegExpExecArray | null;
+    while ((trM = trRx.exec(tblXml)) !== null) {
+      const cells: string[] = [];
+      const tcRx = /<w:tc\b[\s\S]*?<\/w:tc>/g;
+      let tcM: RegExpExecArray | null;
+      while ((tcM = tcRx.exec(trM[0])) !== null) {
+        const pLines: string[] = [];
+        const pRx = /<w:p\b[\s\S]*?<\/w:p>/g;
+        let pM: RegExpExecArray | null;
+        while ((pM = pRx.exec(tcM[0])) !== null) {
+          const line = parseWordXmlText(pM[0]);
+          if (line) pLines.push(line);
+        }
+        cells.push(pLines.join(' ').trim());
+      }
+      if (cells.some(Boolean)) matrix.push(cells);
+    }
+    if (matrix.length >= 2 && matrix[0].length >= 2) {
+      const headers = matrix[0].map((h, i) => h || `Column_${i + 1}`);
+      const rows = matrix.slice(1).map((r) => {
+        const pad = [...r];
+        while (pad.length < headers.length) pad.push('');
+        return pad.slice(0, headers.length);
+      });
+      parsedTables.push({ headers, rows });
+    }
+    return '\n';
+  });
+
+  const paragraphLines: string[] = [];
+  const pRx = /<w:p\b[\s\S]*?<\/w:p>/g;
+  let pM: RegExpExecArray | null;
+  while ((pM = pRx.exec(nonTableXml)) !== null) {
+    const line = parseWordXmlText(pM[0]);
+    if (line) paragraphLines.push(line);
+  }
+  for (const t of parsedTables) {
+    paragraphLines.push(t.headers.join(' | '));
+    for (const r of t.rows) paragraphLines.push(r.join(' | '));
+  }
+
+  return {
+    fullText: paragraphLines.join('\n'),
+    tables: parsedTables,
+  };
 }
 
 async function parsePdfWithPdfJs(
@@ -379,7 +511,32 @@ async function parsePdfWithPdfJs(
   } else if (typeof doc.cleanup === 'function') {
     await doc.cleanup();
   }
-  return { pages, tables, failedPages };
+
+  // Reconstruct multi-page continued tables when consecutive pages share identical column headers
+  const mergedTables: Omit<ExtractedTableRecord, 'id' | 'document_id'>[] = [];
+  for (const tbl of tables) {
+    const prev = mergedTables[mergedTables.length - 1];
+    const normCur = tbl.headers.map((h) => h.trim().toLowerCase()).join('|');
+    const normPrev = prev ? prev.headers.map((h) => h.trim().toLowerCase()).join('|') : '';
+    if (
+      prev &&
+      normCur === normPrev &&
+      tbl.page_number > prev.page_number
+    ) {
+      prev.rows.push(...tbl.rows);
+      prev.title = prev.title.includes('(Multi-page)')
+        ? prev.title
+        : `${prev.title} (Multi-page)`;
+      prev.extraction_method = `${prev.extraction_method}+multipage_merge`;
+    } else {
+      mergedTables.push(tbl);
+    }
+  }
+  mergedTables.forEach((t, idx) => {
+    t.table_index = idx + 1;
+  });
+
+  return { pages, tables: mergedTables, failedPages };
 }
 
 export async function parseUploadedDocument(params: {
@@ -608,6 +765,49 @@ export async function parseUploadedDocument(params: {
       image_path: previewPath,
       confidence: 0.99,
     });
+  } else if (ext === '.docx') {
+    const docxBuf = fs.readFileSync(filePath);
+    const parsedDocx = parseDocxOoxmlBuffer(docxBuf);
+    const previewPath = path.join(docOutDir, 'page_1.png');
+    await renderTextPagePreviewPng(filename, 1, parsedDocx.fullText, previewPath);
+    pages.push({
+      page: 1,
+      text: parsedDocx.fullText,
+      word_count: parsedDocx.fullText.split(/\s+/).filter(Boolean).length,
+      ocr_engine: 'ooxml_docx_zip_parser',
+      image_path: previewPath,
+      confidence: 0.97,
+    });
+    parsedDocx.tables.forEach((t, idx) => {
+      tables.push({
+        page_number: 1,
+        table_index: idx + 1,
+        title: `Word Table #${idx + 1}`,
+        headers: t.headers,
+        rows: t.rows,
+        extraction_method: 'ooxml_docx_table_parser',
+        confidence: 0.97,
+      });
+    });
+    if (parsedDocx.tables.length === 0) {
+      tables.push(...detectTextTables(parsedDocx.fullText, 1, 1));
+    }
+    const symbols = extractDiagramSymbolsFromText(parsedDocx.fullText);
+    if (symbols.length >= 2) {
+      diagrams.push({
+        page_number: 1,
+        filename: 'page_1.png',
+        url: `/outputs/doc_${documentId}/page_1.png`,
+        provider: 'local_schematic_symbol_parser',
+        analysis: {
+          diagram_type: 'railway_or_engineering_schematic',
+          confidence: 0.87,
+          description: `Extracted ${symbols.length} technical/signalling symbols from Word document.`,
+          symbols,
+          labels: symbols.map((s) => s.designator),
+        },
+      });
+    }
   } else {
     // Plain text / fallback reader
     const raw = fs.readFileSync(filePath, 'utf8');

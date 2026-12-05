@@ -90,25 +90,75 @@ export function createAppServer(customDataDir?: string) {
   });
   worker.start();
 
+  const allowedOriginList = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowedOriginRegex = process.env.ALLOWED_ORIGIN_REGEX
+    ? (() => {
+        try {
+          return new RegExp(process.env.ALLOWED_ORIGIN_REGEX, 'i');
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+
+  function isTrustedOrigin(origin?: string): boolean {
+    if (!origin) return true;
+    if (allowedOriginList.includes('*') || allowedOriginList.includes(origin)) return true;
+    if (allowedOriginRegex && allowedOriginRegex.test(origin)) return true;
+    return /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?$/i.test(origin) ||
+      /^https:\/\/[a-zA-Z0-9-]+\.(?:[a-zA-Z0-9-]+\.)?(?:run\.app|onrender\.com|vercel\.app)$/i.test(origin);
+  }
+
+  function sanitizeDownloadFilename(rawName: string, fallback = 'export'): string {
+    const cleaned = String(rawName || fallback)
+      .replace(/[\r\n\t\x00-\x1f\x7f"\\/;:*?<>|]+/g, '_')
+      .replace(/[^\x20-\x7e]+/g, '_')
+      .trim()
+      .slice(0, 120);
+    return cleaned || fallback;
+  }
+
+  function resolvePreviewOrSessionId(req: express.Request, res?: express.Response): string {
+    const pt = String(req.query?.pt || '').trim();
+    if (pt) {
+      const verifiedSid = store.verifyPreviewToken(pt);
+      if (verifiedSid) return verifiedSid;
+    }
+    return resolveSessionContext(store, req, res).sessionId;
+  }
+
   const app = express();
   app.set('trust proxy', 1);
-  app.use(cors({ origin: true, credentials: true, exposedHeaders: ['Content-Disposition', 'X-ExcelFlow-Sync-Stats'] }));
+  app.use(
+    cors({
+      origin: (origin, cb) => cb(null, isTrustedOrigin(origin)),
+      credentials: true,
+      exposedHeaders: ['Content-Disposition', 'X-ExcelFlow-Sync-Stats'],
+    })
+  );
   app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
-  app.use('/outputs', (req, res, next) => {
-    const match = /^\/doc_(\d+)\//.exec(req.path || '');
-    if (match) {
-      const docId = Number(match[1]);
-      const { sessionId } = resolveSessionContext(store, req);
-      const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
-      if (!doc) {
-        res.status(403).json({ detail: 'Access denied to document output asset.' });
-        return;
+  app.use(
+    '/outputs',
+    (req, res, next) => {
+      const match = /^\/doc_(\d+)\//.exec(req.path || '');
+      if (match) {
+        const docId = Number(match[1]);
+        const sessionId = resolvePreviewOrSessionId(req);
+        const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
+        if (!doc) {
+          res.status(403).json({ detail: 'Access denied to document output asset.' });
+          return;
+        }
       }
-    }
-    next();
-  }, express.static(store.outputsDir));
+      next();
+    },
+    express.static(store.outputsDir)
+  );
 
   const upload = multer({
     storage: multer.diskStorage({
@@ -368,6 +418,7 @@ export function createAppServer(customDataDir?: string) {
     res.json({
       authenticated: Boolean(user),
       session_id: sessionId,
+      preview_token: store.signPreviewToken(sessionId, 7200),
       user: user ? { id: user.id, username: user.username, email: user.email } : null,
     });
   });
@@ -404,6 +455,7 @@ export function createAppServer(customDataDir?: string) {
       user: { id: user.id, username: user.username, email: user.email },
       access_token: accessToken,
       refresh_token: refreshToken,
+      preview_token: store.signPreviewToken(`user_${user.id}`, 7200),
     });
   });
 
@@ -430,6 +482,7 @@ export function createAppServer(customDataDir?: string) {
       user: { id: user.id, username: user.username, email: user.email },
       access_token: accessToken,
       refresh_token: refreshToken,
+      preview_token: store.signPreviewToken(`user_${user.id}`, 7200),
     });
   });
 
@@ -481,6 +534,20 @@ export function createAppServer(customDataDir?: string) {
     );
     const onlineRowsSynced = onlineSyncs.reduce((s, x) => s + (x.rows_synced || 0) + (x.rows_updated || 0), 0);
 
+    const sessionDatasets = store.state.datasets.filter((d) => d.session_id === sessionId);
+    const sessionSkills = store.state.excelSkills.filter((s) => s.session_id === sessionId);
+    const sessionAudits = store.state.audits.filter((a) => a.session_id === sessionId);
+    const completedDocs = docs.filter((d) => d.status === 'completed');
+    const failedDocs = docs.filter((d) => d.status === 'failed');
+    const durations = completedDocs
+      .map((d) => Number(d.processing_time_ms || 0))
+      .filter((ms) => Number.isFinite(ms) && ms > 0);
+    const avgDurationMs = durations.length
+      ? Number((durations.reduce((s, n) => s + n, 0) / durations.length).toFixed(1))
+      : 0;
+    const localInf = getLocalInferenceStatus();
+    const telemetry = worker.getTelemetry();
+
     res.json({
       workbook_connected: Boolean(activeWb),
       workbook_live_open: false,
@@ -512,11 +579,40 @@ export function createAppServer(customDataDir?: string) {
       detected_open_workbook: false,
       pending_updates_count: pendingCount,
       total_documents: docs.length,
-      documents_processed: docs.filter((d) => d.status === 'completed').length,
+      documents_processed: completedDocs.length,
+      failed_jobs: failedDocs.length,
+      avg_processing_ms: avgDurationMs,
+      last_processing_ms: durations[0] || 0,
+      successful_excel_writes: sessionAudits.filter((a) => a.status === 'synchronized').length,
       records_extracted: recordsCount,
       rows_inserted_excel: onlineConn?.selected_item_id ? onlineRowsSynced : rowsInserted,
       rag_chunks_indexed: chunksCount,
       rag_retrievals_count: logsCount,
+      backend_health: {
+        status: 'healthy',
+        worker_status: telemetry.status,
+        active_jobs: telemetry.active_jobs,
+        queued_jobs: telemetry.queued_jobs,
+        uptime_seconds: telemetry.uptime_seconds,
+      },
+      ai_status: {
+        mode: localInf.mode,
+        vision_model: localInf.vision_model,
+        ocr_engine: localInf.ocr_engine,
+        embedding_model: EMBEDDING_MODEL_NAME,
+      },
+      datasets_summary: {
+        total: sessionDatasets.length,
+        approved: sessionDatasets.filter((d) => d.approval_status === 'approved').length,
+        pending_review: sessionDatasets.filter((d) => d.approval_status === 'pending_review').length,
+        indexing: sessionDatasets.filter((d) => d.status === 'processing').length,
+        reference_vectors: store.state.referenceChunks.filter((c) => c.session_id === sessionId).length,
+      },
+      skills_summary: {
+        total: sessionSkills.length,
+        approved: sessionSkills.filter((s) => s.approval_status === 'approved').length,
+        pending_review: sessionSkills.filter((s) => s.approval_status === 'pending_review').length,
+      },
       recent_activity: docs.slice(0, 12).map((d) => ({
         document_id: d.id,
         filename: d.filename,
@@ -526,6 +622,9 @@ export function createAppServer(customDataDir?: string) {
         processing_time_ms: d.processing_time_ms,
         signals_detected: d.signals_detected,
         upload_time: d.upload_time,
+        destination_workbook: d.destination_workbook,
+        destination_worksheet: d.destination_worksheet,
+        error_message: d.error_message,
       })),
     });
   });
@@ -906,7 +1005,7 @@ export function createAppServer(customDataDir?: string) {
   });
 
   app.get('/api/documents/:docId/pages/:pageNum/preview', (req, res) => {
-    const { sessionId } = resolveSessionContext(store, req, res);
+    const sessionId = resolvePreviewOrSessionId(req, res);
     const docId = Number(req.params.docId);
     const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
     if (!doc) {
@@ -1138,7 +1237,7 @@ export function createAppServer(customDataDir?: string) {
       (r) => r.document_id === docId && r.session_id === sessionId && (!idSet || idSet.has(r.id))
     );
     const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs);
-    const stem = path.basename(doc.filename, path.extname(doc.filename));
+    const stem = sanitizeDownloadFilename(path.basename(doc.filename, path.extname(doc.filename)), 'document');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.xlsx"`);
     res.send(buf);
@@ -1160,7 +1259,7 @@ export function createAppServer(customDataDir?: string) {
     );
     const { headers, rows } = recordsToWideRows(recs);
     const csv = buildCsvFromHeadersAndRows(headers, rows.map((r) => headers.map((h) => r[h] ?? '')));
-    const stem = path.basename(doc.filename, path.extname(doc.filename));
+    const stem = sanitizeDownloadFilename(path.basename(doc.filename, path.extname(doc.filename)), 'document');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.csv"`);
     res.send(csv);
@@ -1208,7 +1307,7 @@ export function createAppServer(customDataDir?: string) {
       'Verification Status': sig.verification_status,
     };
     for (const r of store.state.records) {
-      if (r.document_id === sig.document_id && r.row_group_id === groupId) {
+      if (r.document_id === sig.document_id && r.session_id === sessionId && r.row_group_id === groupId) {
         if (updates[r.field_name] !== undefined) r.value = updates[r.field_name];
         r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : sig.verification_status === 'REJECTED' ? 'rejected' : 'needs_review';
         r.is_approved = sig.verification_status === 'VERIFIED';
@@ -1282,16 +1381,34 @@ export function createAppServer(customDataDir?: string) {
     const folders = entries
       .filter((e) => e.isDirectory())
       .map((e) => ({ name: e.name, path: path.join(targetDir, e.name) }));
-    const files = entries
+    const workbooks = entries
       .filter((e) => e.isFile() && /\.(xlsx|xlsm)$/i.test(e.name))
-      .map((e) => ({ name: e.name, path: path.join(targetDir, e.name) }));
+      .map((e) => {
+        const full = path.join(targetDir, e.name);
+        let sizeKb = 0;
+        let modifiedAt = new Date().toISOString();
+        try {
+          const st = fs.statSync(full);
+          sizeKb = Number((st.size / 1024).toFixed(1));
+          modifiedAt = st.mtime.toISOString();
+        } catch {
+          // ignore stat errors
+        }
+        return { name: e.name, path: full, file_path: full, size_kb: sizeKb, modified_at: modifiedAt };
+      });
+    const quickPlaces = [
+      { name: 'Workspace Workbooks', label: 'Workspace Workbooks', path: store.workbooksDir },
+      { name: 'Workspace Data', label: 'Workspace Data', path: store.dataDir },
+    ];
 
     res.json({
       current_dir: targetDir,
       parent_dir: targetDir !== store.dataDir ? path.dirname(targetDir) : null,
-      quick_places: [{ name: 'Workspace Workbooks', path: store.workbooksDir }],
+      quick_places: quickPlaces,
       folders,
-      files,
+      directories: folders,
+      files: workbooks.map(({ name, path: p }) => ({ name, path: p })),
+      workbooks,
     });
   });
 
@@ -1691,7 +1808,7 @@ export function createAppServer(customDataDir?: string) {
       res.status(404).json({ detail: 'Workbook file not found.' });
       return;
     }
-    const dlName = activeWb?.workbook_name || path.basename(safePath);
+    const dlName = sanitizeDownloadFilename(activeWb?.workbook_name || path.basename(safePath), 'workbook.xlsx');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${dlName}"`);
     res.sendFile(safePath);
@@ -1714,8 +1831,9 @@ export function createAppServer(customDataDir?: string) {
     }
     const grid = await previewWorkbook(safePath, req.query.worksheet_name ? String(req.query.worksheet_name) : null, 5000);
     const csv = buildCsvFromHeadersAndRows(grid.headers, grid.rows);
+    const csvName = sanitizeDownloadFilename(`${grid.workbook_name || 'workbook'}.csv`, 'workbook.csv');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${grid.workbook_name}.csv"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${csvName}"`);
     res.send(csv);
   });
 
@@ -2214,7 +2332,7 @@ export function createAppServer(customDataDir?: string) {
       }
     );
 
-    const renderPopupHtml = (ok: boolean, message: string, errorCode?: string, remediation?: string) => {
+    const renderPopupHtml = (ok: boolean, message: string, errorCode?: string, remediation?: string, targetOrigin?: string) => {
       const fullMessage = remediation ? `${message} (${remediation})` : message;
       const payload = JSON.stringify({
         type: ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
@@ -2225,6 +2343,7 @@ export function createAppServer(customDataDir?: string) {
         error: ok ? undefined : fullMessage,
         timestamp: Date.now(),
       });
+      const safeTargetOrigin = targetOrigin && /^https?:\/\/[^/\s]+$/i.test(targetOrigin) ? targetOrigin : '*';
       const safeText = fullMessage.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       return `<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Excel Online OAuth</title></head><body style="margin:0;background:#F8FAFC;font-family:Inter,system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
         <div style="max-width:460px;background:#FFFFFF;border:1px solid ${ok ? '#A7F3D0' : '#FECACA'};border-radius:16px;padding:28px;box-shadow:0 10px 25px rgba(15,23,42,0.08);text-align:center;">
@@ -2241,9 +2360,10 @@ export function createAppServer(customDataDir?: string) {
         <script>
           (function() {
             var msg = ${payload};
+            var originTarget = ${JSON.stringify(safeTargetOrigin)};
             try {
               if (window.opener && !window.opener.closed) {
-                window.opener.postMessage(msg, '*');
+                window.opener.postMessage(msg, originTarget);
               }
             } catch (e) {}
             try {
@@ -2286,7 +2406,7 @@ export function createAppServer(customDataDir?: string) {
       res
         .status(200)
         .setHeader('Content-Type', 'text/html')
-        .send(renderPopupHtml(false, classified.user_message, classified.code, classified.remediation));
+        .send(renderPopupHtml(false, classified.user_message, classified.code, classified.remediation, resolved?.client_origin));
       return;
     }
 
@@ -2314,6 +2434,7 @@ export function createAppServer(customDataDir?: string) {
         session_id: cookieSessionId,
         redirect_uri: getOAuthRedirectUri(req),
         code_verifier: undefined,
+        client_origin: undefined,
         resolution_method: 'request_context_fallback' as const,
       };
     store.saveNow();
@@ -2332,7 +2453,7 @@ export function createAppServer(customDataDir?: string) {
         resolvedState.code_verifier
       );
       await persistAuthenticatedMicrosoftSession(resolvedState.session_id, tokens, 'authorization_code_callback');
-      res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(true, 'Connected Microsoft Excel Online.'));
+      res.status(200).setHeader('Content-Type', 'text/html').send(renderPopupHtml(true, 'Connected Microsoft Excel Online.', undefined, undefined, resolvedState.client_origin));
     } catch (err: any) {
       const classified = classifyMicrosoftOAuthOrGraphError(err, 400);
       graphClient.recordOAuthTrace('callback_exchange_failed', 'error', classified.user_message, {
@@ -2342,7 +2463,7 @@ export function createAppServer(customDataDir?: string) {
       res
         .status(200)
         .setHeader('Content-Type', 'text/html')
-        .send(renderPopupHtml(false, classified.user_message, classified.code, classified.remediation));
+        .send(renderPopupHtml(false, classified.user_message, classified.code, classified.remediation, resolvedState.client_origin));
     }
   };
 
@@ -3044,6 +3165,19 @@ export function createAppServer(customDataDir?: string) {
 
   app.post('/api/sync/trigger', executeUnifiedSync);
   app.post('/api/sync/retry', executeUnifiedSync);
+
+  // Global Express Error Middleware
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    if (err?.code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({ detail: 'Uploaded file exceeds the 50 MB size limit.' });
+      return;
+    }
+    const status = Number(err?.status || err?.statusCode || 500);
+    const safeMsg = status < 500 ? String(err?.message || 'Bad request.') : 'Internal server error.';
+    console.error('[server error]', err?.message || err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({ detail: safeMsg });
+  });
 
   // ── WebSocket Upgrade Setup ──────────────────────────────────────────────
   const server = http.createServer(app);

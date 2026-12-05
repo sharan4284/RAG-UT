@@ -221,7 +221,7 @@ export default function RagProcessingPage() {
                     <div key={hit.vector_id} style={{ background: '#FFFFFF', borderRadius: 8, padding: 10, border: '1px solid var(--glass-border)', fontSize: '0.8rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span className="badge badge-neutral">{hit.chunk_type}</span>
+                          <span className="meta-tag">{hit.chunk_type}</span>
                           <strong>{hit.source_ref || `Page ${hit.page_number}`}</strong>
                         </div>
                         <span style={{ fontFamily: 'monospace', color: 'var(--text-muted)', fontSize: '0.75rem' }}>
@@ -252,7 +252,7 @@ export default function RagProcessingPage() {
                 <div key={chk.vector_id} style={{ padding: 10, borderRadius: 8, border: '1px solid var(--glass-border)', background: 'var(--bg-subtle)', fontSize: '0.78rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, flexWrap: 'wrap', gap: 6 }}>
                     <div style={{ display: 'flex', gap: 6 }}>
-                      <span className="badge badge-neutral">{chk.chunk_type}</span>
+                      <span className="meta-tag">{chk.chunk_type}</span>
                       <strong>Page {chk.page_number} · {chk.table_title || chk.section_heading}</strong>
                     </div>
                     <span style={{ fontFamily: 'monospace', color: 'var(--text-muted)' }}>

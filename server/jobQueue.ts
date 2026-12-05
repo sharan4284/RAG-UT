@@ -19,6 +19,7 @@ import {
 import {
   buildUniqueWorksheetName,
   createOrEnsureWorkbook,
+  type ExcelSkillStylingConfig,
   inspectWorkbook,
   MicrosoftGraphExcelClient,
   recordsToWideRows,
@@ -545,9 +546,11 @@ export class BackgroundJobWorker {
       } else {
         const { headers: rawHeaders, rows: wideRows } = recordsToWideRows(extracted);
         const approvedSkills = matchApprovedSkillsForDomain(this.store, doc.session_id, doc.domain);
+        const matchedSkill = approvedSkills[0];
         let sourceHeaders = rawHeaders;
-        if (approvedSkills.length > 0) {
-          const preferredOrder = approvedSkills[0].columns.map((c) => c.header.toLowerCase());
+        let skillStyling: ExcelSkillStylingConfig | undefined;
+        if (matchedSkill) {
+          const preferredOrder = matchedSkill.columns.map((c) => c.header.toLowerCase());
           sourceHeaders = [...rawHeaders].sort((a, b) => {
             const ia = preferredOrder.indexOf(a.toLowerCase());
             const ib = preferredOrder.indexOf(b.toLowerCase());
@@ -556,13 +559,23 @@ export class BackgroundJobWorker {
             if (ib >= 0) return 1;
             return 0;
           });
+          const numFmts: Record<string, string> = {};
+          for (const col of matchedSkill.columns) {
+            if (col.num_fmt) numFmts[col.header.toLowerCase()] = col.num_fmt;
+          }
+          skillStyling = {
+            header_fill: matchedSkill.formatting_rules?.header_fill,
+            freeze_row: matchedSkill.formatting_rules?.freeze_row,
+            auto_filter: matchedSkill.formatting_rules?.auto_filter,
+            column_num_fmts: numFmts,
+          };
         }
         this.recordStage(
           job,
           'excel_mapping',
           'completed',
-          approvedSkills.length > 0
-            ? `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s) using approved Excel skill "${approvedSkills[0].name}" (v${approvedSkills[0].version}).`
+          matchedSkill
+            ? `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s) using approved Excel skill "${matchedSkill.name}" (v${matchedSkill.version}).`
             : `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s).`,
           90
         );
@@ -596,7 +609,7 @@ export class BackgroundJobWorker {
                 existingSheets: existingNames,
                 domain: doc.domain,
                 filename: doc.filename,
-                preferredName: customPref,
+                preferredName: customPref || matchedSkill?.worksheet_prefix || null,
               });
             }
           }
@@ -750,7 +763,7 @@ export class BackgroundJobWorker {
                 existingSheets: existingNames,
                 domain: doc.domain,
                 filename: doc.filename,
-                preferredName: customPref,
+                preferredName: customPref || matchedSkill?.worksheet_prefix || null,
               });
             }
           }
@@ -765,6 +778,7 @@ export class BackgroundJobWorker {
             rows: wideRows,
             duplicateHandling: cfg.duplicate_handling,
             createMissingColumns: cfg.create_missing_columns,
+            skillStyling,
           });
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to local backup ${targetSheet}.`, 94);

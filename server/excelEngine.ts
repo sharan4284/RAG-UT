@@ -230,13 +230,27 @@ export function parseTypedExcelValue(
   return { value: s, isNumeric: false };
 }
 
+export interface ExcelSkillStylingConfig {
+  header_fill?: string;
+  freeze_row?: number;
+  auto_filter?: boolean;
+  column_num_fmts?: Record<string, string>;
+}
+
+function normalizeArgbFromHex(hex?: string): string {
+  const cleaned = String(hex || '').trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return `FF${cleaned.toUpperCase()}`;
+  return 'FF1E3A8A';
+}
+
 function applyProfessionalSheetStyling(
   ws: ExcelJS.Worksheet,
   headers: string[],
-  options: { addCostSummaryRow?: boolean } = {}
+  options: { addCostSummaryRow?: boolean; skillStyling?: ExcelSkillStylingConfig } = {}
 ): void {
   if (headers.length === 0) return;
 
+  const headerArgb = normalizeArgbFromHex(options.skillStyling?.header_fill);
   // Style header row (Row 1)
   const hr = ws.getRow(1);
   hr.height = 24;
@@ -246,11 +260,11 @@ function applyProfessionalSheetStyling(
     cell.fill = {
       type: 'pattern',
       pattern: 'solid',
-      fgColor: { argb: 'FF1E3A8A' },
+      fgColor: { argb: headerArgb },
     };
     cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
     cell.border = {
-      top: { style: 'thin', color: { argb: 'FF1E3A8A' } },
+      top: { style: 'thin', color: { argb: headerArgb } },
       left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
       bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
       right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -326,12 +340,15 @@ function applyProfessionalSheetStyling(
     ws.getColumn(c).width = widths[c - 1];
   }
 
-  // Freeze Row 1 and add AutoFilter
-  ws.views = [{ state: 'frozen', ySplit: 1 }];
-  ws.autoFilter = {
-    from: { row: 1, column: 1 },
-    to: { row: 1, column: headers.length },
-  };
+  // Freeze Row (defaults to Row 1) and add AutoFilter
+  const freezeSplit = Math.max(1, Number(options.skillStyling?.freeze_row ?? 1));
+  ws.views = [{ state: 'frozen', ySplit: freezeSplit }];
+  if (options.skillStyling?.auto_filter !== false) {
+    ws.autoFilter = {
+      from: { row: 1, column: 1 },
+      to: { row: 1, column: headers.length },
+    };
+  }
 }
 
 function colIndexToLetterStatic(colIndex: number): string {
@@ -347,10 +364,19 @@ function colIndexToLetterStatic(colIndex: number): string {
 
 function normalizeVerificationString(s: string): string {
   const cleaned = String(s ?? '').trim();
+  if (!cleaned) return '';
+  // Leading-zero identifiers (e.g. "0042", "007") must stay verbatim
+  if (/^0\d+$/.test(cleaned)) return cleaned;
+  // Percentage strings ("18.5%" or "18 %") map to Excel decimal fraction ("0.185")
+  const pctMatch = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(cleaned);
+  if (pctMatch) {
+    const pctNum = Number(pctMatch[1]);
+    if (Number.isFinite(pctNum)) return String(Number((pctNum / 100).toPrecision(12)));
+  }
   const numOnly = cleaned.replace(/[$€£₹,\s]/g, '');
-  if (/^-?\d+(?:\.\d+)?$/.test(numOnly)) {
+  if (!/^0\d+$/.test(numOnly) && /^-?\d+(?:\.\d+)?$/.test(numOnly)) {
     const n = Number(numOnly);
-    if (Number.isFinite(n)) return String(n);
+    if (Number.isFinite(n)) return String(Number(n.toPrecision(12)));
   }
   return cleaned;
 }
@@ -617,6 +643,7 @@ export async function writeRowsToWorkbook(params: {
   columnMapping?: Record<string, string> | null;
   duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
   createMissingColumns?: boolean;
+  skillStyling?: ExcelSkillStylingConfig;
 }): Promise<ExcelWriteResult> {
   return withAsyncLock(`file:${path.resolve(params.filePath)}`, async () => {
     const {
@@ -627,6 +654,7 @@ export async function writeRowsToWorkbook(params: {
       columnMapping,
       duplicateHandling = 'update_existing',
       createMissingColumns = true,
+      skillStyling,
     } = params;
 
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -728,6 +756,18 @@ export async function writeRowsToWorkbook(params: {
         continue;
       }
 
+      const resolveSkillFmt = (hdrName: string): string | undefined => {
+        const map = skillStyling?.column_num_fmts;
+        if (!map) return undefined;
+        if (map[hdrName]) return map[hdrName];
+        const low = hdrName.toLowerCase();
+        if (map[low]) return map[low];
+        for (const [k, v] of Object.entries(map)) {
+          if (k.toLowerCase() === low) return v;
+        }
+        return undefined;
+      };
+
       if (duplicateHandling === 'update_existing' && pkVal && pkVal !== 'unread' && existingPkToRowNum.has(pkVal)) {
         const targetRowNum = existingPkToRowNum.get(pkVal)!;
         const targetRow = ws.getRow(targetRowNum);
@@ -735,9 +775,17 @@ export async function writeRowsToWorkbook(params: {
           const cell = targetRow.getCell(idx + 1);
           // Never overwrite existing formulas
           if (cell.value && typeof cell.value === 'object' && 'formula' in cell.value) return;
-          const typed = parseTypedExcelValue(effectiveHeaders[idx] || '', v);
+          const hdrName = effectiveHeaders[idx] || '';
+          const typed = parseTypedExcelValue(hdrName, v);
           cell.value = typed.value;
-          if (typed.numFmt) cell.numFmt = typed.numFmt;
+          const skillFmt = resolveSkillFmt(hdrName);
+          if (typed.numFmt === '@') {
+            cell.numFmt = '@';
+          } else if (skillFmt && typeof typed.value === 'number') {
+            cell.numFmt = skillFmt;
+          } else if (typed.numFmt) {
+            cell.numFmt = typed.numFmt;
+          }
         });
         targetRow.commit();
         existingFingerprints.add(fp);
@@ -751,9 +799,17 @@ export async function writeRowsToWorkbook(params: {
       const addedRow = ws.getRow(nextRowNum);
       mappedVals.forEach((v, idx) => {
         const cell = addedRow.getCell(idx + 1);
-        const typed = parseTypedExcelValue(effectiveHeaders[idx] || '', v);
+        const hdrName = effectiveHeaders[idx] || '';
+        const typed = parseTypedExcelValue(hdrName, v);
         cell.value = typed.value;
-        if (typed.numFmt) cell.numFmt = typed.numFmt;
+        const skillFmt = resolveSkillFmt(hdrName);
+        if (typed.numFmt === '@') {
+          cell.numFmt = '@';
+        } else if (skillFmt && typeof typed.value === 'number') {
+          cell.numFmt = skillFmt;
+        } else if (typed.numFmt) {
+          cell.numFmt = typed.numFmt;
+        }
       });
       addedRow.commit();
       existingFingerprints.add(fp);
@@ -767,6 +823,7 @@ export async function writeRowsToWorkbook(params: {
       effectiveHeaders.some((h) => /\b(amount|total|price)\b/i.test(h));
     applyProfessionalSheetStyling(ws, effectiveHeaders, {
       addCostSummaryRow: existingHeaders.length === 0 && isCostSheet,
+      skillStyling,
     });
 
     // Atomic file write so workbook is never corrupted mid-save
@@ -1159,9 +1216,15 @@ function normalizeCellForComparison(val: unknown): string {
   if (val === null || val === undefined) return '';
   const s = sanitizeCellValueForGraph(val, false);
   if (!s) return '';
+  if (/^0\d+$/.test(s)) return s;
+  const pctMatch = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(s);
+  if (pctMatch) {
+    const pctNum = Number(pctMatch[1]);
+    if (Number.isFinite(pctNum)) return String(Number((pctNum / 100).toPrecision(12)));
+  }
   // Normalize pure numeric strings so "100.00" matches Graph numeric 100
-  const numericCandidate = s.replace(/,/g, '');
-  if (/^-?\d+(?:\.\d+)?$/.test(numericCandidate)) {
+  const numericCandidate = s.replace(/[$€£₹,\s]/g, '');
+  if (!/^0\d+$/.test(numericCandidate) && /^-?\d+(?:\.\d+)?$/.test(numericCandidate)) {
     const n = Number(numericCandidate);
     if (Number.isFinite(n)) {
       // If Excel converted "N:" (hours:00) into a serial time fraction N/24 (e.g. 1/24 = 0.0416666666666667),
@@ -1170,7 +1233,7 @@ function normalizeCellForComparison(val: unknown): string {
       if (n > 0 && n < 1 && Math.abs(hoursCandidate - Math.round(hoursCandidate)) < 1e-6 && String(n).length > 10) {
         return String(Math.round(hoursCandidate));
       }
-      return String(n);
+      return String(Number(n.toPrecision(12)));
     }
   }
   return s;
