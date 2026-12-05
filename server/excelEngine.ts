@@ -1559,8 +1559,8 @@ export function buildExcelEngineerFormulaAudit(
   };
 
   if (headers.length > 0) {
-    const firstCol = colIndexToLetter(1);
-    const lastCol = colIndexToLetter(headers.length);
+    const firstCol = colIndexToLetterStatic(1);
+    const lastCol = colIndexToLetterStatic(headers.length);
     pushRec(
       'Total Records Count',
       'Dynamic non-empty row count across primary identifier column',
@@ -1580,7 +1580,7 @@ export function buildExcelEngineerFormulaAudit(
     );
 
     if (numericColIdx >= 0) {
-      const nLetter = colIndexToLetter(numericColIdx + 1);
+      const nLetter = colIndexToLetterStatic(numericColIdx + 1);
       const nHeader = headers[numericColIdx];
       pushRec(`Total ${nHeader}`, `Exact sum of ${nHeader}`, `=SUM(${escSheet}!${nLetter}2:${nLetter}${lastRow})`);
       pushRec(
@@ -1595,7 +1595,7 @@ export function buildExcelEngineerFormulaAudit(
       );
 
       if (catColIdx >= 0 && catColIdx !== numericColIdx) {
-        const cLetter = colIndexToLetter(catColIdx + 1);
+        const cLetter = colIndexToLetterStatic(catColIdx + 1);
         const cHeader = headers[catColIdx];
         pushRec(
           `Grouped Sum by ${cHeader}`,
@@ -1611,7 +1611,7 @@ export function buildExcelEngineerFormulaAudit(
     }
 
     if (catColIdx >= 0) {
-      const cLetter = colIndexToLetter(catColIdx + 1);
+      const cLetter = colIndexToLetterStatic(catColIdx + 1);
       const cHeader = headers[catColIdx];
       pushRec(
         `Count by ${cHeader}`,
