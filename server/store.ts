@@ -214,6 +214,7 @@ export interface DocumentRecord {
   skills_applied?: string[];
   stage_timings_ms?: PipelineStageTimings;
   quality_report?: QualityControlReport;
+  document_metadata?: Record<string, string>;
   image_quality?: {
     is_low_resolution: boolean;
     is_blurry: boolean;
@@ -482,6 +483,33 @@ export interface ExcelSkillRuleRecord {
   updated_at: string;
 }
 
+export interface RealtimeSignalEventRecord {
+  id: number;
+  session_id: string;
+  signal_id: string;
+  station_code: string;
+  track_circuit: string;
+  signal_type: string;
+  visible_light_color: string;
+  illumination_status: 'ILLUMINATED' | 'UNLIT' | 'PARTIAL_GLARE' | 'UNKNOWN';
+  signal_aspect: string;
+  signal_status: string;
+  speed_limit_kmh: number;
+  route_indication: string;
+  confidence_score: number;
+  source_mode: 'camera_frame' | 'interlocking_telemetry' | 'websocket_stream';
+  alert_level: 'NORMAL' | 'CAUTION' | 'STOP_DANGER' | 'FAULT_UNLIT';
+  previous_aspect: string;
+  aspect_changed: boolean;
+  excel_synced: boolean;
+  excel_worksheet: string;
+  verification_status: 'REVIEW_REQUIRED' | 'VERIFIED' | 'REJECTED';
+  verified_by?: string;
+  verified_at?: string;
+  safety_notice: string;
+  captured_at: string;
+}
+
 export interface AppState {
   counters: Record<string, number>;
   users: UserRecord[];
@@ -506,6 +534,7 @@ export interface AppState {
   datasetItems: ReferenceDatasetItem[];
   referenceChunks: ReferenceChunkRecord[];
   excelSkills: ExcelSkillRuleRecord[];
+  realtimeSignals: RealtimeSignalEventRecord[];
 }
 
 function resolveDataDir(): string {
@@ -589,6 +618,7 @@ export class PersistentStore {
         dataset: 1,
         datasetItem: 1,
         excelSkill: 1,
+        realtimeSignal: 1,
       },
       users: [],
       documents: [],
@@ -612,6 +642,7 @@ export class PersistentStore {
       datasetItems: [],
       referenceChunks: [],
       excelSkills: [],
+      realtimeSignals: [],
     };
   }
 
@@ -755,6 +786,10 @@ export class PersistentStore {
     } catch {
       return null;
     }
+  }
+
+  public deriveHmacKey(purpose: string): Buffer {
+    return crypto.createHmac('sha256', this.secretKey).update(purpose).digest();
   }
 
   public getOrCreateSettings(sessionId: string): UserSettingsRecord {

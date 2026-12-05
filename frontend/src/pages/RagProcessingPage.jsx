@@ -22,6 +22,8 @@ export default function RagProcessingPage() {
   const [ragContext, setRagContext] = useState(null);
   const [queryText, setQueryText] = useState('');
   const [crossDoc, setCrossDoc] = useState(false);
+  const [chunkTypeFilter, setChunkTypeFilter] = useState('all');
+  const [pageFilter, setPageFilter] = useState('');
   const [queryResult, setQueryResult] = useState(null);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState(null);
@@ -69,10 +71,13 @@ export default function RagProcessingPage() {
     try {
       setSearching(true);
       setError(null);
+      const parsedPage = Number.parseInt(String(pageFilter || '').trim(), 10);
       const res = await queryDocumentRag(selectedId, {
         query: queryText.trim(),
         top_k: 6,
         cross_document: crossDoc,
+        ...(chunkTypeFilter && chunkTypeFilter !== 'all' ? { chunk_type: chunkTypeFilter } : {}),
+        ...(Number.isFinite(parsedPage) && parsedPage > 0 ? { page_number: parsedPage } : {}),
       });
       setQueryResult(res);
     } catch (err) {
@@ -193,14 +198,36 @@ export default function RagProcessingPage() {
                 name="rag_query"
                 aria-label="Semantic and hybrid retrieval query"
                 className="input"
-                style={{ flex: 1, minWidth: 260 }}
+                style={{ flex: 1, minWidth: 240 }}
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
                 placeholder="Ask or search extracted evidence (e.g. 'signal ratings', 'debit total balance', 'unit price')..."
               />
+              <select
+                aria-label="Filter by chunk type"
+                className="input"
+                style={{ width: 'auto', minWidth: 140 }}
+                value={chunkTypeFilter}
+                onChange={(e) => setChunkTypeFilter(e.target.value)}
+              >
+                <option value="all">All Chunk Types</option>
+                <option value="section">Sections</option>
+                <option value="table">Tables</option>
+                <option value="signal">Signals</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                aria-label="Filter by page number"
+                className="input"
+                style={{ width: 105 }}
+                value={pageFilter}
+                onChange={(e) => setPageFilter(e.target.value)}
+                placeholder="Page #"
+              />
               <label htmlFor="rag-cross-doc" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.82rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
                 <input id="rag-cross-doc" name="cross_doc" type="checkbox" checked={crossDoc} onChange={(e) => setCrossDoc(e.target.checked)} />
-                Search across all session documents
+                All docs
               </label>
               <button type="submit" className="btn btn-primary" disabled={searching || !queryText.trim()}>
                 {searching ? 'Retrieving...' : 'Run Hybrid Retrieval'}

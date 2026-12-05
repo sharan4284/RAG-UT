@@ -151,15 +151,26 @@ export default function ExcelConnectionPage() {
         return;
       }
       const fileObj = await readFileFromHandle(browserHandle);
+      const explicitSheet =
+        !separateTabPerDoc && connectSheet && connectSheet !== activeWb?.default_worksheet
+          ? connectSheet
+          : !separateTabPerDoc
+            ? connectSheet || activeWb?.default_worksheet || 'Extracted_Data'
+            : null;
       const { blob, stats } = await updateAuthorizedWorkbookBytes(fileObj, {
         documentIds: docIds,
-        worksheetName: connectSheet || activeWb?.default_worksheet || 'Extracted_Data',
+        worksheetName: explicitSheet,
         duplicateHandling,
       });
       await writeBlobToAuthorizedHandle(browserHandle, blob);
+      const writtenTabs = stats?.worksheets_written?.length
+        ? ` across worksheet(s): ${stats.worksheets_written.join(', ')}`
+        : stats?.worksheet_name
+          ? ` [${stats.worksheet_name}]`
+          : '';
       setBanner({
         type: 'success',
-        text: `Updated "${browserHandle.name}" cleanly (${stats?.rows_added ?? 0} added, ${stats?.rows_updated ?? 0} updated).`,
+        text: `Updated "${browserHandle.name}"${writtenTabs} cleanly (${stats?.rows_added ?? 0} added, ${stats?.rows_updated ?? 0} updated).`,
       });
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });

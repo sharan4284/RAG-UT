@@ -123,7 +123,13 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
 
     const handleOAuthMessage = (event) => {
       if (!event?.data || typeof event.data !== 'object') return;
-      if (event.origin && event.origin !== window.location.origin && !/\.run\.app$|\.onrender\.com$|localhost/i.test(event.origin)) {
+      const configuredApiOrigin = (() => {
+        const raw = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '';
+        if (!raw) return '';
+        try { return new URL(raw).origin; } catch { return ''; }
+      })();
+      const allowedOrigins = new Set([window.location.origin, configuredApiOrigin].filter(Boolean));
+      if (event.origin && !allowedOrigins.has(event.origin)) {
         return;
       }
       processOAuthPayload(event.data);

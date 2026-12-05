@@ -1,0 +1,1045 @@
+PROJECT: UPGRADE MY EXISTING RAG DOCUMENT-TO-EXCEL AUTOMATION INTO A WORLD-CLASS PROFESSIONAL EXCEL INTELLIGENCE AND DOCUMENT PROCESSING SYSTEM.
+
+YOUR ROLE:
+
+Act as a world-class team consisting of:
+
+1. Senior Software Architect
+2. Senior Python Backend Engineer
+3. Advanced RAG Engineer
+4. Professional Excel Automation Engineer
+5. Excel Financial Modelling Specialist
+6. OCR and Computer Vision Engineer
+7. Railway Signal Recognition Specialist
+8. Invoice and Cost Estimation Processing Specialist
+9. AI/ML Engineer
+10. Database and Performance Optimization Engineer
+11. Professional UI/UX Engineer
+12. QA and Production Testing Engineer
+13. DevOps and Deployment Engineer
+
+Your responsibility is to inspect, upgrade, implement, test, optimize and deploy my EXISTING project.
+
+IMPORTANT:
+Do not just give recommendations, explanations, architecture diagrams or suggestions. Actually inspect the existing codebase and implement the improvements. Do not unnecessarily rebuild working components. Preserve existing functionality and improve it.
+
+==================================================
+1. MAIN OBJECTIVE
+==================================================
+
+Transform my existing RAG automation into an intelligent document-to-Excel automation platform.
+
+The system must accept:
+
+- Normal PDFs
+- Complex technical PDFs
+- Scanned PDFs
+- Images and photographs
+- Railway signal photographs
+- Railway signal diagrams
+- Railway technical documents
+- Cost estimation documents
+- Invoices and bills
+- Purchase orders
+- Quotations
+- Expense reports
+- BOQs (Bills of Quantities)
+- Rate analysis documents
+- Financial statements
+- Tables and spreadsheets
+- Multiple documents in one batch
+
+The system must understand the uploaded document, extract information accurately, organize the extracted information and automatically write the actual data into the connected Microsoft Excel workbook.
+
+The final output must be a properly structured, professionally designed Excel worksheet.
+
+Do not merely extract text. Understand the document and organize the information like an experienced professional Excel analyst.
+
+==================================================
+2. ADVANCED PROFESSIONAL EXCEL INTELLIGENCE
+==================================================
+
+Upgrade the Excel engine to behave like an expert Excel professional.
+
+Implement as many useful Excel capabilities as the existing architecture and available libraries support.
+
+A. WORKBOOK MANAGEMENT
+
+- Create and manage workbooks.
+- Create a new worksheet for every successfully processed upload.
+- Preserve existing worksheets.
+- Generate unique and meaningful worksheet names.
+- Avoid duplicate worksheets when jobs are retried.
+- Identify existing workbook structures.
+- Read existing headers and column formats.
+- Understand existing templates.
+- Map extracted information to the correct columns.
+- Support multiple worksheets and related datasets.
+- Maintain source-document traceability.
+- Preserve existing workbook data.
+
+B. ADVANCED DATA ORGANIZATION
+
+- Automatically identify appropriate column headers.
+- Reconstruct irregular tables.
+- Detect missing columns.
+- Identify merged headers.
+- Handle multiple header rows.
+- Organize rows and columns logically.
+- Identify duplicate records.
+- Detect missing values.
+- Normalize dates, numbers, units and currencies.
+- Separate descriptions, quantities, rates and amounts.
+- Apply appropriate number formats.
+- Maintain consistent data types.
+- Create structured Excel tables.
+- Support filtering and sorting.
+- Freeze important headers.
+- Set suitable column widths and row heights.
+- Apply professional alignment and borders.
+- Highlight important information.
+- Use conditional formatting where appropriate.
+
+C. ADVANCED EXCEL FORMULAS
+
+Implement intelligent formula generation where appropriate.
+
+Support:
+
+- SUM
+- SUBTOTAL
+- AVERAGE
+- COUNT
+- COUNTA
+- COUNTIF
+- SUMIF
+- SUMIFS
+- COUNTIFS
+- IF
+- IFS
+- IFERROR
+- AND
+- OR
+- XLOOKUP
+- VLOOKUP
+- INDEX
+- MATCH
+- TEXT
+- ROUND
+- ROUNDUP
+- ROUNDDOWN
+- CONCAT
+- TEXTJOIN
+- LEFT
+- RIGHT
+- MID
+- LEN
+- TRIM
+- UNIQUE
+- FILTER
+- SORT
+- MAX
+- MIN
+- MAXIFS
+- MINIFS
+- DATE
+- YEAR
+- MONTH
+- DAY
+
+Use formulas only when they are suitable for the extracted data. Do not insert unnecessary formulas.
+
+D. ADVANCED EXCEL ANALYSIS
+
+- Generate summary tables.
+- Create totals and subtotals.
+- Create category-wise summaries.
+- Create date-wise summaries.
+- Create quantity and amount summaries.
+- Identify unusual values.
+- Identify missing records.
+- Detect inconsistent values.
+- Perform cross-sheet comparisons.
+- Generate pivot-ready structured datasets.
+- Create charts when useful.
+- Generate professional dashboards when appropriate.
+- Add data validation.
+- Add dropdown lists where appropriate.
+- Add formula-based calculations.
+- Verify formula references.
+- Check calculation consistency.
+
+E. PROFESSIONAL EXCEL DESIGN
+
+Make the output look like it was prepared by a highly experienced Excel professional.
+
+Implement:
+
+- Professional title sections.
+- Consistent typography.
+- Proper header styling.
+- Readable row spacing.
+- Appropriate borders.
+- Suitable number formats.
+- Currency formatting.
+- Date formatting.
+- Percentage formatting.
+- Conditional formatting.
+- Alternating row styles where useful.
+- Highlighted totals.
+- Clearly separated sections.
+- Professional print layouts.
+- Repeating header rows for printing.
+- Page orientation and margins.
+- Print areas.
+- Workbook navigation.
+- Summary sheets when useful.
+
+Do not use excessive colours or random formatting. Use clean, professional spreadsheet design.
+
+==================================================
+3. ADVANCED OCR AND DOCUMENT UNDERSTANDING
+==================================================
+
+Upgrade the OCR pipeline substantially.
+
+The system must not depend on simple text extraction alone.
+
+Implement a combined document understanding pipeline using suitable technologies such as:
+
+- PyMuPDF
+- PaddleOCR
+- OpenCV
+- pdfplumber
+- Table extraction libraries
+- Layout detection
+- Image preprocessing
+- Vision-language models
+- Document classification
+- Structured information extraction
+
+Choose models and libraries based on the actual deployment environment.
+
+The pipeline must handle:
+
+- Low-resolution photographs.
+- Blurry images.
+- Rotated documents.
+- Skewed scans.
+- Complex tables.
+- Multi-page tables.
+- Small text.
+- Handwritten annotations where supported.
+- Multiple columns.
+- Technical symbols.
+- Diagrams.
+- Stamps.
+- Signatures.
+- Footnotes.
+- Merged cells.
+- Irregular layouts.
+- Text embedded inside images.
+
+Use image enhancement, rotation correction, denoising, contrast enhancement and perspective correction where appropriate.
+
+Combine OCR, layout analysis and visual understanding.
+
+Do not invent missing text or values.
+
+Keep confidence scores and source page references for extracted information.
+
+==================================================
+4. ADVANCED RAILWAY SIGNAL OCR AND VISUAL INTELLIGENCE
+==================================================
+
+Build a dedicated railway signal recognition and document understanding module.
+
+This is an important feature.
+
+The system must understand complex railway signal photographs, diagrams and technical documents.
+
+Support:
+
+- Red signals.
+- Green signals.
+- Yellow signals.
+- Double yellow signals.
+- Multiple signal aspects.
+- Multi-lamp signal arrangements.
+- Signal boards.
+- Signal identification labels.
+- Signal diagrams.
+- Trackside photographs.
+- Railway engineering drawings.
+- Signal layouts.
+- Technical descriptions.
+- Signal-related tables.
+- Signal schedules.
+- Signal equipment lists.
+
+The system must identify:
+
+1. Number of visible signals.
+2. Signal aspect and visible indication.
+3. Lamp positions and arrangement.
+4. Signal identification numbers when readable.
+5. Labels and text associated with signals.
+6. Signal-related equipment.
+7. Relevant technical descriptions.
+8. Location information when explicitly available.
+9. Relationships between diagrams and extracted text.
+10. Relevant source page and image region.
+
+IMPORTANT VISUAL RECOGNITION REQUIREMENTS:
+
+Do not classify a signal only by detecting its colour.
+
+Use the visual arrangement, illuminated lamps, position, surrounding structure, labels and document context.
+
+Distinguish between:
+
+- A red signal.
+- A green signal.
+- A yellow signal.
+- Multiple illuminated aspects.
+- Unlit lamps.
+- Reflections.
+- Background lights.
+- Warning indicators.
+- Other coloured objects.
+
+Handle multiple signals in a single photograph.
+
+Handle diagrams containing multiple symbols and labels.
+
+If the image is unclear, return an uncertain classification instead of guessing.
+
+For every extracted signal, retain:
+
+- Signal reference.
+- Detected aspect.
+- Confidence score.
+- Number of visible lamps where detectable.
+- Relevant labels.
+- Source image.
+- Source page.
+- Bounding box or image region where possible.
+- Verification status.
+
+Create a structured Excel output with columns such as:
+
+| S.No | Signal ID | Signal Type | Detected Aspect | Lamp Arrangement | Location | Description | Confidence | Verification Status | Source Page |
+
+Adapt columns according to the actual uploaded document.
+
+RAILWAY SAFETY REQUIREMENT:
+
+This system is an extraction and documentation assistant, not a railway signalling control system.
+
+Never infer operational permission, train movement authority or safety-critical instructions from uncertain images.
+
+Flag uncertain signal interpretations for human verification.
+
+==================================================
+5. INVOICE, BILL AND FINANCIAL DOCUMENT INTELLIGENCE
+==================================================
+
+Create a dedicated invoice and financial document extraction engine.
+
+This must work with real-world invoices, scanned bills, quotations, purchase orders and cost-related documents.
+
+Support:
+
+- GST invoices.
+- Tax invoices.
+- Retail bills.
+- Purchase invoices.
+- Sales invoices.
+- Supplier invoices.
+- Service invoices.
+- Proforma invoices.
+- Credit notes.
+- Debit notes.
+- Purchase orders.
+- Quotations.
+- Expense bills.
+- Payment receipts.
+- Delivery challans.
+- Cost statements.
+- BOQs.
+- Rate analysis documents.
+- Project cost estimates.
+- Material cost sheets.
+- Labour cost sheets.
+- Transport and logistics bills.
+
+Extract the following information whenever available:
+
+DOCUMENT DETAILS:
+- Document type.
+- Invoice number.
+- Invoice date.
+- Due date.
+- Purchase order number.
+- Reference number.
+- Document currency.
+- Payment terms.
+
+SELLER DETAILS:
+- Supplier name.
+- Supplier address.
+- GSTIN.
+- Contact details.
+- State and state code.
+
+BUYER DETAILS:
+- Customer name.
+- Billing address.
+- Shipping address.
+- GSTIN.
+- State and state code.
+
+ITEM DETAILS:
+- Item number.
+- Product or service code.
+- HSN/SAC code.
+- Item description.
+- Quantity.
+- Unit.
+- Unit price.
+- Discount.
+- Taxable value.
+- GST percentage.
+- CGST.
+- SGST.
+- IGST.
+- Other charges.
+- Line total.
+
+FINANCIAL TOTALS:
+- Subtotal.
+- Total discount.
+- Taxable amount.
+- Total CGST.
+- Total SGST.
+- Total IGST.
+- Additional charges.
+- Round-off.
+- Grand total.
+- Amount paid.
+- Balance due.
+
+PAYMENT INFORMATION:
+- Payment method.
+- Bank details when present.
+- Transaction reference.
+- Payment status.
+
+Do not assume that every invoice contains all these fields.
+
+Identify the document type first, then extract the relevant fields.
+
+==================================================
+6. COST ESTIMATION AND BOQ AUTOMATION
+==================================================
+
+Build a specialized cost estimation and BOQ processing engine.
+
+The system must understand complex cost estimation PDFs, images and spreadsheets.
+
+Extract:
+
+- Item number.
+- Item code.
+- Work description.
+- Material description.
+- Specification.
+- Unit.
+- Quantity.
+- Rate.
+- Labour cost.
+- Material cost.
+- Equipment cost.
+- Transportation cost.
+- Other charges.
+- Tax.
+- Amount.
+- Total amount.
+- Remarks.
+
+Support:
+
+- Construction estimates.
+- Railway project estimates.
+- Electrical estimates.
+- Mechanical estimates.
+- Civil work estimates.
+- Material cost estimates.
+- Labour estimates.
+- Equipment estimates.
+- Maintenance estimates.
+- Project BOQs.
+- Detailed rate analysis.
+- Comparative quotations.
+
+Understand tables that continue across multiple pages.
+
+Identify repeated headers and avoid treating them as new items.
+
+Reconstruct missing table structure when possible.
+
+Keep the original item descriptions and units intact.
+
+FINANCIAL VALIDATION:
+
+Where applicable, verify:
+
+Quantity × Rate = Amount
+
+Subtotal = Sum of line amounts
+
+Tax calculations = Correct taxable amount × applicable rate
+
+Grand Total = Subtotal + applicable taxes and charges - discounts
+
+Do not silently change the source document's financial values.
+
+If a calculated value differs from the printed value:
+
+- Preserve the original extracted value.
+- Calculate the expected value separately.
+- Highlight the discrepancy.
+- Record the reason when identifiable.
+- Mark it for review.
+
+Do not assume tax rates or currency when they are not specified.
+
+==================================================
+7. AUTOMATIC DOCUMENT CLASSIFICATION
+==================================================
+
+Before extraction, classify every uploaded document.
+
+Possible categories:
+
+- Railway signal document.
+- Railway technical document.
+- Invoice.
+- Cost estimation.
+- BOQ.
+- Purchase order.
+- Quotation.
+- Financial report.
+- General technical document.
+- General PDF.
+- Image document.
+- Spreadsheet.
+- Unknown document type.
+
+Use document classification to select the correct extraction pipeline and Excel template.
+
+For mixed documents, identify multiple document sections and process each section appropriately.
+
+Do not force every document into the same Excel structure.
+
+==================================================
+8. INTELLIGENT EXCEL TEMPLATE SELECTION
+==================================================
+
+Create an intelligent Excel template engine.
+
+The system must select an appropriate worksheet structure based on the uploaded document.
+
+Examples:
+
+RAILWAY SIGNAL DOCUMENT:
+Create a structured signal information worksheet.
+
+INVOICE:
+Create invoice details, item details and financial summary sections.
+
+COST ESTIMATION:
+Create BOQ and cost analysis worksheets.
+
+PURCHASE ORDER:
+Create supplier, item, quantity, rate and delivery information.
+
+QUOTATION:
+Create item-wise quotation and comparative pricing structures.
+
+GENERAL TECHNICAL DOCUMENT:
+Create structured tables based on extracted information.
+
+If multiple document types are present, create appropriate worksheets in the same workbook.
+
+Allow users to upload approved reference Excel templates.
+
+Learn their:
+
+- Column structures.
+- Header naming.
+- Formatting patterns.
+- Formulas.
+- Number formats.
+- Worksheet organization.
+- Data validation rules.
+
+Use these as reusable templates for future documents.
+
+Never copy unrelated historical records into a new worksheet.
+
+==================================================
+9. ADVANCED RAG AND REFERENCE DATASET INTELLIGENCE
+==================================================
+
+Upgrade the RAG pipeline.
+
+Allow users to upload reference datasets such as:
+
+- Railway manuals.
+- Signal reference documents.
+- Technical specifications.
+- Cost estimation examples.
+- Invoice examples.
+- BOQ templates.
+- Excel templates.
+- Reference spreadsheets.
+- Approved documentation.
+
+The system must:
+
+1. Ingest the uploaded reference files.
+2. Extract and clean the content.
+3. Preserve tables and document structure.
+4. Chunk content intelligently.
+5. Generate embeddings.
+6. Index the content.
+7. Retrieve relevant information during document processing.
+8. Use relevant context to improve extraction and mapping.
+9. Preserve source references.
+10. Avoid mixing unrelated datasets.
+
+Use the existing vector database where appropriate.
+
+Improve retrieval accuracy and reduce irrelevant context.
+
+Reference datasets should help the system understand formats, terminology and mappings.
+
+Do not use reference datasets to invent missing values.
+
+==================================================
+10. REAL-TIME MICROSOFT EXCEL INTEGRATION
+==================================================
+
+This is a critical requirement.
+
+Implement actual Microsoft Excel workbook integration.
+
+Use Microsoft Graph Excel APIs where appropriate.
+
+Do not create a fake connection or pretend that downloading an XLSX file is the same as synchronization.
+
+The intended workflow:
+
+1. User connects their Microsoft account.
+2. User selects or connects a workbook.
+3. The backend validates access.
+4. User uploads a PDF or image.
+5. RAG and OCR processing start automatically.
+6. The system extracts structured information.
+7. The Excel engine validates the extracted information.
+8. The system creates a new worksheet in the connected workbook.
+9. It writes actual values into Excel cells.
+10. It applies appropriate formatting and formulas.
+11. It reads back the written data.
+12. It verifies that synchronization succeeded.
+13. It displays the final workbook and worksheet status.
+
+Requirements:
+
+- Real Microsoft authentication.
+- Correct OAuth redirect configuration.
+- Secure token handling.
+- Required permissions only.
+- Microsoft Graph workbook operations.
+- Actual cell writing.
+- Worksheet creation.
+- Table creation where appropriate.
+- Formatting and formula support.
+- Read-back verification.
+- Retry handling.
+- Idempotency.
+- Duplicate prevention.
+- Clear synchronization errors.
+
+If Microsoft Graph cannot access a particular local desktop workbook, do not pretend that it can.
+
+Implement a suitable local integration or clearly distinguish between cloud workbook synchronization and local workbook processing.
+
+The system must support downloadable Excel output as well as connected workbook synchronization.
+
+==================================================
+11. REAL-TIME PROCESSING ARCHITECTURE
+==================================================
+
+The application must work reliably in real time.
+
+Implement:
+
+- Asynchronous document processing.
+- Background workers.
+- Persistent job queues.
+- Persistent job status.
+- Real-time progress updates.
+- WebSocket or SSE updates where suitable.
+- Concurrent uploads.
+- Retry handling.
+- Failure recovery.
+- Idempotent processing.
+- Persistent intermediate results.
+- Automatic worker recovery.
+- Backend health monitoring.
+- Processing time optimization.
+
+Do not use fake progress percentages.
+
+Display actual processing stages:
+
+1. Uploading.
+2. Document validation.
+3. Document classification.
+4. OCR extraction.
+5. Layout understanding.
+6. Table reconstruction.
+7. Visual recognition.
+8. RAG retrieval.
+9. Structured data generation.
+10. Data validation.
+11. Excel worksheet creation.
+12. Excel synchronization.
+13. Read-back verification.
+14. Completed.
+
+A large document may take time. However, processing must begin automatically, progress must be visible, and Excel synchronization must happen automatically after successful validation.
+
+==================================================
+12. BACKEND PERFORMANCE AND RELIABILITY
+==================================================
+
+My existing backend sometimes disconnects or goes offline.
+
+Investigate and fix the actual causes.
+
+Inspect:
+
+- Memory usage.
+- CPU usage.
+- Long-running requests.
+- Worker failures.
+- Timeouts.
+- Database connections.
+- Storage.
+- Queue reliability.
+- Model loading.
+- OCR resource usage.
+- API errors.
+- Render deployment configuration.
+- Dependency conflicts.
+
+Optimize:
+
+- PDF parsing.
+- OCR processing.
+- Image preprocessing.
+- Embedding generation.
+- Vector retrieval.
+- Table extraction.
+- Excel generation.
+- Microsoft Graph operations.
+
+Do not run heavy processing inside ordinary API request handlers.
+
+Use background workers and persistent job state.
+
+Ensure that a backend restart does not silently destroy unfinished jobs.
+
+Choose models that can realistically run within the available infrastructure.
+
+Avoid unnecessary dependence on paid Gemini or Google AI Studio APIs.
+
+Prefer suitable open-source or self-hostable models and libraries where practical.
+
+Do not claim that a model is deployed unless it is actually configured and working.
+
+==================================================
+13. PROFESSIONAL USER INTERFACE
+==================================================
+
+Upgrade the existing UI to an enterprise-grade document automation platform.
+
+Act as a world-class UI/UX engineer.
+
+Design requirements:
+
+- Clean professional interface.
+- Modern layout.
+- Subtle frosted-glass elements.
+- Consistent typography.
+- Proper spacing.
+- Responsive design.
+- Professional dashboard.
+- Smooth interactions.
+- Clear document upload area.
+- Reference dataset management.
+- Microsoft Excel connection status.
+- Workbook selection.
+- Processing history.
+- Extraction preview.
+- Validation warnings.
+- Job status.
+- Error messages.
+- Downloadable Excel output.
+- Connected workbook status.
+
+Avoid excessive glow, unnecessary animations, clutter and oversized elements.
+
+Every visible button must work.
+
+Do not create decorative controls that have no functionality.
+
+==================================================
+14. DATA ACCURACY AND QUALITY CONTROL
+==================================================
+
+Implement a proper extraction validation engine.
+
+For every extracted record:
+
+- Preserve the source document.
+- Preserve page number.
+- Preserve source location where possible.
+- Store confidence scores.
+- Validate data types.
+- Check missing values.
+- Detect duplicates.
+- Check table consistency.
+- Validate financial calculations.
+- Flag uncertain OCR results.
+- Maintain original and normalized values.
+
+Never silently fabricate missing information.
+
+Never silently modify original invoice totals or technical values.
+
+Allow users to correct extracted values.
+
+Use approved corrections as reusable mapping and formatting rules where appropriate.
+
+Maintain an audit trail of extraction, correction and Excel synchronization.
+
+==================================================
+15. TESTING AND QUALITY ASSURANCE
+==================================================
+
+Act as a strict senior QA engineer.
+
+Do not assume that a feature works because its button exists.
+
+Test the complete application.
+
+Test with:
+
+1. Simple PDF.
+2. Complex multi-page PDF.
+3. Scanned PDF.
+4. PDF containing multiple tables.
+5. Tables continuing across pages.
+6. Blurry document image.
+7. Railway signal photograph.
+8. Photograph containing multiple signals.
+9. Complex railway signal diagram.
+10. Railway technical document.
+11. GST invoice.
+12. Purchase invoice.
+13. Cost estimation document.
+14. BOQ PDF.
+15. Quotation.
+16. Multiple invoices.
+17. Reference Excel template.
+18. Multiple documents uploaded together.
+
+Verify:
+
+- OCR accuracy.
+- Signal recognition.
+- Table reconstruction.
+- Invoice extraction.
+- Cost calculation.
+- Column mapping.
+- Excel formatting.
+- Formula correctness.
+- Worksheet creation.
+- Microsoft authentication.
+- Actual cell writing.
+- Read-back verification.
+- Duplicate prevention.
+- Concurrent uploads.
+- Worker recovery.
+- Backend reliability.
+- Frontend/backend communication.
+- Production deployment.
+
+Fix errors rather than simply reporting them.
+
+Do not claim 100% accuracy.
+
+Report actual test results and remaining limitations.
+
+==================================================
+16. DEPLOYMENT AND GITHUB
+==================================================
+
+Inspect the existing deployment.
+
+Current deployment architecture:
+
+- Frontend: Vercel.
+- Backend: Render.
+- Source code: Existing GitHub repository.
+
+Preserve the current project structure unless a change is necessary.
+
+Check:
+
+- Production API URLs.
+- Environment variables.
+- CORS.
+- OAuth callback URLs.
+- Microsoft Graph configuration.
+- Database connections.
+- Storage configuration.
+- Queue and worker configuration.
+- Backend health endpoints.
+- Frontend-backend connectivity.
+- Production build.
+- Deployment logs.
+
+Fix all configuration problems that prevent real functionality.
+
+After implementation:
+
+1. Run backend tests.
+2. Run frontend tests.
+3. Run production builds.
+4. Verify all critical features.
+5. Check Git status.
+6. Preserve unrelated user changes.
+7. Never commit secrets, API keys or access tokens.
+8. Commit the completed changes.
+9. Push to the correct existing GitHub repository and branch.
+10. Verify that deployment uses the latest commit.
+11. Test the deployed application.
+
+Do not claim deployment is successful without verifying it.
+
+==================================================
+17. FINAL ACCEPTANCE REQUIREMENTS
+==================================================
+
+The project is complete only when the following workflow works:
+
+A. RAILWAY SIGNAL WORKFLOW
+
+Upload a railway signal photograph or diagram.
+
+The system must:
+- Understand the image.
+- Detect visible signals.
+- Identify their aspects where possible.
+- Read associated labels.
+- Extract technical information.
+- Validate uncertain results.
+- Create a structured Excel worksheet.
+- Write actual values into Excel.
+- Verify the written data.
+
+B. INVOICE WORKFLOW
+
+Upload an invoice.
+
+The system must:
+- Recognize it as an invoice.
+- Extract supplier and buyer details.
+- Extract invoice number and date.
+- Extract item descriptions.
+- Extract quantities and rates.
+- Extract taxes and totals.
+- Validate calculations.
+- Create a professional invoice worksheet.
+- Write actual values into Excel.
+- Verify synchronization.
+
+C. COST ESTIMATION WORKFLOW
+
+Upload a cost estimation PDF or image.
+
+The system must:
+- Understand the document.
+- Reconstruct BOQ tables.
+- Extract item descriptions.
+- Extract units and quantities.
+- Extract rates and amounts.
+- Validate calculations.
+- Organize cost information.
+- Create a professional Excel worksheet.
+- Write actual values into Excel.
+- Verify synchronization.
+
+D. MULTI-DOCUMENT WORKFLOW
+
+Upload multiple different documents.
+
+The system must:
+- Classify each document.
+- Process each using the appropriate extraction engine.
+- Create separate worksheets in the same connected workbook.
+- Preserve existing data.
+- Avoid duplicate records.
+- Maintain source traceability.
+- Verify every successful write.
+
+FINAL INSTRUCTION:
+
+Do not stop after creating a plan.
+
+Do not merely explain what needs to be done.
+
+Inspect the existing project, understand the current implementation, identify the actual problems, implement the complete upgrade, test it, fix errors, optimize performance, configure deployment and push the completed changes to GitHub.
+
+Do not replace working functionality with mock implementations.
+
+Do not use sample data to pretend real document processing works.
+
+Do not use fake Excel synchronization.
+
+Do not leave buttons, integrations or processing stages unfinished.
+
+If a feature is blocked by missing credentials, infrastructure or external permissions, implement everything possible, identify the exact blocker and clearly report what configuration is required. Never claim that an untested feature works.
+
+ULTIMATE GOAL:
+
+I want a professional AI-powered document intelligence and Excel automation platform that works like an expert combination of:
+
+- Professional Excel analyst.
+- Advanced Excel workbook designer.
+- Railway signal document analyst.
+- OCR and computer vision specialist.
+- Invoice processing specialist.
+- Cost estimation and BOQ analyst.
+- RAG document intelligence engineer.
+
+The complete process must be:
+
+UPLOAD DOCUMENT → UNDERSTAND DOCUMENT → CLASSIFY → OCR → VISUAL ANALYSIS → EXTRACT → RECONSTRUCT TABLES → RAG CONTEXT → VALIDATE → ORGANIZE DATA → SELECT EXCEL TEMPLATE → CREATE WORKSHEET → WRITE ACTUAL EXCEL CELLS → APPLY PROFESSIONAL FORMATTING → VERIFY SYNCHRONIZATION → COMPLETE.
+
+Make the existing project production-ready, reliable, accurate, professional and genuinely functional.

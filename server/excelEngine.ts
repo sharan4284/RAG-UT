@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { ConfidentialClientApplication, CryptoProvider, type INetworkModule } from '@azure/msal-node';
-import type { ExtractedDataRecord, PersistentStore } from './store.ts';
+import type { ExtractedDataRecord, PersistentStore, RealtimeSignalEventRecord } from './store.ts';
 
 export interface SheetInspection {
   sheet_name: string;
@@ -147,9 +147,18 @@ export function buildUniqueWorksheetName(params: {
   const dom = String(params.domain || '').toLowerCase();
   if (dom.includes('railway')) prefix = 'Railway_Signals';
   else if (dom.includes('cost_sheet')) prefix = 'Cost_Sheet';
+  else if (dom.includes('purchase_order')) prefix = 'Purchase_Order';
+  else if (dom.includes('quotation')) prefix = 'Quotation';
   else if (dom.includes('invoice')) prefix = 'Invoice';
   else if (dom.includes('banking')) prefix = 'Statement';
   else if (dom.includes('engineering')) prefix = 'Engineering';
+  else if (params.filename && params.filename.trim()) {
+    const stem = path.basename(params.filename.trim(), path.extname(params.filename.trim()));
+    const cleanedStem = cleanExcelSheet(stem).slice(0, 26);
+    if (cleanedStem && cleanedStem.toLowerCase() !== 'upload') {
+      prefix = cleanedStem;
+    }
+  }
 
   for (let i = 1; i < 10000; i++) {
     const suffix = `_${String(i).padStart(3, '0')}`;
@@ -389,9 +398,97 @@ function applyProfessionalSheetStyling(
     ws.getColumn(c).width = widths[c - 1];
   }
 
-  // Freeze Row (defaults to Row 1), AutoFilter, and Print Page Setup
+  // Apply Excel Data Validation dropdowns & Conditional Formatting on status/verification columns
+  const lastDataRow = Math.max(2, ws.rowCount);
+  headers.forEach((h, idx) => {
+    const colLetter = colIndexToLetterStatic(idx + 1);
+    const low = h.trim().toLowerCase();
+    if (low === 'verification status') {
+      for (let r = 2; r <= lastDataRow; r++) {
+        ws.getCell(`${colLetter}${r}`).dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['"REVIEW_REQUIRED,VERIFIED,REJECTED"'],
+          showErrorMessage: true,
+          errorStyle: 'warning',
+          errorTitle: 'Verification Status',
+          error: 'Select REVIEW_REQUIRED, VERIFIED, or REJECTED.',
+        };
+      }
+      ws.addConditionalFormatting({
+        ref: `${colLetter}2:${colLetter}${lastDataRow}`,
+        rules: [
+          {
+            type: 'containsText',
+            operator: 'containsText',
+            text: 'REVIEW_REQUIRED',
+            priority: 1,
+            style: {
+              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+              font: { bold: true, color: { argb: 'FF92400E' } },
+            },
+          },
+          {
+            type: 'containsText',
+            operator: 'containsText',
+            text: 'VERIFIED',
+            priority: 2,
+            style: {
+              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFD1FAE5' } },
+              font: { bold: true, color: { argb: 'FF065F46' } },
+            },
+          },
+        ],
+      });
+    } else if (low === 'validation status' || low === 'review status') {
+      for (let r = 2; r <= lastDataRow; r++) {
+        ws.getCell(`${colLetter}${r}`).dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['"valid,approved,needs_review,rejected"'],
+        };
+      }
+      ws.addConditionalFormatting({
+        ref: `${colLetter}2:${colLetter}${lastDataRow}`,
+        rules: [
+          {
+            type: 'containsText',
+            operator: 'containsText',
+            text: 'needs_review',
+            priority: 1,
+            style: {
+              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+              font: { bold: true, color: { argb: 'FF92400E' } },
+            },
+          },
+          {
+            type: 'containsText',
+            operator: 'containsText',
+            text: 'rejected',
+            priority: 2,
+            style: {
+              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEE2E2' } },
+              font: { bold: true, color: { argb: 'FF991B1B' } },
+            },
+          },
+          {
+            type: 'containsText',
+            operator: 'containsText',
+            text: 'approved',
+            priority: 3,
+            style: {
+              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFD1FAE5' } },
+              font: { bold: true, color: { argb: 'FF065F46' } },
+            },
+          },
+        ],
+      });
+    }
+  });
+
+  // Freeze Row (defaults to Row 1), AutoFilter, Gridlines, and Print Page Setup
   const freezeSplit = Math.max(1, Number(options.skillStyling?.freeze_row ?? 1));
-  ws.views = [{ state: 'frozen', ySplit: freezeSplit }];
+  ws.views = [{ state: 'frozen', ySplit: freezeSplit, showGridLines: true }];
   if (options.skillStyling?.auto_filter !== false) {
     ws.autoFilter = {
       from: { row: 1, column: 1 },
@@ -404,6 +501,7 @@ function applyProfessionalSheetStyling(
     fitToHeight: 0,
     orientation: headers.length > 6 ? 'landscape' : 'portrait',
     printTitlesRow: '1:1',
+    margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.3, footer: 0.3 },
   };
 }
 
@@ -583,6 +681,8 @@ export type ExcelFormulaKind =
   | 'AVERAGE'
   | 'MIN'
   | 'MAX'
+  | 'MINIFS'
+  | 'MAXIFS'
   | 'COUNT'
   | 'COUNTA'
   | 'IF'
@@ -601,8 +701,20 @@ export type ExcelFormulaKind =
   | 'XLOOKUP'
   | 'INDEX_MATCH'
   | 'CONCAT'
+  | 'TEXTJOIN'
   | 'TEXT'
+  | 'LEFT'
+  | 'RIGHT'
+  | 'MID'
+  | 'LEN'
+  | 'TRIM'
+  | 'UNIQUE'
+  | 'FILTER'
+  | 'SORT'
   | 'DATE'
+  | 'YEAR'
+  | 'MONTH'
+  | 'DAY'
   | 'TAX'
   | 'QTY_RATE'
   | 'RUNNING_TOTAL';
@@ -613,6 +725,8 @@ const SUPPORTED_EXCEL_FORMULA_NAMES = new Set([
   'AVERAGE',
   'MIN',
   'MAX',
+  'MINIFS',
+  'MAXIFS',
   'COUNT',
   'COUNTA',
   'IF',
@@ -632,8 +746,20 @@ const SUPPORTED_EXCEL_FORMULA_NAMES = new Set([
   'INDEX',
   'MATCH',
   'CONCAT',
+  'TEXTJOIN',
   'TEXT',
+  'LEFT',
+  'RIGHT',
+  'MID',
+  'LEN',
+  'TRIM',
+  'UNIQUE',
+  'FILTER',
+  'SORT',
   'DATE',
+  'YEAR',
+  'MONTH',
+  'DAY',
 ]);
 
 export function generateExcelFormula(kind: ExcelFormulaKind, args: string[]): string {
@@ -1092,17 +1218,39 @@ export async function writeRowsToWorkbook(params: {
 
 export async function updateWorkbookBuffer(params: {
   inputBuffer: Buffer;
-  worksheetName: string;
+  worksheetName?: string | null;
   sourceHeaders: string[];
   rows: Array<Record<string, string>>;
   duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
-}): Promise<{ buffer: Buffer; stats: { rows_added: number; rows_updated: number; duplicates_skipped: number } }> {
+  separateWorksheetPerDoc?: boolean;
+  domain?: string;
+  filename?: string;
+  preferredName?: string | null;
+}): Promise<{
+  buffer: Buffer;
+  stats: { rows_added: number; rows_updated: number; duplicates_skipped: number; worksheet_name: string };
+}> {
   const tmpFile = path.join('/tmp', `excelflow_bytes_${Date.now()}_${Math.random().toString(36).slice(2)}.xlsx`);
   try {
     fs.writeFileSync(tmpFile, params.inputBuffer);
+    const requested = String(params.worksheetName || '').trim();
+    const isGenericSheet = !requested || requested === 'Extracted_Data' || requested === 'Sheet1';
+    let targetSheet = requested || 'Extracted_Data';
+
+    if (params.separateWorksheetPerDoc && isGenericSheet) {
+      const preInsp = await inspectWorkbook(tmpFile).catch(() => null);
+      const existingSheets = preInsp ? preInsp.sheets.map((s) => s.sheet_name) : [];
+      targetSheet = buildUniqueWorksheetName({
+        existingSheets,
+        domain: params.domain,
+        filename: params.filename,
+        preferredName: params.preferredName || null,
+      });
+    }
+
     const res = await writeRowsToWorkbook({
       filePath: tmpFile,
-      worksheetName: params.worksheetName || 'Extracted_Data',
+      worksheetName: targetSheet,
       sourceHeaders: params.sourceHeaders,
       rows: params.rows,
       duplicateHandling: params.duplicateHandling || 'update_existing',
@@ -1115,6 +1263,7 @@ export async function updateWorkbookBuffer(params: {
         rows_added: res.rows_added,
         rows_updated: res.rows_updated,
         duplicates_skipped: res.duplicates_skipped,
+        worksheet_name: res.worksheet_name,
       },
     };
   } finally {
@@ -1124,11 +1273,14 @@ export async function updateWorkbookBuffer(params: {
 
 export async function buildXlsxBufferFromRecords(
   sheetName: string,
-  records: ExtractedDataRecord[]
+  records: ExtractedDataRecord[],
+  includeSummarySheet = false,
+  documentMetadata?: Record<string, string> | null
 ): Promise<Buffer> {
   const { headers, rows } = recordsToWideRows(records);
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet(sheetName.slice(0, 31) || 'Extracted_Data');
+  const safeDataName = sheetName.slice(0, 31) || 'Extracted_Data';
+  const ws = wb.addWorksheet(safeDataName);
   if (headers.length > 0) {
     ws.addRow(headers);
     for (const r of rows) {
@@ -1145,6 +1297,49 @@ export async function buildXlsxBufferFromRecords(
       headers.some((h) => /\b(amount|total|price)\b/i.test(h));
     applyProfessionalSheetStyling(ws, headers, { addCostSummaryRow: isCostSheet });
   }
+
+  if (includeSummarySheet) {
+    const sumWs = wb.addWorksheet('Analytics_Summary');
+    sumWs.addRow(['Metric', 'Value', 'Notes']);
+    const dataEnd = Math.max(2, rows.length + 1);
+    const escSheet = `'${safeDataName.replace(/'/g, "''")}'`;
+    sumWs.addRow(['Source Worksheet', safeDataName, 'Primary extracted dataset tab']);
+    sumWs.addRow(['Extracted Rows', { formula: `MAX(0,COUNTA(${escSheet}!A2:A${dataEnd}))` }, 'Dynamic Excel row count']);
+    sumWs.addRow(['Columns Count', headers.length, headers.slice(0, 8).join(', ')]);
+    const amtIdx = headers.findIndex((h) => /\b(amount|total|line\s*total)\b/i.test(h));
+    if (amtIdx >= 0 && rows.length > 0) {
+      const colL = colIndexToLetterStatic(amtIdx + 1);
+      sumWs.addRow([
+        `Total (${headers[amtIdx]})`,
+        { formula: `SUM(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        'Calculated dynamically from extracted rows',
+      ]);
+      sumWs.addRow([
+        `Average (${headers[amtIdx]})`,
+        { formula: `AVERAGE(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        'Mean per line item',
+      ]);
+      sumWs.addRow([
+        `Maximum (${headers[amtIdx]})`,
+        { formula: `MAX(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        'Highest line item value',
+      ]);
+      sumWs.addRow([
+        `Minimum (${headers[amtIdx]})`,
+        { formula: `MIN(${escSheet}!${colL}2:${colL}${dataEnd})` },
+        'Lowest line item value',
+      ]);
+    }
+    if (documentMetadata && Object.keys(documentMetadata).length > 0) {
+      for (const [k, v] of Object.entries(documentMetadata)) {
+        if (v && String(v).trim()) {
+          sumWs.addRow([k, String(v).trim(), 'Document header / financial metadata']);
+        }
+      }
+    }
+    applyProfessionalSheetStyling(sumWs, ['Metric', 'Value', 'Notes']);
+  }
+
   const arr = await wb.xlsx.writeBuffer();
   return Buffer.from(arr);
 }
@@ -1288,6 +1483,526 @@ export function buildCsvFromHeadersAndRows(headers: string[], rows: string[][]):
     lines.push(headers.map((_, idx) => esc(r[idx] ?? '')).join(','));
   }
   return lines.join('\r\n');
+}
+
+export const REALTIME_SIGNAL_EXCEL_HEADERS = [
+  'Event ID',
+  'Captured At',
+  'Station',
+  'Signal ID',
+  'Track Circuit',
+  'Signal Aspect',
+  'Signal Status',
+  'Visible Color',
+  'Illumination',
+  'Speed Limit (km/h)',
+  'Confidence',
+  'Source Mode',
+  'Alert Level',
+  'Aspect Changed',
+  'Verification Status',
+  'Safety Notice',
+];
+
+export function realtimeSignalEventToRow(ev: RealtimeSignalEventRecord): Record<string, string> {
+  return {
+    'Event ID': String(ev.id),
+    'Captured At': ev.captured_at,
+    Station: ev.station_code,
+    'Signal ID': ev.signal_id,
+    'Track Circuit': ev.track_circuit,
+    'Signal Aspect': ev.signal_aspect,
+    'Signal Status': ev.signal_status,
+    'Visible Color': ev.visible_light_color,
+    Illumination: ev.illumination_status,
+    'Speed Limit (km/h)': String(ev.speed_limit_kmh),
+    Confidence: `${Math.round(Number(ev.confidence_score || 0) * 100)}%`,
+    'Source Mode': ev.source_mode,
+    'Alert Level': ev.alert_level,
+    'Aspect Changed': ev.aspect_changed ? `YES (was ${ev.previous_aspect})` : 'NO',
+    'Verification Status': ev.verification_status,
+    'Safety Notice': ev.safety_notice,
+  };
+}
+
+export interface ExcelFormulaRecommendation {
+  title: string;
+  purpose: string;
+  formula: string;
+  valid: boolean;
+  functions_used: string[];
+}
+
+export function buildExcelEngineerFormulaAudit(
+  headers: string[],
+  rowCount: number,
+  sheetName = 'Extracted_Data'
+): {
+  sheet_name: string;
+  row_count: number;
+  column_count: number;
+  recommendations: ExcelFormulaRecommendation[];
+} {
+  const lastRow = Math.max(2, rowCount + 1);
+  const escSheet = /[^A-Za-z0-9_]/.test(sheetName) ? `'${sheetName.replace(/'/g, "''")}'` : sheetName;
+  const recs: ExcelFormulaRecommendation[] = [];
+
+  const pushRec = (title: string, purpose: string, formula: string) => {
+    const chk = validateFormulaSyntax(formula);
+    recs.push({
+      title,
+      purpose,
+      formula,
+      valid: chk.valid,
+      functions_used: chk.functionsUsed,
+    });
+  };
+
+  if (headers.length > 0) {
+    const firstCol = colIndexToLetter(1);
+    const lastCol = colIndexToLetter(headers.length);
+    pushRec(
+      'Total Records Count',
+      'Dynamic non-empty row count across primary identifier column',
+      `=COUNTA(${escSheet}!${firstCol}2:${firstCol}${lastRow})`
+    );
+    pushRec(
+      'Distinct Primary Values (Dynamic Array)',
+      'Unique list of identifiers/items without duplicates',
+      `=UNIQUE(${escSheet}!${firstCol}2:${firstCol}${lastRow})`
+    );
+
+    const numericColIdx = headers.findIndex((h) =>
+      /\b(amount|total|price|rate|cost|qty|quantity|speed|confidence|subtotal|tax|cgst|sgst|igst)\b/i.test(h)
+    );
+    const catColIdx = headers.findIndex((h) =>
+      /\b(status|aspect|station|category|vendor|supplier|alert|color|signal)\b/i.test(h)
+    );
+
+    if (numericColIdx >= 0) {
+      const nLetter = colIndexToLetter(numericColIdx + 1);
+      const nHeader = headers[numericColIdx];
+      pushRec(`Total ${nHeader}`, `Exact sum of ${nHeader}`, `=SUM(${escSheet}!${nLetter}2:${nLetter}${lastRow})`);
+      pushRec(
+        `Average ${nHeader} (Error-Safe)`,
+        `Mean ${nHeader} wrapped with IFERROR`,
+        `=IFERROR(AVERAGE(${escSheet}!${nLetter}2:${nLetter}${lastRow}),0)`
+      );
+      pushRec(
+        `Min / Max ${nHeader}`,
+        `Range bounds for outlier inspection`,
+        `=MAX(${escSheet}!${nLetter}2:${nLetter}${lastRow})-MIN(${escSheet}!${nLetter}2:${nLetter}${lastRow})`
+      );
+
+      if (catColIdx >= 0 && catColIdx !== numericColIdx) {
+        const cLetter = colIndexToLetter(catColIdx + 1);
+        const cHeader = headers[catColIdx];
+        pushRec(
+          `Grouped Sum by ${cHeader}`,
+          `Aggregate ${nHeader} filtered by ${cHeader}`,
+          `=SUMIFS(${escSheet}!${nLetter}2:${nLetter}${lastRow},${escSheet}!${cLetter}2:${cLetter}${lastRow},${cLetter}2)`
+        );
+        pushRec(
+          `XLOOKUP ${nHeader} by ${headers[0]}`,
+          `Modern exact lookup with missing-key fallback`,
+          `=XLOOKUP(${firstCol}2,${escSheet}!${firstCol}2:${firstCol}${lastRow},${escSheet}!${nLetter}2:${nLetter}${lastRow},"NOT_FOUND")`
+        );
+      }
+    }
+
+    if (catColIdx >= 0) {
+      const cLetter = colIndexToLetter(catColIdx + 1);
+      const cHeader = headers[catColIdx];
+      pushRec(
+        `Count by ${cHeader}`,
+        `Breakdown count matching the current row's ${cHeader}`,
+        `=COUNTIF(${escSheet}!${cLetter}2:${cLetter}${lastRow},${cLetter}2)`
+      );
+      pushRec(
+        `Sorted Filtered View`,
+        `Dynamic sorted table excluding blank primary keys`,
+        `=SORT(FILTER(${escSheet}!${firstCol}2:${lastCol}${lastRow},${escSheet}!${firstCol}2:${firstCol}${lastRow}<>""),1,1)`
+      );
+    }
+  }
+
+  return {
+    sheet_name: sheetName,
+    row_count: rowCount,
+    column_count: headers.length,
+    recommendations: recs,
+  };
+}
+
+export async function buildSignalMasterWorkbookBuffer(
+  events: RealtimeSignalEventRecord[],
+  options: { title?: string } = {}
+): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'ExcelFlow Railway Signal & Excel Engineer';
+  wb.created = new Date();
+
+  const sortedEvents = [...events].sort(
+    (a, b) => new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime()
+  );
+  const logLastRow = Math.max(2, sortedEvents.length + 1);
+
+  // ── Sheet 1: Executive_KPI_Dashboard (100% Live Formula-Driven) ─────────
+  const dash = wb.addWorksheet('Executive_KPI_Dashboard');
+  dash.views = [{ showGridLines: true }];
+  dash.pageSetup = {
+    paperSize: 9,
+    orientation: 'landscape',
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 1,
+    margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.25, footer: 0.25 },
+  };
+
+  const titleRow = dash.addRow([
+    options.title || 'RAILWAY SIGNAL TELEMETRY & EXCEL ENGINEERING MASTER REPORT',
+    '',
+    '',
+    '',
+  ]);
+  dash.mergeCells('A1:D1');
+  titleRow.height = 30;
+  titleRow.getCell(1).font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+  titleRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F294A' } };
+  titleRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+
+  const subRow = dash.addRow([
+    `Generated UTC: ${new Date().toISOString()} | Total Logged Events: ${sortedEvents.length} | Safety: REVIEW_REQUIRED on all CV observations`,
+    '',
+    '',
+    '',
+  ]);
+  dash.mergeCells('A2:D2');
+  subRow.height = 20;
+  subRow.getCell(1).font = { italic: true, size: 10, color: { argb: 'FF334155' } };
+  subRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+  dash.addRow([]);
+
+  const kpiHeader = dash.addRow(['KPI Metric', 'Live Formula Value', 'Formula Logic', 'Engineering Notes']);
+  kpiHeader.height = 24;
+  kpiHeader.eachCell((cell) => {
+    cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  });
+
+  const kpiDefinitions: Array<{ label: string; formula: string; numFmt: string; note: string }> = [
+    {
+      label: 'Total Logged Signal Events',
+      formula: sortedEvents.length > 0 ? `=COUNTA(Signal_Telemetry_Log!A2:A${logLastRow})` : '=0',
+      numFmt: '#,##0',
+      note: 'Total telemetry + camera frame observations recorded',
+    },
+    {
+      label: 'STOP (Red) Events',
+      formula: sortedEvents.length > 0 ? `=COUNTIF(Signal_Telemetry_Log!F2:F${logLastRow},"*Red*")` : '=0',
+      numFmt: '#,##0',
+      note: 'Absolute stop aspects requiring train halt verification',
+    },
+    {
+      label: 'CAUTION / Double Yellow Events',
+      formula:
+        sortedEvents.length > 0
+          ? `=COUNTIF(Signal_Telemetry_Log!F2:F${logLastRow},"*Yellow*")`
+          : '=0',
+      numFmt: '#,##0',
+      note: 'Preliminary caution / restricted speed aspects',
+    },
+    {
+      label: 'PROCEED (Green) Events',
+      formula: sortedEvents.length > 0 ? `=COUNTIF(Signal_Telemetry_Log!F2:F${logLastRow},"*Green*")` : '=0',
+      numFmt: '#,##0',
+      note: 'Normal line-speed proceed aspects',
+    },
+    {
+      label: 'FAULT / UNLIT Alerts',
+      formula:
+        sortedEvents.length > 0
+          ? `=COUNTIF(Signal_Telemetry_Log!M2:M${logLastRow},"FAULT_UNLIT")`
+          : '=0',
+      numFmt: '#,##0',
+      note: 'Dark / extinguished signal alerts (treat as most restrictive)',
+    },
+    {
+      label: 'Operator Verified Events',
+      formula:
+        sortedEvents.length > 0
+          ? `=COUNTIF(Signal_Telemetry_Log!O2:O${logLastRow},"VERIFIED")`
+          : '=0',
+      numFmt: '#,##0',
+      note: 'Human-verified railway signal observations',
+    },
+    {
+      label: 'Verification Completion %',
+      formula: sortedEvents.length > 0 ? `=IFERROR(B10/B5,0)` : '=0',
+      numFmt: '0.0%',
+      note: 'Share of logged observations verified by operator',
+    },
+    {
+      label: 'Average Speed Limit (km/h)',
+      formula:
+        sortedEvents.length > 0
+          ? `=IFERROR(AVERAGE(Signal_Telemetry_Log!J2:J${logLastRow}),0)`
+          : '=0',
+      numFmt: '0.0',
+      note: 'Mean permitted speed across signal stream',
+    },
+    {
+      label: 'Average CV / Telemetry Confidence',
+      formula:
+        sortedEvents.length > 0
+          ? `=IFERROR(AVERAGE(Signal_Telemetry_Log!K2:K${logLastRow}),0)`
+          : '=0',
+      numFmt: '0.0%',
+      note: 'Mean confidence score across logged observations',
+    },
+    {
+      label: 'Minimum Confidence Observed',
+      formula:
+        sortedEvents.length > 0
+          ? `=IFERROR(MIN(Signal_Telemetry_Log!K2:K${logLastRow}),0)`
+          : '=0',
+      numFmt: '0.0%',
+      note: 'Lowest confidence observation for audit priority',
+    },
+  ];
+
+  kpiDefinitions.forEach((k, idx) => {
+    const r = dash.addRow([k.label, { formula: k.formula }, k.formula, k.note]);
+    r.height = 21;
+    r.getCell(1).font = { bold: true, color: { argb: 'FF0F172A' } };
+    r.getCell(2).numFmt = k.numFmt;
+    r.getCell(2).font = { bold: true, color: { argb: 'FF1E3A8A' } };
+    r.getCell(2).alignment = { horizontal: 'right', vertical: 'middle' };
+    r.getCell(3).font = { name: 'JetBrains Mono', size: 9, color: { argb: 'FF475569' } };
+    r.getCell(4).font = { size: 10, color: { argb: 'FF334155' } };
+    const bg = idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+    r.eachCell((c) => {
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+      c.border = {
+        top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+      };
+    });
+  });
+
+  dash.getColumn(1).width = 34;
+  dash.getColumn(2).width = 20;
+  dash.getColumn(3).width = 48;
+  dash.getColumn(4).width = 48;
+
+  // ── Sheet 2: Signal_Telemetry_Log (Structured Table + Validations + CF) ─
+  const logWs = wb.addWorksheet('Signal_Telemetry_Log');
+  const logHeaders = REALTIME_SIGNAL_EXCEL_HEADERS;
+  const logRows = sortedEvents.map((ev) => [
+    ev.id,
+    ev.captured_at,
+    ev.station_code,
+    ev.signal_id,
+    ev.track_circuit,
+    ev.signal_aspect,
+    ev.signal_status,
+    ev.visible_light_color,
+    ev.illumination_status,
+    ev.speed_limit_kmh,
+    Number((ev.confidence_score || 0).toFixed(4)),
+    ev.source_mode,
+    ev.alert_level,
+    ev.aspect_changed ? `YES (from ${ev.previous_aspect})` : 'NO',
+    ev.verification_status,
+    ev.safety_notice,
+  ]);
+
+  if (logRows.length > 0) {
+    logWs.addTable({
+      name: 'SignalTelemetryTbl',
+      ref: 'A1',
+      headerRow: true,
+      totalsRow: false,
+      style: { theme: 'TableStyleMedium2', showRowStripes: true },
+      columns: logHeaders.map((name) => ({ name, filterButton: true })),
+      rows: logRows,
+    });
+  } else {
+    logWs.addRow(logHeaders);
+  }
+
+  logWs.views = [{ state: 'frozen', ySplit: 1, showGridLines: true }];
+  logWs.pageSetup = {
+    paperSize: 9,
+    orientation: 'landscape',
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    margins: { left: 0.35, right: 0.35, top: 0.45, bottom: 0.45, header: 0.25, footer: 0.25 },
+  };
+
+  logWs.getRow(1).height = 24;
+  logWs.getRow(1).eachCell((cell) => {
+    cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center' };
+  });
+
+  for (let r = 2; r <= Math.max(2, logRows.length + 1); r++) {
+    const row = logWs.getRow(r);
+    row.getCell(1).numFmt = '#,##0';
+    row.getCell(10).numFmt = '#,##0';
+    row.getCell(11).numFmt = '0.0%';
+    row.getCell(9).dataValidation = {
+      type: 'list',
+      allowBlank: false,
+      formulae: ['"ILLUMINATED,UNLIT,PARTIAL_GLARE,UNKNOWN"'],
+    };
+    row.getCell(15).dataValidation = {
+      type: 'list',
+      allowBlank: false,
+      formulae: ['"REVIEW_REQUIRED,VERIFIED,REJECTED"'],
+    };
+  }
+
+  // Conditional Formatting for Alert Level (Col M) & Verification Status (Col O)
+  const cfEnd = Math.max(50, logRows.length + 25);
+  logWs.addConditionalFormatting({
+    ref: `M2:M${cfEnd}`,
+    rules: [
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'STOP_DANGER',
+        priority: 1,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEE2E2' } },
+          font: { bold: true, color: { argb: 'FF991B1B' } },
+        },
+      },
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'FAULT_UNLIT',
+        priority: 2,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF2F2' } },
+          font: { bold: true, color: { argb: 'FFB91C1C' } },
+        },
+      },
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'CAUTION',
+        priority: 3,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+          font: { bold: true, color: { argb: 'FF92400E' } },
+        },
+      },
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'NORMAL',
+        priority: 4,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFD1FAE5' } },
+          font: { bold: true, color: { argb: 'FF065F46' } },
+        },
+      },
+    ],
+  });
+  logWs.addConditionalFormatting({
+    ref: `O2:O${cfEnd}`,
+    rules: [
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'VERIFIED',
+        priority: 1,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFD1FAE5' } },
+          font: { bold: true, color: { argb: 'FF065F46' } },
+        },
+      },
+      {
+        type: 'containsText',
+        operator: 'containsText',
+        text: 'REVIEW_REQUIRED',
+        priority: 2,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+          font: { bold: true, color: { argb: 'FF92400E' } },
+        },
+      },
+    ],
+  });
+
+  const logWidths = [12, 24, 14, 16, 15, 18, 20, 16, 15, 18, 13, 22, 16, 22, 20, 48];
+  logWidths.forEach((w, idx) => {
+    logWs.getColumn(idx + 1).width = w;
+  });
+
+  // ── Sheet 3: Latest_Signal_Matrix (Deduplicated Active State + IF Formula) ─
+  const matrixWs = wb.addWorksheet('Latest_Signal_Matrix');
+  const latestMap = new Map<string, RealtimeSignalEventRecord>();
+  for (const ev of sortedEvents) {
+    const key = `${ev.station_code}::${ev.signal_id}`;
+    if (!latestMap.has(key)) latestMap.set(key, ev);
+  }
+  const latestList = Array.from(latestMap.values());
+  const matrixHeaders = [
+    'Station',
+    'Signal ID',
+    'Track Circuit',
+    'Current Aspect',
+    'Previous Aspect',
+    'Alert Level',
+    'Speed Limit (km/h)',
+    'Confidence',
+    'Last Updated',
+    'Verification Status',
+    'Excel Audit Check (Formula)',
+  ];
+  const matrixHRow = matrixWs.addRow(matrixHeaders);
+  matrixHRow.height = 24;
+  matrixHRow.eachCell((cell) => {
+    cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F294A' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center' };
+  });
+  latestList.forEach((ev, idx) => {
+    const rowNum = idx + 2;
+    const r = matrixWs.addRow([
+      ev.station_code,
+      ev.signal_id,
+      ev.track_circuit,
+      ev.signal_aspect,
+      ev.previous_aspect,
+      ev.alert_level,
+      ev.speed_limit_kmh,
+      Number((ev.confidence_score || 0).toFixed(4)),
+      ev.captured_at,
+      ev.verification_status,
+      { formula: `=IF(J${rowNum}="VERIFIED","CLEAR_AUDIT","PENDING_HUMAN_CHECK")` },
+    ]);
+    r.getCell(7).numFmt = '#,##0';
+    r.getCell(8).numFmt = '0.0%';
+  });
+  matrixWs.views = [{ state: 'frozen', ySplit: 1, showGridLines: true }];
+  matrixWs.autoFilter = {
+    from: { row: 1, column: 1 },
+    to: { row: 1, column: matrixHeaders.length },
+  };
+  [14, 16, 15, 18, 18, 16, 18, 13, 24, 20, 28].forEach((w, idx) => {
+    matrixWs.getColumn(idx + 1).width = w;
+  });
+
+  const out = await wb.xlsx.writeBuffer();
+  return Buffer.from(out as ArrayBuffer);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1782,8 +2497,11 @@ export class MicrosoftGraphExcelClient {
     const secret =
       process.env.EXCELFLOW_SECRET_KEY ||
       process.env.MICROSOFT_CLIENT_SECRET ||
-      path.resolve(this.store.workbooksDir, '..');
-    return crypto.createHash('sha256').update(`excelflow-oauth-state:${secret}`).digest();
+      '';
+    if (secret) {
+      return crypto.createHash('sha256').update(`excelflow-oauth-state:${secret}`).digest();
+    }
+    return this.store.deriveHmacKey('excelflow-oauth-state');
   }
 
   public createSignedOAuthState(payload: {

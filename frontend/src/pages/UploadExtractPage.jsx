@@ -34,6 +34,31 @@ export default function UploadExtractPage() {
   const wsRef = useRef(null);
   const autoTriedRef = useRef(false);
 
+  const pendingBrowserSyncDocsRef = useRef(new Set());
+  const browserSyncChainRef = useRef(Promise.resolve());
+
+  const queueBrowserHandleSyncForDoc = (docId, worksheetHint = null) => {
+    const idNum = Number(docId);
+    if (!idNum) return;
+    pendingBrowserSyncDocsRef.current.delete(idNum);
+    browserSyncChainRef.current = browserSyncChainRef.current
+      .then(() =>
+        syncRecordsToSavedHandleIfAuthorized(
+          { documentId: idNum, worksheetName: worksheetHint || null },
+          false
+        )
+      )
+      .then((bh) => {
+        if (bh?.synced) {
+          const sheetLabel = bh.stats?.worksheet_name ? ` (worksheet "${bh.stats.worksheet_name}")` : '';
+          setSuccessNote(
+            `Auto-synced Doc #${idNum} into authorized Excel file "${bh.handleName}"${sheetLabel} (+${bh.stats?.rows_added ?? 0} rows).`
+          );
+        }
+      })
+      .catch(() => {});
+  };
+
   const loadWorkspace = async () => {
     try {
       const [docs, d0] = await Promise.all([listDocuments(), getDashboardSummary()]);
@@ -53,6 +78,19 @@ export default function UploadExtractPage() {
       }
       setDocuments(docs);
       setDash(d);
+      if (pendingBrowserSyncDocsRef.current.size > 0 && Array.isArray(docs)) {
+        for (const docItem of docs) {
+          if (
+            pendingBrowserSyncDocsRef.current.has(Number(docItem.id)) &&
+            docItem.status === 'completed' &&
+            docItem.sync_status !== 'awaiting_review'
+          ) {
+            queueBrowserHandleSyncForDoc(docItem.id, docItem.destination_worksheet || null);
+          } else if (pendingBrowserSyncDocsRef.current.has(Number(docItem.id)) && docItem.status === 'failed') {
+            pendingBrowserSyncDocsRef.current.delete(Number(docItem.id));
+          }
+        }
+      }
     } catch (err) {
       setError(formatApiError(err));
     }
@@ -77,6 +115,7 @@ export default function UploadExtractPage() {
       setSyncingDocId(docId);
       setError(null);
       setSuccessNote(null);
+      const targetDoc = documents.find((d) => Number(d.id) === Number(docId));
 
       if (dash?.excel_online?.connected && dash?.excel_online?.workbook_selected) {
         const unified = await triggerUnifiedSync({
@@ -88,8 +127,9 @@ export default function UploadExtractPage() {
         if (onlineRes?.status === 'FAILED') {
           throw new Error(onlineRes.error || 'Microsoft Excel Online synchronization failed.');
         }
+        const sheetNote = onlineRes?.worksheet_name ? ` [${onlineRes.worksheet_name}]` : '';
         setSuccessNote(
-          `Synced Doc #${docId} -> Microsoft Excel Online "${dash.excel_online.selected_workbook_name}" (${onlineRes?.rows_synced ?? 0} added, ${onlineRes?.rows_updated ?? 0} updated, ${onlineRes?.verification_details || 'Microsoft Graph read-back verified'}).`
+          `Synced Doc #${docId} -> Microsoft Excel Online "${dash.excel_online.selected_workbook_name}"${sheetNote} (${onlineRes?.rows_synced ?? 0} added, ${onlineRes?.rows_updated ?? 0} updated, ${onlineRes?.verification_details || 'Microsoft Graph read-back verified'}).`
         );
         await loadWorkspace();
         return;
@@ -104,15 +144,20 @@ export default function UploadExtractPage() {
       }
       let res = null;
       try {
-        res = await updateExcelWorkbook({ document_id: docId, include_unapproved: true });
+        res = await updateExcelWorkbook({
+          document_id: docId,
+          worksheet_name: targetDoc?.destination_worksheet || null,
+          include_unapproved: true,
+        });
       } catch (srvErr) {
         const bhFallback = await syncRecordsToSavedHandleIfAuthorized(
-          { documentId: docId, worksheetName: dash?.worksheet_name || 'Extracted_Data' },
+          { documentId: docId, worksheetName: targetDoc?.destination_worksheet || null },
           true
         ).catch(() => null);
         if (bhFallback?.synced) {
+          const bhSheet = bhFallback.stats?.worksheet_name ? ` [${bhFallback.stats.worksheet_name}]` : '';
           setSuccessNote(
-            `Synced Doc #${docId} -> browser file "${bhFallback.handleName}" (${bhFallback.stats?.rows_added ?? 0} added, ${bhFallback.stats?.rows_updated ?? 0} updated).`
+            `Synced Doc #${docId} -> browser file "${bhFallback.handleName}"${bhSheet} (${bhFallback.stats?.rows_added ?? 0} added, ${bhFallback.stats?.rows_updated ?? 0} updated).`
           );
           await loadWorkspace();
           return;
@@ -120,12 +165,12 @@ export default function UploadExtractPage() {
         throw srvErr;
       }
       const bh = await syncRecordsToSavedHandleIfAuthorized(
-        { documentId: docId, worksheetName: res.worksheet_name || dash?.worksheet_name || 'Extracted_Data' },
+        { documentId: docId, worksheetName: res.worksheet_name || targetDoc?.destination_worksheet || null },
         true
       ).catch(() => null);
-      const bhNote = bh?.synced ? ` Also updated authorized local file "${bh.handleName}".` : '';
+      const bhNote = bh?.synced ? ` Also updated authorized local file "${bh.handleName}" [${bh.stats?.worksheet_name || res.worksheet_name}].` : '';
       setSuccessNote(
-        `Synced Doc #${docId} -> "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated, ${res.verification_details || 'Verified'}).${bhNote}`
+        `Synced Doc #${docId} -> "${res.workbook_name}" [${res.worksheet_name}] (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated, ${res.verification_details || 'Verified'}).${bhNote}`
       );
       await loadWorkspace();
     } catch (err) {
@@ -173,19 +218,10 @@ export default function UploadExtractPage() {
           }));
           if (msg.stage === 'completed' || msg.status === 'failed') {
             loadWorkspace();
-            if (msg.stage === 'completed') {
-              syncRecordsToSavedHandleIfAuthorized(
-                { documentId: activeDocId, worksheetName: dash?.worksheet_name || 'Extracted_Data' },
-                false
-              )
-                .then((bh) => {
-                  if (bh?.synced) {
-                    setSuccessNote(
-                      `Auto-synced Doc #${activeDocId} into authorized Excel file "${bh.handleName}" (+${bh.stats?.rows_added ?? 0} rows).`
-                    );
-                  }
-                })
-                .catch(() => {});
+            if (msg.stage === 'completed' && msg.data?.sync_status !== 'awaiting_review') {
+              queueBrowserHandleSyncForDoc(activeDocId, msg.data?.destination_worksheet || null);
+            } else if (msg.status === 'failed') {
+              pendingBrowserSyncDocsRef.current.delete(Number(activeDocId));
             }
           }
         }
@@ -301,7 +337,10 @@ export default function UploadExtractPage() {
       setQueuedFiles([]);
       setPdfPassword('');
       setShowPwdPrompt(false);
-      if (uploaded.length > 0) setActiveDocId(uploaded[0].id);
+      if (uploaded.length > 0) {
+        uploaded.forEach((u) => pendingBrowserSyncDocsRef.current.add(Number(u.id)));
+        setActiveDocId(uploaded[0].id);
+      }
       setQueueRefreshKey((k) => k + 1);
       await loadWorkspace();
     } catch (err) {

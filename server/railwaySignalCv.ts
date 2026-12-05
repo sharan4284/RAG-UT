@@ -13,6 +13,9 @@ export interface SignalHeadObservation {
   confidence_score: number;
   verification_status: 'REVIEW_REQUIRED';
   extracted_text: string;
+  location?: string;
+  direction?: string;
+  remarks?: string;
   bbox: { x: number; y: number; w: number; h: number };
   detected_lenses: DetectedLens[];
   detected_boards: DetectedBoard[];
@@ -158,6 +161,16 @@ function extractSignalIdFromHint(hint: string): string {
   const normalized = (hint || '').replace(/_/g, ' ');
   const m = /\b((?:SIG|S|H|D|SH|ADV|STR|UP|DN)[-\s]?\d{1,4}[A-Z]?)\b/i.exec(normalized);
   return m ? m[1].toUpperCase().replace(/\s+/g, '-') : '';
+}
+
+function extractLocationAndDirectionHints(hint: string): { location?: string; direction?: string } {
+  const text = (hint || '').replace(/_/g, ' ');
+  const dirMatch = /\b(UP\s+MAIN|DOWN\s+MAIN|DN\s+MAIN|UP\s+LINE|DOWN\s+LINE|NORTHBOUND|SOUTHBOUND|EASTBOUND|WESTBOUND|UP|DOWN)\b/i.exec(text);
+  const locMatch = /\b(KM\s*\d+(?:\.\d+)?|MP\s*\d+(?:\.\d+)?|YARD\s*[A-Z0-9-]+|PLATFORM\s*\d+|GANTRY\s*[A-Z0-9-]+|APPROACH|JUNCTION)\b/i.exec(text);
+  return {
+    ...(locMatch ? { location: locMatch[1].toUpperCase().replace(/\s+/g, ' ') } : {}),
+    ...(dirMatch ? { direction: dirMatch[1].toUpperCase().replace(/\s+/g, ' ') } : {}),
+  };
 }
 
 function determineVerticalPosition(lens: DetectedLens, headBbox: { y: number; h: number }): string {
@@ -350,6 +363,13 @@ export async function analyzeRailwaySignalImage(
     const darkBezelBonus = ringLum < 0.34 ? 0.16 : ringLum < 0.48 ? 0.08 : 0;
     const circularityScore = Math.max(0, 1 - Math.abs(fillRatio - 0.785) * 2.2);
 
+    // Reject colorful badges/dots sitting on bright white pages when there is no dark housing/bezel and no railway hint
+    const globalDarkFrac = darkHousingPixels / totalPixels;
+    const hasRailwayCue = /signal|aspect|mast|rail|shunt|gantry|sig[-_ ]?\d/i.test(`${filenameHint} ${extractedTextHint}`);
+    if (ringLum > 0.72 && globalDarkFrac < 0.015 && !hasRailwayCue) {
+      continue;
+    }
+
     let effectiveColor: string = b.color;
     let illumination: DetectedLens['illumination'] = 'ILLUMINATED';
 
@@ -454,6 +474,9 @@ export async function analyzeRailwaySignalImage(
   }
 
   const parsedSignalId = extractSignalIdFromHint(`${filenameHint} ${extractedTextHint}`);
+  const { location: parsedLocation, direction: parsedDirection } = extractLocationAndDirectionHints(
+    `${filenameHint} ${extractedTextHint}`
+  );
 
   clusters.forEach((cluster, idx) => {
     cluster.sort((a, b) => a.cy - b.cy);
@@ -512,6 +535,8 @@ export async function analyzeRailwaySignalImage(
       confidence_score: Number(avgConf.toFixed(3)),
       verification_status: 'REVIEW_REQUIRED',
       extracted_text: extractedTextHint.slice(0, 200),
+      ...(parsedLocation ? { location: parsedLocation } : {}),
+      ...(parsedDirection ? { direction: parsedDirection } : {}),
       bbox,
       detected_lenses: cluster,
       detected_boards: idx === 0 ? candidateBoards : [],

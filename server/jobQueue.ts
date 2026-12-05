@@ -13,6 +13,7 @@ import { parseUploadedDocument } from './documentParser.ts';
 import {
   buildStructureAwareChunks,
   classifyDocumentDomain,
+  extractDocumentMetadata,
   extractStructuredRecords,
   invalidateBm25Cache,
   mapSignalAspectAndStatus,
@@ -468,6 +469,9 @@ export class BackgroundJobWorker {
             signal_status: mapped.signal_status,
             indicators: '',
             annotations: '',
+            ...(h.location ? { location: h.location } : {}),
+            ...(h.direction ? { direction: h.direction } : {}),
+            ...(h.remarks ? { remarks: h.remarks } : {}),
             visible_light_color: h.visible_light_color,
             illumination_status: h.illumination_status,
             light_position: h.light_position,
@@ -503,6 +507,14 @@ export class BackgroundJobWorker {
       // Classify domain + build structure-aware chunks + 384-d embeddings
       const fullText = parsed.pages.map((p) => p.text).join('\n');
       doc.domain = classifyDocumentDomain(doc.filename, fullText, storedSignals.length);
+      const extractedDocMetadata = extractDocumentMetadata({
+        domain: doc.domain,
+        keyValues: parsed.keyValues,
+        pages: parsed.pages,
+      });
+      if (Object.keys(extractedDocMetadata).length > 0) {
+        doc.document_metadata = extractedDocMetadata;
+      }
 
       const chunks = buildStructureAwareChunks({
         documentId: doc.id,
@@ -706,7 +718,12 @@ export class BackgroundJobWorker {
           const baseOnlineSheet = job.options.worksheet_name || onlineConn.selected_worksheet_name || 'Extracted_Data';
           let targetOnlineSheet = baseOnlineSheet;
           if (cfg.separate_worksheet_per_doc) {
-            if (doc.destination_worksheet && doc.destination_workbook === onlineConn.selected_workbook_name) {
+            const isDefaultSheet =
+              !doc.destination_worksheet ||
+              doc.destination_worksheet === 'Extracted_Data' ||
+              doc.destination_worksheet === 'Sheet1' ||
+              doc.destination_worksheet === onlineConn.selected_worksheet_name;
+            if (!isDefaultSheet && doc.destination_workbook === onlineConn.selected_workbook_name) {
               targetOnlineSheet = doc.destination_worksheet;
             } else {
               const onlineSheets = await this.graphClient
@@ -716,6 +733,7 @@ export class BackgroundJobWorker {
               const customPref =
                 job.options.worksheet_name &&
                 job.options.worksheet_name !== 'Extracted_Data' &&
+                job.options.worksheet_name !== 'Sheet1' &&
                 job.options.worksheet_name !== onlineConn.selected_worksheet_name
                   ? job.options.worksheet_name
                   : null;
@@ -860,7 +878,15 @@ export class BackgroundJobWorker {
           const baseSheet = job.options.worksheet_name || activeWb.default_worksheet || 'Extracted_Data';
           let targetSheet = baseSheet;
           if (cfg.separate_worksheet_per_doc) {
-            if (doc.destination_worksheet && doc.destination_workbook === activeWb.workbook_name) {
+            const sameLocalWb =
+              (doc.destination_path && path.resolve(doc.destination_path) === path.resolve(targetPath)) ||
+              doc.destination_workbook === activeWb.workbook_name;
+            const isDefaultSheet =
+              !doc.destination_worksheet ||
+              doc.destination_worksheet === 'Extracted_Data' ||
+              doc.destination_worksheet === 'Sheet1' ||
+              doc.destination_worksheet === activeWb.default_worksheet;
+            if (!isDefaultSheet && sameLocalWb) {
               targetSheet = doc.destination_worksheet;
             } else {
               const preInsp = fs.existsSync(targetPath)
@@ -870,6 +896,7 @@ export class BackgroundJobWorker {
               const customPref =
                 job.options.worksheet_name &&
                 job.options.worksheet_name !== 'Extracted_Data' &&
+                job.options.worksheet_name !== 'Sheet1' &&
                 job.options.worksheet_name !== activeWb.default_worksheet
                   ? job.options.worksheet_name
                   : null;
@@ -995,6 +1022,8 @@ export class BackgroundJobWorker {
           stage_timings_ms: doc.stage_timings_ms,
           quality_report: doc.quality_report,
           image_quality: doc.image_quality,
+          destination_worksheet: doc.destination_worksheet,
+          destination_workbook: doc.destination_workbook,
         }
       );
       this.store.saveNow();

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2, Save, Send, AlertTriangle, XCircle, ZoomIn, ZoomOut, Eye, Download, Search
 } from 'lucide-react';
@@ -109,7 +109,7 @@ export default function ExtractionResultsPage() {
         {
           documentId: Number(selectedId),
           recordIds: [rec.id],
-          worksheetName: docDetail?.destination_worksheet || dash?.worksheet_name || 'Extracted_Data',
+          worksheetName: docDetail?.destination_worksheet || null,
         },
         false
       ).catch(() => null);
@@ -165,7 +165,7 @@ export default function ExtractionResultsPage() {
       const res = await updateExcelWorkbook({
         document_id: Number(selectedId),
         file_path: latestDash.workbook_path,
-        worksheet_name: docDetail?.destination_worksheet || latestDash.worksheet_name,
+        worksheet_name: docDetail?.destination_worksheet || null,
         column_mapping: customMapping,
         force_incompatible_columns: true,
       });
@@ -200,14 +200,15 @@ export default function ExtractionResultsPage() {
           {
             documentId: Number(selectedId),
             recordIds: selectedRecordIds.length ? selectedRecordIds : null,
-            worksheetName: effectiveDash?.worksheet_name || 'Extracted_Data',
+            worksheetName: docDetail?.destination_worksheet || null,
           },
           true
         );
         if (bhOnly?.synced) {
+          const sheetNote = bhOnly.stats?.worksheet_name ? ` [${bhOnly.stats.worksheet_name}]` : '';
           setBanner({
             type: 'success',
-            text: `Updated browser-authorized file "${bhOnly.handleName}" (+${bhOnly.stats?.rows_added ?? 0} inserted, ${bhOnly.stats?.duplicates_skipped ?? 0} duplicates skipped).`,
+            text: `Updated browser-authorized file "${bhOnly.handleName}"${sheetNote} (+${bhOnly.stats?.rows_added ?? 0} inserted, ${bhOnly.stats?.duplicates_skipped ?? 0} duplicates skipped).`,
           });
           await loadAll(selectedId);
           return;
@@ -215,7 +216,7 @@ export default function ExtractionResultsPage() {
         setBanner({ type: 'warning', text: 'Connect an Excel workbook or authorize a local Excel file under Excel Connection.' });
         return;
       }
-      const targetSheet = docDetail?.destination_worksheet || effectiveDash.worksheet_name;
+      const targetSheet = docDetail?.destination_worksheet || null;
       const res = await updateExcelWorkbook({
         document_id: Number(selectedId),
         file_path: effectiveDash.workbook_path,
@@ -227,18 +228,18 @@ export default function ExtractionResultsPage() {
         {
           documentId: Number(selectedId),
           recordIds: selectedRecordIds.length ? selectedRecordIds : null,
-          worksheetName: res.worksheet_name || targetSheet || 'Extracted_Data',
+          worksheetName: res.worksheet_name || targetSheet || null,
         },
         false
       ).catch(() => null);
-      const bhNote = bh?.synced ? ` Also updated authorized file "${bh.handleName}".` : '';
+      const bhNote = bh?.synced ? ` Also updated authorized file "${bh.handleName}" [${bh.stats?.worksheet_name || res.worksheet_name}].` : '';
       if (res.status === 'awaiting_approval') {
         setBanner({ type: 'warning', text: res.error_message });
         setTab('mapping');
       } else {
         setBanner({
           type: 'success',
-          text: `${res.verification_details || 'Updated workbook cleanly'} (+${res.rows_added} inserted, ${res.duplicates_skipped} duplicates skipped).${bhNote}`,
+          text: `${res.verification_details || 'Updated workbook cleanly'} in "${res.worksheet_name}" (+${res.rows_added} inserted, ${res.duplicates_skipped} duplicates skipped).${bhNote}`,
         });
       }
       await loadAll(selectedId);
@@ -327,6 +328,21 @@ export default function ExtractionResultsPage() {
               <button
                 type="button"
                 className="btn btn-secondary"
+                title="Download Excel workbook with an Analytics_Summary formulas sheet"
+                onClick={() =>
+                  downloadDocumentExcel(
+                    selectedId,
+                    docDetail?.filename || 'Extracted_Data',
+                    selectedRecordIds.length ? selectedRecordIds : null,
+                    true
+                  ).catch((err) => setBanner({ type: 'danger', text: formatApiError(err) }))
+                }
+              >
+                <Download size={14} /> XLSX + Summary
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
                 onClick={() =>
                   downloadDocumentCsv(
                     selectedId,
@@ -363,7 +379,9 @@ export default function ExtractionResultsPage() {
         </div>
       )}
 
-      {(docDetail?.quality_report || docDetail?.skills_applied?.length > 0) && (
+      {(docDetail?.quality_report ||
+        docDetail?.skills_applied?.length > 0 ||
+        (docDetail?.document_metadata && Object.keys(docDetail.document_metadata).length > 0)) && (
         <div className="card" style={{ marginBottom: 14, padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.8rem' }}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -386,6 +404,16 @@ export default function ExtractionResultsPage() {
               </span>
             )}
           </div>
+          {docDetail?.document_metadata && Object.keys(docDetail.document_metadata).length > 0 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: '0.77rem' }}>
+              <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>Document Metadata:</span>
+              {Object.entries(docDetail.document_metadata).map(([k, v]) => (
+                <span key={k} className="meta-tag">
+                  {k}: {v}
+                </span>
+              ))}
+            </div>
+          )}
           {(docDetail?.quality_report?.warnings || []).length > 0 && (
             <div style={{ fontSize: '0.77rem', color: 'var(--warning-text)' }}>
               {docDetail.quality_report.warnings.join(' · ')}
@@ -909,6 +937,15 @@ export default function ExtractionResultsPage() {
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {tab === 'mapping' && !mappingInfo && (
+              <div className="empty-state">
+                <p style={{ marginBottom: 10 }}>
+                  Connect or auto-attach a workbook first to preview schema-to-column mapping rules.
+                </p>
+                <Link to="/excel" className="btn btn-primary btn-sm">Open Excel Connection</Link>
               </div>
             )}
 

@@ -31,24 +31,35 @@ export class CorruptDocumentError extends Error {
 function recoverScannedPdfStreamText(rawBytes: Uint8Array): string[] {
   const rawStr = Buffer.from(rawBytes).toString('latin1');
   const recovered: string[] = [];
+  const commentOcrRx = /%OCR_LINE:\s*([^\r\n]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = commentOcrRx.exec(rawStr)) !== null) {
+    const line = m[1].trim();
+    if (line) recovered.push(line);
+  }
+
+  // Strip compressed / binary Image XObject stream payloads before scanning for uncompressed PDF text operators
+  const textSafeStr = rawStr.replace(
+    /<<(?:[^<>]|<<[^>]*>>){0,80}?(?:\/Subtype\s*\/Image|\/FlateDecode|\/DCTDecode|\/JPXDecode)(?:[^<>]|<<[^>]*>>){0,80}?>>\s*stream(?:\r\n|\r|\n)[\s\S]*?endstream/gi,
+    ' '
+  );
+
   // Recover OCR text from PDF text literal strings `( ... )` and `/OCRText` or `/Alt` annotations in scanned/image-wrapped PDFs
   const literalRx = /\(([^()\\]{4,240}(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g;
-  let m: RegExpExecArray | null;
-  while ((m = literalRx.exec(rawStr)) !== null) {
-    const cleaned = m[1]
+  while ((m = literalRx.exec(textSafeStr)) !== null) {
+    const rawLit = m[1];
+    const printableCount = (rawLit.match(/[\x20-\x7E\r\n]/g) || []).length;
+    if (printableCount / Math.max(1, rawLit.length) < 0.9) continue;
+    const cleaned = rawLit
       .replace(/\\n/g, '\n')
       .replace(/\\r/g, '')
       .replace(/\\([()\\])/g, '$1')
       .replace(/[^\x20-\x7E\n]/g, ' ')
       .trim();
-    if (cleaned.length >= 3) {
+    const alnumCount = (cleaned.match(/[A-Za-z0-9]/g) || []).length;
+    if (cleaned.length >= 3 && alnumCount >= 3 && alnumCount / cleaned.length >= 0.4) {
       recovered.push(cleaned);
     }
-  }
-  const commentOcrRx = /%OCR_LINE:\s*([^\r\n]+)/g;
-  while ((m = commentOcrRx.exec(rawStr)) !== null) {
-    const line = m[1].trim();
-    if (line) recovered.push(line);
   }
   return recovered;
 }
@@ -475,8 +486,8 @@ async function parsePdfWithPdfJs(
           pageText = recovered.join('\n');
           ocrEngine = 'local_scanned_pdf_stream_ocr';
         } else {
-          // Extract embedded JPEG / PNG image streams inside scanned image-only PDFs and run local OCR
-          const embeddedImages = extractEmbeddedImagesFromPdfBytes(fileBuffer);
+          // Extract embedded JPEG / PNG / FlateDecode image streams inside scanned image-only PDFs and run local OCR
+          const embeddedImages = await extractEmbeddedImagesFromPdfBytes(fileBuffer);
           const targetImg = embeddedImages[p - 1] || embeddedImages[0];
           if (targetImg) {
             try {
@@ -555,25 +566,51 @@ async function parsePdfWithPdfJs(
     await doc.cleanup();
   }
 
-  // Reconstruct multi-page continued tables when consecutive pages share identical column headers
+  // Reconstruct multi-page continued tables (exact headers, fuzzy header match, or headerless continuation rows)
+  const HEADER_KW_RX = /\b(item|sl\.?\s*no|s\.?\s*no|code|sku|part|description|particulars|spec|unit|uom|qty|quantity|rate|price|amount|tax|gst|vat|total|subtotal|signal|aspect|status|location|direction|remarks|date|ref)\b/i;
+  const headersMatchFuzzy = (a: string[], b: string[]): boolean => {
+    if (a.length !== b.length || a.length < 2) return false;
+    const normA = a.map((h) => h.trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
+    const normB = b.map((h) => h.trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
+    if (normA.join('|') === normB.join('|')) return true;
+    let matches = 0;
+    for (let i = 0; i < normA.length; i++) {
+      if (normA[i] === normB[i] || normA[i].includes(normB[i]) || normB[i].includes(normA[i])) {
+        matches += 1;
+      }
+    }
+    return matches / normA.length >= 0.75;
+  };
+  const looksLikeContinuationDataHeader = (hdrs: string[], prevHeaders: string[]): boolean => {
+    if (hdrs.length !== prevHeaders.length || hdrs.length < 2) return false;
+    const joined = hdrs.join(' ');
+    if (HEADER_KW_RX.test(joined)) return false;
+    // Headerless continuation rows usually contain at least one numeric amount/qty/row index cell
+    return hdrs.some((c) => /^[$€£₹]?\s*-?\d[\d,]*(?:\.\d+)?%?$/.test(c.trim()));
+  };
+
   const mergedTables: Omit<ExtractedTableRecord, 'id' | 'document_id'>[] = [];
   for (const tbl of tables) {
     const prev = mergedTables[mergedTables.length - 1];
-    const normCur = tbl.headers.map((h) => h.trim().toLowerCase()).join('|');
-    const normPrev = prev ? prev.headers.map((h) => h.trim().toLowerCase()).join('|') : '';
-    if (
-      prev &&
-      normCur === normPrev &&
-      tbl.page_number > prev.page_number
-    ) {
-      prev.rows.push(...tbl.rows);
-      prev.title = prev.title.includes('(Multi-page)')
-        ? prev.title
-        : `${prev.title} (Multi-page)`;
-      prev.extraction_method = `${prev.extraction_method}+multipage_merge`;
-    } else {
-      mergedTables.push(tbl);
+    if (prev && tbl.page_number > prev.page_number) {
+      if (headersMatchFuzzy(prev.headers, tbl.headers)) {
+        prev.rows.push(...tbl.rows);
+        prev.title = prev.title.includes('(Multi-page)') ? prev.title : `${prev.title} (Multi-page)`;
+        if (!prev.extraction_method.includes('multipage_merge')) {
+          prev.extraction_method = `${prev.extraction_method}+multipage_merge`;
+        }
+        continue;
+      }
+      if (looksLikeContinuationDataHeader(tbl.headers, prev.headers)) {
+        prev.rows.push(tbl.headers, ...tbl.rows);
+        prev.title = prev.title.includes('(Multi-page)') ? prev.title : `${prev.title} (Multi-page)`;
+        if (!prev.extraction_method.includes('multipage_merge')) {
+          prev.extraction_method = `${prev.extraction_method}+multipage_merge`;
+        }
+        continue;
+      }
     }
+    mergedTables.push(tbl);
   }
   mergedTables.forEach((t, idx) => {
     t.table_index = idx + 1;
@@ -661,21 +698,35 @@ export async function parseUploadedDocument(params: {
     );
     timings.vision_ms = cvResult.processing_ms;
 
-    // Associate OCR-detected spatial signal ID labels to nearest signal head bbox
+    // Associate OCR-detected spatial signal ID labels to nearest signal head bbox (one distinct label per head)
     if (layoutResult?.signal_labels?.length && cvResult.heads.length > 0) {
-      for (const head of cvResult.heads) {
+      const pairs: Array<{ headIdx: number; labelIdx: number; dist: number }> = [];
+      for (let hIdx = 0; hIdx < cvResult.heads.length; hIdx++) {
+        const head = cvResult.heads[hIdx];
         const hCx = head.bbox.x + head.bbox.w / 2;
         const hCy = head.bbox.y + head.bbox.h / 2;
-        const nearest = [...layoutResult.signal_labels]
-          .map((lbl) => {
-            const lCx = (lbl.bbox.x0 + lbl.bbox.x1) / 2;
-            const lCy = (lbl.bbox.y0 + lbl.bbox.y1) / 2;
-            return { lbl, dist: Math.hypot(hCx - lCx, hCy - lCy) };
-          })
-          .sort((a, b) => a.dist - b.dist)[0];
-        if (nearest && (!head.signal_id || head.signal_id === 'UNREAD')) {
-          head.signal_id = nearest.lbl.label;
-          head.extracted_text = [head.extracted_text, nearest.lbl.label].filter(Boolean).join(' · ');
+        for (let lIdx = 0; lIdx < layoutResult.signal_labels.length; lIdx++) {
+          const lbl = layoutResult.signal_labels[lIdx];
+          const lCx = (lbl.bbox.x0 + lbl.bbox.x1) / 2;
+          const lCy = (lbl.bbox.y0 + lbl.bbox.y1) / 2;
+          pairs.push({ headIdx: hIdx, labelIdx: lIdx, dist: Math.hypot(hCx - lCx, hCy - lCy) });
+        }
+      }
+      pairs.sort((a, b) => a.dist - b.dist);
+      const assignedHeads = new Set<number>();
+      const usedLabels = new Set<number>();
+      for (const p of pairs) {
+        if (assignedHeads.has(p.headIdx) || usedLabels.has(p.labelIdx)) continue;
+        const head = cvResult.heads[p.headIdx];
+        const lbl = layoutResult.signal_labels[p.labelIdx];
+        assignedHeads.add(p.headIdx);
+        usedLabels.add(p.labelIdx);
+        // Override single-regex guess or -H2 suffix when spatial OCR provides exact label for this head
+        if (!head.signal_id || head.signal_id === 'UNREAD' || /-H\d+$/i.test(head.signal_id) || layoutResult.signal_labels.length > 1) {
+          head.signal_id = lbl.label;
+          if (!head.extracted_text.includes(lbl.label)) {
+            head.extracted_text = [lbl.label, head.extracted_text].filter(Boolean).join(' · ');
+          }
         }
       }
     }
@@ -1001,11 +1052,47 @@ export async function parseUploadedDocument(params: {
   };
 }
 
-function extractEmbeddedImagesFromPdfBytes(pdfBuf: Buffer): Buffer[] {
+function unfilterPngPredictor(raw: Buffer, width: number, channels: number): Buffer {
+  const rowBytes = width * channels;
+  const expected = (rowBytes + 1) * Math.floor(raw.length / (rowBytes + 1));
+  if (raw.length < rowBytes + 1 || expected !== raw.length) {
+    return raw;
+  }
+  const height = Math.floor(raw.length / (rowBytes + 1));
+  const out = Buffer.alloc(height * rowBytes);
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const filterType = raw[y * (rowBytes + 1)];
+    const srcOff = y * (rowBytes + 1) + 1;
+    const dstOff = y * rowBytes;
+    const prevOff = (y - 1) * rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      const val = raw[srcOff + x];
+      const left = x >= channels ? out[dstOff + x - channels] : 0;
+      const up = y > 0 ? out[prevOff + x] : 0;
+      const upLeft = y > 0 && x >= channels ? out[prevOff + x - channels] : 0;
+      let decoded = val;
+      if (filterType === 1) decoded = (val + left) & 0xff;
+      else if (filterType === 2) decoded = (val + up) & 0xff;
+      else if (filterType === 3) decoded = (val + ((left + up) >> 1)) & 0xff;
+      else if (filterType === 4) decoded = (val + paeth(left, up, upLeft)) & 0xff;
+      out[dstOff + x] = decoded;
+    }
+  }
+  return out;
+}
+
+async function extractEmbeddedImagesFromPdfBytes(pdfBuf: Buffer): Promise<Buffer[]> {
   const images: Buffer[] = [];
-  // Scan for embedded JPEG streams (FF D8 FF ... FF D9)
+  // 1. Scan for embedded JPEG streams (FF D8 FF ... FF D9)
   let pos = 0;
-  while (pos < pdfBuf.length - 4 && images.length < 8) {
+  while (pos < pdfBuf.length - 4 && images.length < 20) {
     const start = pdfBuf.indexOf(Buffer.from([0xff, 0xd8, 0xff]), pos);
     if (start === -1) break;
     const end = pdfBuf.indexOf(Buffer.from([0xff, 0xd9]), start + 3);
@@ -1016,22 +1103,85 @@ function extractEmbeddedImagesFromPdfBytes(pdfBuf: Buffer): Buffer[] {
     }
     pos = end + 2;
   }
-  // Scan for embedded PNG streams if no JPEGs found
+
+  // 2. Scan for embedded PNG streams
+  pos = 0;
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const pngEnd = Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+  while (pos < pdfBuf.length - 16 && images.length < 20) {
+    const start = pdfBuf.indexOf(pngSig, pos);
+    if (start === -1) break;
+    const end = pdfBuf.indexOf(pngEnd, start + 8);
+    if (end === -1) break;
+    const slice = pdfBuf.subarray(start, end + 8);
+    if (slice.length > 256) {
+      images.push(Buffer.from(slice));
+    }
+    pos = end + 8;
+  }
+
+  // 3. Extract FlateDecode raster Image XObjects (/Subtype /Image ... /Filter /FlateDecode)
   if (images.length === 0) {
-    pos = 0;
-    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const pngEnd = Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-    while (pos < pdfBuf.length - 16 && images.length < 8) {
-      const start = pdfBuf.indexOf(pngSig, pos);
-      if (start === -1) break;
-      const end = pdfBuf.indexOf(pngEnd, start + 8);
-      if (end === -1) break;
-      const slice = pdfBuf.subarray(start, end + 8);
-      if (slice.length > 256) {
-        images.push(Buffer.from(slice));
+    const latin = pdfBuf.toString('latin1');
+    const objStreamRx = /<<([\s\S]{0,600}?)>>\s*stream(?:\r\n|\r|\n)/g;
+    let m: RegExpExecArray | null;
+    while ((m = objStreamRx.exec(latin)) !== null && images.length < 20) {
+      const dict = m[1];
+      if (!/\/Subtype\s*\/Image\b/i.test(dict) || !/\/FlateDecode\b/i.test(dict)) continue;
+      const wMatch = /\/Width\s+(\d+)/.exec(dict);
+      const hMatch = /\/Height\s+(\d+)/.exec(dict);
+      if (!wMatch || !hMatch) continue;
+      const width = Number(wMatch[1]);
+      const height = Number(hMatch[1]);
+      if (width < 24 || height < 24 || width > 12000 || height > 12000) continue;
+
+      const streamStart = m.index + m[0].length;
+      const endIdx = pdfBuf.indexOf('endstream', streamStart, 'latin1');
+      if (endIdx === -1) continue;
+      const lenMatch = /\/Length\s+(\d+)/.exec(dict);
+      const declaredLen = lenMatch ? Number(lenMatch[1]) : endIdx - streamStart;
+      const sliceLen = Math.min(endIdx - streamStart, Math.max(8, declaredLen));
+      const compressed = pdfBuf.subarray(streamStart, streamStart + sliceLen);
+
+      let inflated: Buffer | null = null;
+      try {
+        inflated = zlib.inflateSync(compressed);
+      } catch {
+        try {
+          inflated = zlib.inflateRawSync(compressed);
+        } catch {
+          inflated = null;
+        }
       }
-      pos = end + 8;
+      if (!inflated || inflated.length === 0) continue;
+
+      const isGray = /\/DeviceGray\b/i.test(dict);
+      const isRgb = /\/DeviceRGB\b/i.test(dict) || !isGray;
+      const channels = isGray ? 1 : isRgb ? 3 : 3;
+      const expectedRaw = width * height * channels;
+      const expectedPred = (width * channels + 1) * height;
+      let pixelBuf: Buffer | null = null;
+      if (inflated.length === expectedRaw) {
+        pixelBuf = inflated;
+      } else if (inflated.length === expectedPred) {
+        pixelBuf = unfilterPngPredictor(inflated, width, channels);
+      } else if (inflated.length === width * height && channels === 3) {
+        pixelBuf = inflated;
+      }
+      if (!pixelBuf) continue;
+      const actualChannels = pixelBuf.length === width * height ? 1 : 3;
+      try {
+        const pngBuf = await sharp(pixelBuf, {
+          raw: { width, height, channels: actualChannels as 1 | 3 },
+        })
+          .png()
+          .toBuffer();
+        images.push(pngBuf);
+      } catch {
+        // skip unsupported XObject format
+      }
     }
   }
+
   return images;
 }

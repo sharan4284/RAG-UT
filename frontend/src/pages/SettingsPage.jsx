@@ -14,7 +14,7 @@ export default function SettingsPage() {
     duplicate_handling: 'update_existing',
     create_missing_columns: true,
     auto_sync_desktop: true,
-    auto_sync_online: false,
+    auto_sync_online: true,
   });
   const [workbookName, setWorkbookName] = useState('');
   const [loading, setLoading] = useState(true);
@@ -60,6 +60,11 @@ export default function SettingsPage() {
         }));
         setWorkbookName(res.workbook_name);
         setBanner({ type: 'info', text: `Selected "${res.workbook_name}" as default target workbook.` });
+      } else {
+        setBanner({
+          type: 'info',
+          text: res.message || 'OS native file dialog is unavailable in cloud containers. Use Browse Workbooks on the Excel Connection page or paste a workspace path.',
+        });
       }
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });

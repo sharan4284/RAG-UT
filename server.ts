@@ -10,7 +10,10 @@ import {
   PersistentStore,
   resolveSessionContext,
   type DatasetCategory,
+  type DocumentRecord,
+  type ExcelOnlineConnectionRecord,
   type ExcelSkillCategory,
+  type UserSettingsRecord,
 } from './server/store.ts';
 import {
   EMBEDDING_DIM,
@@ -21,6 +24,7 @@ import {
 } from './server/ragEngine.ts';
 import {
   buildCsvFromHeadersAndRows,
+  buildUniqueWorksheetName,
   buildXlsxBufferFromRecords,
   classifyMicrosoftOAuthOrGraphError,
   createOrEnsureWorkbook,
@@ -145,6 +149,23 @@ export function createAppServer(customDataDir?: string) {
   );
   app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (req.path === '/excel/online/callback' || req.path === '/excel/online/callback/') {
+      next();
+      return;
+    }
+    const origin = String(req.headers.origin || '').trim();
+    if (origin && !isTrustedOrigin(origin)) {
+      res.status(403).json({ detail: 'Untrusted request origin blocked.' });
+      return;
+    }
+    next();
+  });
 
   app.use(
     '/outputs',
@@ -305,6 +326,86 @@ export function createAppServer(customDataDir?: string) {
     cfg.excel_disconnected = false;
     store.saveNow();
     return { wb, inspection: insp };
+  }
+
+  async function resolveLocalDocumentWorksheet(params: {
+    targetPath: string;
+    workbookName: string;
+    defaultWorksheet?: string;
+    doc: DocumentRecord;
+    cfg: UserSettingsRecord;
+    requestedSheet?: string | null;
+  }): Promise<string> {
+    const reqSheet = String(params.requestedSheet || '').trim();
+    const wbDefault = String(params.defaultWorksheet || params.cfg.default_worksheet_name || 'Extracted_Data').trim();
+    const isDefaultSheet = (name: string) =>
+      !name || name === 'Extracted_Data' || name === 'Sheet1' || name === wbDefault;
+
+    if (reqSheet && !isDefaultSheet(reqSheet)) {
+      return reqSheet;
+    }
+
+    if (params.cfg.separate_worksheet_per_doc) {
+      const sameLocalWb =
+        (params.doc.destination_path && path.resolve(params.doc.destination_path) === path.resolve(params.targetPath)) ||
+        params.doc.destination_workbook === params.workbookName;
+      if (params.doc.destination_worksheet && !isDefaultSheet(params.doc.destination_worksheet) && sameLocalWb) {
+        return params.doc.destination_worksheet;
+      }
+      const preInsp = fs.existsSync(params.targetPath)
+        ? await inspectWorkbook(params.targetPath).catch(() => null)
+        : null;
+      const existingNames = preInsp ? preInsp.sheets.map((s) => s.sheet_name) : [];
+      return buildUniqueWorksheetName({
+        existingSheets: existingNames,
+        domain: params.doc.domain,
+        filename: params.doc.filename,
+        preferredName: null,
+      });
+    }
+
+    return reqSheet || params.doc.destination_worksheet || wbDefault || 'Extracted_Data';
+  }
+
+  async function resolveOnlineDocumentWorksheet(params: {
+    sessionId: string;
+    onlineConn: ExcelOnlineConnectionRecord;
+    doc: DocumentRecord;
+    cfg: UserSettingsRecord;
+    requestedSheet?: string | null;
+  }): Promise<string> {
+    const reqSheet = String(params.requestedSheet || '').trim();
+    const onlineDefault = String(
+      params.onlineConn.selected_worksheet_name || params.cfg.default_worksheet_name || 'Extracted_Data'
+    ).trim();
+    const isDefaultSheet = (name: string) =>
+      !name || name === 'Extracted_Data' || name === 'Sheet1' || name === onlineDefault;
+
+    if (reqSheet && !isDefaultSheet(reqSheet)) {
+      return reqSheet;
+    }
+
+    if (params.cfg.separate_worksheet_per_doc) {
+      if (
+        params.doc.destination_worksheet &&
+        !isDefaultSheet(params.doc.destination_worksheet) &&
+        params.doc.destination_workbook === params.onlineConn.selected_workbook_name
+      ) {
+        return params.doc.destination_worksheet;
+      }
+      const onlineSheets = await graphClient
+        .listWorksheets(params.sessionId, params.onlineConn.selected_item_id, params.onlineConn.selected_drive_id)
+        .catch(() => []);
+      const existingNames = onlineSheets.map((s: any) => String(s.name || ''));
+      return buildUniqueWorksheetName({
+        existingSheets: existingNames,
+        domain: params.doc.domain,
+        filename: params.doc.filename,
+        preferredName: null,
+      });
+    }
+
+    return reqSheet || params.doc.destination_worksheet || onlineDefault || 'Extracted_Data';
   }
 
   // ── Health & Monitoring ──────────────────────────────────────────────────
@@ -1118,6 +1219,16 @@ export function createAppServer(customDataDir?: string) {
     }
     const crossDoc = Boolean(req.body?.cross_document);
     const topK = Math.min(20, Math.max(1, Number(req.body?.top_k || 6)));
+    const rawFilters = req.body?.filters || {};
+    const chunkType = String(req.body?.chunk_type || rawFilters.chunk_type || '').trim() || undefined;
+    const rawPage = req.body?.page_number ?? rawFilters.page_number;
+    const pageNumber = rawPage !== undefined && rawPage !== null && String(rawPage).trim() !== '' ? Number(rawPage) : undefined;
+    const sectionHeading = String(req.body?.section_heading || rawFilters.section_heading || '').trim() || undefined;
+    const filters =
+      chunkType || pageNumber !== undefined || sectionHeading
+        ? { chunk_type: chunkType, page_number: pageNumber, section_heading: sectionHeading }
+        : undefined;
+
     const pool = crossDoc
       ? store.state.ragChunks.filter((c) => c.session_id === sessionId)
       : store.state.ragChunks.filter((c) => c.document_id === doc.id);
@@ -1128,6 +1239,7 @@ export function createAppServer(customDataDir?: string) {
       query,
       topK,
       scopeKey: crossDoc ? 'session_all' : `doc_${doc.id}`,
+      filters,
     });
 
     store.state.ragLogs.unshift({
@@ -1193,31 +1305,60 @@ export function createAppServer(customDataDir?: string) {
     }
     store.saveNow();
 
-    if (String(req.query.sync_excel || '') === 'true') {
+    if (String(req.query.sync_excel || '') === 'true' && docForFeedback) {
       const doc = docForFeedback;
+      const cfg = store.getOrCreateSettings(sessionId);
       const docRecs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
       const { headers, rows } = recordsToWideRows(docRecs);
       const activeWb = getActiveWorkbook(sessionId);
       if (activeWb) {
-        await writeRowsToWorkbook({
+        const targetLocalSheet = await resolveLocalDocumentWorksheet({
+          targetPath: activeWb.file_path,
+          workbookName: activeWb.workbook_name,
+          defaultWorksheet: activeWb.default_worksheet,
+          doc,
+          cfg,
+        });
+        const wRes = await writeRowsToWorkbook({
           filePath: activeWb.file_path,
-          worksheetName: doc?.destination_worksheet || activeWb.default_worksheet || 'Extracted_Data',
+          worksheetName: targetLocalSheet,
           sourceHeaders: headers,
           rows,
           duplicateHandling: 'update_existing',
           createMissingColumns: true,
-        }).catch(() => {});
+        }).catch(() => null);
+        if (wRes && wRes.verified && !store.state.onlineConnections[sessionId]?.selected_item_id) {
+          doc.destination_workbook = activeWb.workbook_name;
+          doc.destination_worksheet = wRes.worksheet_name;
+          doc.destination_path = activeWb.file_path;
+          doc.sync_status = 'synchronized';
+          store.saveNow();
+        }
       }
       const onlineConn = store.state.onlineConnections[sessionId];
       if (onlineConn?.selected_item_id) {
-        await graphClient.syncRowsToOnlineWorkbook({
+        const targetOnlineSheet = await resolveOnlineDocumentWorksheet({
           sessionId,
-          sourceHeaders: headers,
-          rows,
-          worksheetNameOverride: doc?.destination_worksheet || null,
-          duplicateHandling: 'update_existing',
-          createMissingColumns: true,
-        }).catch(() => {});
+          onlineConn,
+          doc,
+          cfg,
+        });
+        const oRes = await graphClient
+          .syncRowsToOnlineWorkbook({
+            sessionId,
+            sourceHeaders: headers,
+            rows,
+            worksheetNameOverride: targetOnlineSheet,
+            duplicateHandling: 'update_existing',
+            createMissingColumns: true,
+          })
+          .catch(() => null);
+        if (oRes && oRes.status === 'SYNCED' && oRes.verified) {
+          doc.destination_workbook = oRes.workbook_name || onlineConn.selected_workbook_name;
+          doc.destination_worksheet = oRes.worksheet_name;
+          doc.sync_status = 'synchronized';
+          store.saveNow();
+        }
       }
     }
     res.json(rec);
@@ -1253,7 +1394,8 @@ export function createAppServer(customDataDir?: string) {
     const recs = store.state.records.filter(
       (r) => r.document_id === docId && r.session_id === sessionId && (!idSet || idSet.has(r.id))
     );
-    const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs);
+    const includeSummary = String(req.query.include_summary || '') === 'true';
+    const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs, includeSummary, doc.document_metadata);
     const stem = sanitizeDownloadFilename(path.basename(doc.filename, path.extname(doc.filename)), 'document');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.xlsx"`);
@@ -1734,7 +1876,17 @@ export function createAppServer(customDataDir?: string) {
         return;
       }
     }
-    const worksheetName = String(req.body?.worksheet_name || doc.destination_worksheet || activeWb.default_worksheet || 'Extracted_Data');
+    const targetWbMeta =
+      store.state.workbooks.find((w) => w.session_id === sessionId && path.resolve(w.file_path) === path.resolve(filePath)) ||
+      activeWb;
+    const worksheetName = await resolveLocalDocumentWorksheet({
+      targetPath: filePath,
+      workbookName: targetWbMeta.workbook_name || path.basename(filePath),
+      defaultWorksheet: targetWbMeta.default_worksheet,
+      doc,
+      cfg,
+      requestedSheet: req.body?.worksheet_name ? String(req.body.worksheet_name) : null,
+    });
 
     const writeRes = await writeRowsToWorkbook({
       filePath,
@@ -1747,12 +1899,12 @@ export function createAppServer(customDataDir?: string) {
     });
 
     const insp = await inspectWorkbook(filePath, worksheetName);
-    activeWb.sheets_json = JSON.stringify(insp.sheets);
-    activeWb.total_rows_inserted += writeRes.rows_added;
-    activeWb.last_saved_at = new Date().toISOString();
+    targetWbMeta.sheets_json = JSON.stringify(insp.sheets);
+    targetWbMeta.total_rows_inserted += writeRes.rows_added;
+    targetWbMeta.last_saved_at = new Date().toISOString();
 
     doc.rows_inserted = writeRes.rows_added + writeRes.rows_updated;
-    doc.destination_workbook = activeWb.workbook_name;
+    doc.destination_workbook = targetWbMeta.workbook_name;
     doc.destination_worksheet = worksheetName;
     doc.destination_path = filePath;
     doc.engine_used = writeRes.engine_used;
@@ -1762,7 +1914,7 @@ export function createAppServer(customDataDir?: string) {
       id: store.nextId('audit'),
       session_id: sessionId,
       document_id: doc.id,
-      workbook_name: activeWb.workbook_name,
+      workbook_name: targetWbMeta.workbook_name,
       file_path: filePath,
       worksheet_name: worksheetName,
       engine_used: 'local_backup_xlsx',
@@ -1779,11 +1931,18 @@ export function createAppServer(customDataDir?: string) {
     let onlineSyncResult: any = null;
     const onlineConn = store.state.onlineConnections[sessionId];
     if (onlineConn?.selected_item_id) {
+      const targetOnlineSheet = await resolveOnlineDocumentWorksheet({
+        sessionId,
+        onlineConn,
+        doc,
+        cfg,
+        requestedSheet: req.body?.worksheet_name ? String(req.body.worksheet_name) : null,
+      });
       onlineSyncResult = await graphClient.syncRowsToOnlineWorkbook({
         sessionId,
         sourceHeaders: headers,
         rows,
-        worksheetNameOverride: req.body?.worksheet_name || doc.destination_worksheet || onlineConn.selected_worksheet_name,
+        worksheetNameOverride: targetOnlineSheet,
         duplicateHandling: cfg.duplicate_handling,
         createMissingColumns: cfg.create_missing_columns,
       });
@@ -1897,23 +2056,86 @@ export function createAppServer(customDataDir?: string) {
       res.status(400).json({ detail: 'workbook_file is required.' });
       return;
     }
+    const cfg = store.getOrCreateSettings(sessionId);
     const docIds = req.body?.document_ids
       ? String(req.body.document_ids).split(',').map(Number).filter(Boolean)
       : req.body?.document_id
         ? [Number(req.body.document_id)]
         : getSessionDocuments(sessionId).map((d) => d.id);
-    const recs = store.state.records.filter((r) => r.session_id === sessionId && docIds.includes(r.document_id));
-    const { headers, rows } = recordsToWideRows(recs);
-    const { buffer, stats } = await updateWorkbookBuffer({
-      inputBuffer: req.file.buffer,
-      worksheetName: String(req.body?.worksheet_name || 'Extracted_Data'),
-      sourceHeaders: headers,
-      rows,
-      duplicateHandling: (req.body?.duplicate_handling as any) || 'update_existing',
-    });
+    const reqSheet = String(req.body?.worksheet_name || '').trim();
+    const isGenericReqSheet = !reqSheet || reqSheet === 'Extracted_Data' || reqSheet === 'Sheet1';
+    const browserWbName = req.file.originalname || 'Browser_Workbook.xlsx';
+
+    let workingBuffer = req.file.buffer;
+    const totalStats = {
+      rows_added: 0,
+      rows_updated: 0,
+      duplicates_skipped: 0,
+      worksheet_name: reqSheet || 'Extracted_Data',
+      worksheets_written: [] as string[],
+    };
+
+    if (cfg.separate_worksheet_per_doc && isGenericReqSheet && docIds.length > 0) {
+      for (const dId of docIds) {
+        const doc = store.state.documents.find((d) => d.id === dId && d.session_id === sessionId);
+        if (!doc) continue;
+        const recs = store.state.records.filter((r) => r.session_id === sessionId && r.document_id === dId);
+        const { headers, rows } = recordsToWideRows(recs);
+        const hasOwnTab =
+          doc.destination_worksheet &&
+          doc.destination_worksheet !== 'Extracted_Data' &&
+          doc.destination_worksheet !== 'Sheet1' &&
+          doc.destination_workbook === browserWbName;
+        const { buffer, stats } = await updateWorkbookBuffer({
+          inputBuffer: workingBuffer,
+          worksheetName: hasOwnTab ? doc.destination_worksheet : null,
+          sourceHeaders: headers,
+          rows,
+          duplicateHandling: (req.body?.duplicate_handling as any) || cfg.duplicate_handling || 'update_existing',
+          separateWorksheetPerDoc: true,
+          domain: doc.domain,
+          filename: doc.filename,
+          preferredName: null,
+        });
+        workingBuffer = buffer;
+        totalStats.rows_added += stats.rows_added;
+        totalStats.rows_updated += stats.rows_updated;
+        totalStats.duplicates_skipped += stats.duplicates_skipped;
+        totalStats.worksheet_name = stats.worksheet_name;
+        totalStats.worksheets_written.push(stats.worksheet_name);
+
+        if (!doc.destination_worksheet || doc.destination_worksheet === 'Extracted_Data' || doc.destination_worksheet === 'Sheet1') {
+          doc.destination_worksheet = stats.worksheet_name;
+        }
+        if (!doc.destination_workbook) {
+          doc.destination_workbook = browserWbName;
+        }
+        doc.sync_status = 'synchronized';
+        doc.rows_inserted = Math.max(doc.rows_inserted, stats.rows_added + stats.rows_updated);
+      }
+      store.saveNow();
+    } else {
+      const recs = store.state.records.filter((r) => r.session_id === sessionId && docIds.includes(r.document_id));
+      const { headers, rows } = recordsToWideRows(recs);
+      const { buffer, stats } = await updateWorkbookBuffer({
+        inputBuffer: workingBuffer,
+        worksheetName: reqSheet || 'Extracted_Data',
+        sourceHeaders: headers,
+        rows,
+        duplicateHandling: (req.body?.duplicate_handling as any) || cfg.duplicate_handling || 'update_existing',
+        separateWorksheetPerDoc: false,
+      });
+      workingBuffer = buffer;
+      totalStats.rows_added = stats.rows_added;
+      totalStats.rows_updated = stats.rows_updated;
+      totalStats.duplicates_skipped = stats.duplicates_skipped;
+      totalStats.worksheet_name = stats.worksheet_name;
+      totalStats.worksheets_written = [stats.worksheet_name];
+    }
+
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('X-ExcelFlow-Sync-Stats', JSON.stringify(stats));
-    res.send(buffer);
+    res.setHeader('X-ExcelFlow-Sync-Stats', JSON.stringify(totalStats));
+    res.send(workingBuffer);
   });
 
   app.get('/api/excel/pending', (req, res) => {
@@ -2345,15 +2567,15 @@ export function createAppServer(customDataDir?: string) {
       };
     }
 
-    // Fallback to most recent unexpired OAuth state if state was altered or server restarted
+    // Fallback only to an unexpired OAuth state created by the SAME session
     const recentEntries = Object.values(store.state.oauthStates)
-      .filter((e) => e && Date.now() - e.created_at <= 30 * 60 * 1000)
+      .filter((e) => e && e.session_id === fallbackSessionId && Date.now() - e.created_at <= 30 * 60 * 1000)
       .sort((a, b) => b.created_at - a.created_at);
     if (recentEntries.length > 0) {
       const latest = recentEntries[0];
       delete store.state.oauthStates[latest.state];
       return {
-        session_id: latest.session_id || fallbackSessionId,
+        session_id: latest.session_id,
         redirect_uri: latest.redirect_uri || getOAuthRedirectUri(req),
         code_verifier: latest.code_verifier,
         resolution_method: 'recent_state_fallback',
@@ -3114,9 +3336,14 @@ export function createAppServer(customDataDir?: string) {
     for (const dest of destinations) {
       if (dest === 'desktop') {
         const { wb } = await ensureDefaultWorkbook(sessionId);
-        const targetDesktopSheet = String(
-          req.body?.target_worksheet || doc.destination_worksheet || wb.default_worksheet || 'Extracted_Data'
-        );
+        const targetDesktopSheet = await resolveLocalDocumentWorksheet({
+          targetPath: wb.file_path,
+          workbookName: wb.workbook_name,
+          defaultWorksheet: wb.default_worksheet,
+          doc,
+          cfg,
+          requestedSheet: req.body?.target_worksheet ? String(req.body.target_worksheet) : null,
+        });
         const wRes = await writeRowsToWorkbook({
           filePath: wb.file_path,
           worksheetName: targetDesktopSheet,
@@ -3132,6 +3359,7 @@ export function createAppServer(customDataDir?: string) {
         if (!destinations.includes('online')) {
           doc.destination_workbook = wb.workbook_name;
           doc.destination_worksheet = wRes.worksheet_name;
+          doc.destination_path = wb.file_path;
           doc.sync_status = wRes.verified ? 'synchronized' : 'failed';
           doc.rows_inserted = wRes.rows_added + wRes.rows_updated;
         }
@@ -3160,6 +3388,7 @@ export function createAppServer(customDataDir?: string) {
 
         result.desktop = {
           status: entryData.status,
+          worksheet_name: wRes.worksheet_name,
           rows_synced: wRes.rows_added,
           rows_updated: wRes.rows_updated,
           duplicates_skipped: wRes.duplicates_skipped,
@@ -3167,11 +3396,20 @@ export function createAppServer(customDataDir?: string) {
           verification_details: wRes.verification_details,
         };
       } else if (dest === 'online') {
+        const targetOnlineSheet = onlineConn?.selected_item_id
+          ? await resolveOnlineDocumentWorksheet({
+              sessionId,
+              onlineConn,
+              doc,
+              cfg,
+              requestedSheet: req.body?.target_worksheet ? String(req.body.target_worksheet) : null,
+            })
+          : req.body?.target_worksheet || doc.destination_worksheet || null;
         const oRes = await graphClient.syncRowsToOnlineWorkbook({
           sessionId,
           sourceHeaders: headers,
           rows,
-          worksheetNameOverride: req.body?.target_worksheet || doc.destination_worksheet || null,
+          worksheetNameOverride: targetOnlineSheet,
           duplicateHandling: cfg.duplicate_handling,
           createMissingColumns: cfg.create_missing_columns,
         });

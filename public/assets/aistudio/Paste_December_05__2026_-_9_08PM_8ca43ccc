@@ -1,0 +1,1139 @@
+PROJECT: COMPLETE TRANSFORMATION OF MY EXISTING RAG DOCUMENT-TO-EXCEL AUTOMATION
+
+MISSION:
+Transform my existing project into a highly intelligent, real-time,
+production-ready AI DOCUMENT INTELLIGENCE AND PROFESSIONAL EXCEL
+AUTOMATION PLATFORM.
+
+IMPORTANT: WORK ON MY EXISTING PROJECT.
+
+Do not create another demo application.
+Do not replace working components unnecessarily.
+Do not give me recommendations instead of implementation.
+Do not just generate an architecture or technical report.
+Do not leave incomplete features.
+Do not use hardcoded demo data.
+Do not simulate AI extraction or Excel synchronisation.
+
+Actually inspect, implement, optimise, test, fix, deploy and push
+the completed project.
+
+Act as an entire world-class engineering team:
+
+- Principal Software Architect.
+- Senior Full-Stack Developer.
+- Senior AI/ML Engineer.
+- Advanced RAG Engineer.
+- Computer Vision Engineer.
+- OCR Specialist.
+- Railway Signal Intelligence Specialist.
+- Cost Estimation Document Analyst.
+- Professional Microsoft Excel Engineer.
+- Advanced Excel Spreadsheet Designer.
+- Backend Performance Engineer.
+- Database Architect.
+- UI/UX Engineer.
+- Security Engineer.
+- DevOps Engineer.
+- Senior QA and Automation Engineer.
+
+Your standard of implementation must exceed ordinary
+document extraction and spreadsheet automation software.
+
+========================================================
+1. COMPLETE EXISTING PROJECT AUDIT
+========================================================
+
+Inspect the entire existing codebase before changing anything.
+
+Understand:
+- Frontend.
+- Backend.
+- APIs.
+- RAG pipeline.
+- OCR pipeline.
+- Vision integration.
+- Dataset management.
+- Embedding generation.
+- Vector database.
+- Document storage.
+- Excel integration.
+- Microsoft OAuth.
+- Database.
+- Background workers.
+- Render deployment.
+- Vercel deployment.
+- GitHub repository.
+- Environment variables.
+- Dependencies.
+
+Find and fix:
+- Runtime errors.
+- Broken endpoints.
+- Authentication failures.
+- Permission errors.
+- Backend disconnections.
+- Slow processing.
+- Incorrect extraction.
+- Failed OCR.
+- Failed RAG retrieval.
+- Incorrect Excel mappings.
+- Broken workbook synchronisation.
+- Duplicate writes.
+- Memory leaks.
+- Deployment errors.
+- Security vulnerabilities.
+- Frontend issues.
+
+Understand the root causes and implement permanent fixes.
+
+Preserve all existing working features.
+
+========================================================
+2. ADVANCED REAL-TIME PROCESSING ARCHITECTURE
+========================================================
+
+EVERY FEATURE MUST WORK WITH ACTUAL REAL-TIME PROCESSING.
+
+When a user uploads a document, automatically execute:
+
+UPLOAD
+-> VALIDATION
+-> DOCUMENT CLASSIFICATION
+-> OCR
+-> IMAGE/VISION UNDERSTANDING
+-> TABLE RECONSTRUCTION
+-> RAG RETRIEVAL
+-> INFORMATION EXTRACTION
+-> DATA STRUCTURING
+-> VALIDATION
+-> EXCEL COLUMN MAPPING
+-> WORKSHEET CREATION
+-> EXCEL CELL WRITING
+-> PROFESSIONAL FORMATTING
+-> WORKBOOK SAVING
+-> READ-BACK VERIFICATION
+-> COMPLETION
+
+No manual triggering between stages.
+
+Implement:
+- Persistent background jobs.
+- Asynchronous processing.
+- Reliable worker queues.
+- WebSockets or Server-Sent Events.
+- Persistent job status.
+- Automatic retry mechanisms.
+- Idempotency.
+- Concurrent uploads.
+- Job recovery.
+- Efficient file handling.
+- Connection pooling.
+- Memory optimisation.
+
+Show genuine processing stages in the frontend.
+
+Never display fabricated progress percentages.
+
+If a worker restarts, unfinished jobs must be recoverable.
+
+The frontend must remain responsive during large PDF processing.
+
+Excel updates must happen automatically after validated extraction.
+
+========================================================
+3. ADVANCED DOCUMENT INTELLIGENCE AND RAG
+========================================================
+
+Upgrade the existing RAG engine to understand complex real-world
+documents rather than simply extracting paragraphs.
+
+Support:
+
+- Normal PDFs.
+- Scanned PDFs.
+- Multi-page PDFs.
+- Complex engineering PDFs.
+- Railway documents.
+- Banking documents.
+- Cost estimation documents.
+- Images.
+- Photographs.
+- Technical drawings.
+- Tables.
+- Diagrams.
+- Mixed text and visual documents.
+- Excel reference files.
+
+Implement:
+
+- OCR.
+- Document layout detection.
+- Table detection.
+- Table reconstruction.
+- Document-aware chunking.
+- Semantic retrieval.
+- Keyword retrieval.
+- Hybrid search.
+- Metadata filtering.
+- Context-aware retrieval.
+- Structured extraction.
+- Schema validation.
+- Confidence scoring.
+- Source traceability.
+
+Understand the relationships between information across pages.
+
+For example, if a table continues onto another page, reconstruct
+the complete logical table without duplicating headers or records.
+
+Maintain:
+- Original source values.
+- Page numbers.
+- Source locations.
+- Bounding boxes where available.
+- Extraction confidence.
+- Validation status.
+
+Do not invent missing information.
+
+========================================================
+4. INDEPENDENT AI AND OCR ARCHITECTURE
+========================================================
+
+I DO NOT WANT THE PROJECT TO DEPEND ON GEMINI API,
+GOOGLE AI STUDIO, GEMINI BILLING OR GOOGLE API QUOTAS.
+
+Build an independent AI processing architecture.
+
+Evaluate appropriate open-weight and self-hostable models.
+
+Consider:
+- Qwen vision-language models.
+- PaddleOCR.
+- Tesseract.
+- OpenCV.
+- PyMuPDF.
+- pdfplumber.
+- Camelot.
+- Sentence Transformers.
+- BGE embeddings.
+- FAISS or the existing compatible vector database.
+- Pydantic.
+- Appropriate local or hosted open-weight LLMs.
+
+Choose models according to actual hardware and infrastructure.
+
+Do not select oversized models that cannot run efficiently
+on the available hosting resources.
+
+Separate inference workers from the main backend if necessary.
+
+Use the most efficient architecture that can genuinely
+be deployed and maintained.
+
+Do not introduce paid external dependencies unnecessarily.
+
+========================================================
+5. ADVANCED OCR AND IMAGE UNDERSTANDING
+========================================================
+
+Build a powerful image-to-structured-data engine.
+
+Support:
+- JPG.
+- JPEG.
+- PNG.
+- TIFF.
+- Scanned PDFs.
+- Mobile photographs.
+- Screenshots.
+- Technical images.
+- Railway signal images.
+- Cost estimation images.
+- Images containing tables and diagrams.
+
+IMAGE PREPROCESSING:
+
+- Orientation correction.
+- Rotation correction.
+- Perspective correction.
+- Deskewing.
+- Noise reduction.
+- Contrast improvement.
+- Resolution enhancement where appropriate.
+- Document boundary detection.
+- Blurry region detection.
+
+OCR EXTRACTION:
+
+Extract:
+- Text.
+- Numbers.
+- Decimal values.
+- Codes.
+- IDs.
+- Dates.
+- Units.
+- Currency.
+- Labels.
+- Table content.
+- Annotations.
+
+LAYOUT UNDERSTANDING:
+
+Identify:
+- Titles.
+- Headers.
+- Subheaders.
+- Paragraphs.
+- Tables.
+- Rows.
+- Columns.
+- Merged cells.
+- Footnotes.
+- Diagrams.
+- Symbols.
+- Labels.
+- Relationships between visual elements.
+
+VISION UNDERSTANDING:
+
+OCR alone is insufficient.
+
+Combine OCR with vision-language understanding to recognise
+the meaning of diagrams, symbols, technical drawings and
+relationships between different elements.
+
+Preserve positional information so values are assigned
+to their correct rows and columns.
+
+Never simply dump OCR text into Excel.
+
+========================================================
+6. RAILWAY SIGNAL INTELLIGENCE ENGINE
+========================================================
+
+Build a specialised railway signal recognition system.
+
+It must understand actual uploaded railway photographs
+and technical signal diagrams.
+
+Support recognition of:
+- Red signals.
+- Green signals.
+- Yellow signals.
+- Double yellow signals.
+- Signal indicators.
+- Signal IDs.
+- Signal labels.
+- Signal positions.
+- Signal types.
+- Related technical annotations.
+
+When multiple signals appear in one photograph:
+
+- Detect individual signal objects.
+- Separate each signal.
+- Identify its visible aspect.
+- Extract its associated label.
+- Understand its position.
+- Associate the correct information.
+- Create separate structured records.
+
+Do not identify signals using colour alone.
+
+Use:
+- Visual configuration.
+- Lamp arrangement.
+- Signal labels.
+- Diagram context.
+- Reference datasets.
+- Domain-specific validation.
+
+Do not invent signal IDs or technical specifications.
+
+Mark uncertain observations for human verification.
+
+Create a railway-specific structured extraction schema.
+
+Suggested output:
+
+Signal ID
+Signal Type
+Visible Aspect
+Location
+Direction
+Label
+Description
+Confidence
+Source
+Remarks
+
+The final Excel output must contain actual extracted
+railway information, not image URLs or file paths.
+
+========================================================
+7. COST ESTIMATION DOCUMENT INTELLIGENCE
+========================================================
+
+Build a specialised cost estimation extraction engine.
+
+Understand complex cost PDFs, photographs and scanned tables.
+
+Extract:
+
+- Item number.
+- Item code.
+- Description.
+- Specification.
+- Quantity.
+- Unit.
+- Rate.
+- Amount.
+- Tax.
+- Subtotal.
+- Grand total.
+- Other relevant financial fields.
+
+Understand:
+- Multi-line descriptions.
+- Merged cells.
+- Multiple headers.
+- Irregular tables.
+- Repeated page headers.
+- Continuation tables.
+- Decimal values.
+- Currency symbols.
+- Different measurement units.
+
+Reconstruct the complete original logical table.
+
+Calculate quantity multiplied by rate where appropriate.
+
+Validate totals.
+
+If calculated values differ from source values,
+flag the discrepancy.
+
+Never silently change source values.
+
+Keep extracted and calculated values distinguishable.
+
+========================================================
+8. WORLD-CLASS EXCEL INTELLIGENCE ENGINE
+========================================================
+
+THIS IS A PRIMARY FEATURE.
+
+Build a dedicated Excel Skills Engine that behaves like
+a professional Excel engineer, spreadsheet designer,
+financial analyst and technical data specialist.
+
+It must not behave like a basic Excel exporter.
+
+It must understand how experienced human Excel professionals
+organise, validate, format and analyse business data.
+
+A. WORKBOOK INTELLIGENCE
+
+Implement:
+- Workbook creation.
+- Existing workbook inspection.
+- Worksheet inspection.
+- Worksheet creation.
+- Worksheet naming.
+- Excel table creation.
+- Existing table detection.
+- Workbook structure analysis.
+- Formula inspection.
+- Formatting inspection.
+- Template understanding.
+- Cross-sheet relationships.
+- Workbook preservation.
+
+B. ADVANCED DATA ORGANISATION
+
+Implement:
+- Automatic header detection.
+- Dynamic column mapping.
+- Row boundary detection.
+- Table reconstruction.
+- Merged-cell interpretation.
+- Multi-line cell reconstruction.
+- Category grouping.
+- Subcategory grouping.
+- Missing-value handling.
+- Duplicate detection.
+- Record separation.
+- Parent-child relationships.
+- Multiple table separation.
+- Dynamic schema generation.
+
+C. DATA TYPE INTELLIGENCE
+
+Correctly identify:
+- Text.
+- Integer.
+- Decimal.
+- Date.
+- Time.
+- Currency.
+- Percentage.
+- Quantity.
+- Measurement.
+- Units.
+- Identifiers.
+- Codes.
+- Serial numbers.
+- Boolean values.
+- Formula values.
+
+Preserve leading zeros in IDs and codes.
+
+Never incorrectly convert identifiers into numbers.
+
+D. ADVANCED EXCEL FORMULAS
+
+Support and intelligently use:
+
+SUM
+SUBTOTAL
+AVERAGE
+MIN
+MAX
+COUNT
+COUNTA
+IF
+IFS
+AND
+OR
+IFERROR
+ROUND
+ROUNDUP
+ROUNDDOWN
+SUMIF
+SUMIFS
+COUNTIF
+COUNTIFS
+VLOOKUP
+XLOOKUP
+INDEX
+MATCH
+CONCAT
+TEXT
+DATE calculations
+Percentage calculations
+Tax calculations
+Quantity × Rate
+Running totals
+Cross-sheet references
+
+Use formulas only when justified.
+
+Never replace original source data with invented calculations.
+
+E. PROFESSIONAL EXCEL DESIGN
+
+Automatically apply:
+
+- Professional title rows.
+- Consistent typography.
+- Appropriate font hierarchy.
+- Header styling.
+- Borders.
+- Alignment.
+- Text wrapping.
+- Column width optimisation.
+- Row height optimisation.
+- Number formatting.
+- Date formatting.
+- Currency formatting.
+- Percentage formatting.
+- Decimal precision.
+- Conditional formatting.
+- Alternating row formatting.
+- Structured Excel tables.
+- Filters.
+- Frozen panes.
+- Print layouts.
+- Page orientation.
+- Repeating print headers.
+
+Create spreadsheets that look professionally prepared
+by an experienced human Excel designer.
+
+Avoid unnecessary decoration and excessive colours.
+
+F. ADVANCED DATA VALIDATION
+
+Implement:
+- Duplicate detection.
+- Missing-value detection.
+- Invalid date detection.
+- Numeric validation.
+- Unit consistency.
+- Formula validation.
+- Cross-column validation.
+- Cross-sheet validation.
+- Quantity and rate reconciliation.
+- Subtotal verification.
+- Grand total verification.
+- Source-to-Excel comparison.
+
+Never silently modify source values.
+
+G. ADVANCED ANALYTICS
+
+Support:
+- Pivot-ready datasets.
+- Summary tables.
+- Cost summaries.
+- Quantity summaries.
+- Category grouping.
+- Variance analysis.
+- Cross-document comparison.
+- Formula-based reports.
+- Dashboard-ready tables.
+
+Generate charts and dashboards only when useful.
+
+========================================================
+9. EXCEL SKILLS LIBRARY AND IMPROVEMENT
+========================================================
+
+Create a reusable Excel Skills Library.
+
+Allow uploading reference Excel workbooks.
+
+Analyse:
+- Workbook structures.
+- Sheet organisation.
+- Formatting.
+- Formulas.
+- Column conventions.
+- Table structures.
+- Validation methods.
+- Reporting patterns.
+
+Extract reusable formatting and organisational rules.
+
+Never copy previous business records into new documents.
+
+Build independent reusable skills for:
+
+1. PDF-to-Excel.
+2. Image-to-Excel.
+3. OCR-to-Excel.
+4. Table reconstruction.
+5. Railway signal extraction.
+6. Cost estimation extraction.
+7. Technical document extraction.
+8. Workbook formatting.
+9. Formula generation.
+10. Data validation.
+11. Data cleaning.
+12. Workbook comparison.
+13. Multi-sheet management.
+14. Template understanding.
+15. Financial spreadsheet design.
+16. Engineering spreadsheet design.
+
+Automatically select the appropriate skills for each upload.
+
+Implement controlled feedback learning.
+
+When the user corrects an extraction or mapping,
+store approved reusable rules.
+
+Do not blindly learn from unverified AI predictions.
+
+Evaluate skill quality using human-verified test cases.
+
+========================================================
+10. INTELLIGENT DYNAMIC EXCEL MAPPING
+========================================================
+
+Do not use one fixed Excel template for every document.
+
+Understand the actual document and create suitable columns.
+
+Example cost table:
+
+Item No. | Item Code | Description | Unit |
+Quantity | Rate | Amount
+
+Example railway table:
+
+Signal ID | Signal Type | Aspect | Location |
+Direction | Confidence | Remarks
+
+Example banking document:
+
+Date | Transaction ID | Description |
+Debit | Credit | Balance
+
+These are examples, not fixed schemas.
+
+The engine must dynamically decide:
+- Required columns.
+- Column names.
+- Column ordering.
+- Data types.
+- Formulas.
+- Number formats.
+- Table boundaries.
+- Formatting conventions.
+
+Use the reference dataset and document context.
+
+Never create irrelevant columns just to fill a template.
+
+========================================================
+11. MICROSOFT EXCEL REAL-TIME SYNCHRONISATION
+========================================================
+
+Inspect and fix the existing Microsoft Excel integration.
+
+Implement actual Microsoft Graph workbook operations.
+
+Requirements:
+
+- Secure Microsoft OAuth.
+- Connect the real workbook.
+- Identify the selected workbook.
+- Read workbook information.
+- List existing worksheets.
+- Create worksheets.
+- Create structured tables.
+- Write actual values into cells.
+- Apply formatting.
+- Save changes.
+- Read back cell values.
+- Verify successful synchronisation.
+
+EVERY SUCCESSFUL UPLOAD MUST CREATE ONE NEW WORKSHEET
+IN THE SAME CONNECTED WORKBOOK.
+
+Example:
+
+Upload 1 -> Railway_Signals_001
+Upload 2 -> Cost_Estimation_001
+Upload 3 -> Railway_Signals_002
+Upload 4 -> Technical_Document_001
+
+Use unique valid names.
+
+Never overwrite previous sheets.
+
+Never duplicate a sheet when retrying the same job.
+
+Never write:
+- File paths instead of values.
+- Image URLs instead of extracted information.
+- JSON blobs instead of structured rows.
+- Storage addresses instead of document content.
+
+Write the actual extracted information into Excel cells.
+
+Support:
+1. Connected Microsoft cloud workbook synchronisation.
+2. Downloadable XLSX export.
+3. Local workbook integration where an appropriate local agent exists.
+
+Do not falsely claim that downloading a workbook
+means that it is synchronised.
+
+Request only necessary Microsoft permissions.
+
+========================================================
+12. COMPLETE DATASET MANAGEMENT
+========================================================
+
+Implement real dataset upload and indexing.
+
+Support:
+- Railway datasets.
+- Signal reference images.
+- Technical PDFs.
+- Cost estimation references.
+- Excel reference workbooks.
+- Engineering documents.
+- OCR reference documents.
+
+Pipeline:
+
+UPLOAD
+-> VALIDATION
+-> EXTRACTION
+-> OCR
+-> VISION ANALYSIS
+-> CHUNKING
+-> METADATA
+-> EMBEDDINGS
+-> VECTOR INDEXING
+-> VERIFICATION
+-> READY
+
+Implement:
+- Persistent storage.
+- Dataset versioning.
+- Duplicate detection.
+- Incremental indexing.
+- Reindexing.
+- Dataset deletion.
+- Search.
+- Metadata filtering.
+- Indexing progress.
+- Error handling.
+- Retrieval verification.
+
+RAG must use the actual uploaded and indexed datasets.
+
+========================================================
+13. BACKEND PERFORMANCE OPTIMISATION
+========================================================
+
+The existing backend sometimes disconnects.
+
+Fix the root causes.
+
+Implement:
+- Asynchronous processing.
+- Persistent task queues.
+- Separate inference workers.
+- Connection pooling.
+- Efficient OCR.
+- Parallel page processing where safe.
+- Batch embedding generation.
+- Caching.
+- Incremental processing.
+- Memory optimisation.
+- File streaming.
+- Retry mechanisms.
+- Job recovery.
+- Concurrency control.
+- Health monitoring.
+- Structured logging.
+
+Avoid loading unnecessarily large files into memory.
+
+Avoid repeating OCR and embeddings for unchanged documents.
+
+Measure actual processing time.
+
+Optimise speed without sacrificing extraction accuracy.
+
+========================================================
+14. PREMIUM PROFESSIONAL UI/UX
+========================================================
+
+Redesign the existing frontend like a world-class UI/UX engineer.
+
+Create a polished enterprise SaaS experience.
+
+Use:
+- Clean professional layouts.
+- Sophisticated frosted-glass elements.
+- Excellent typography.
+- Consistent spacing.
+- Subtle animations.
+- Clear visual hierarchy.
+- Responsive components.
+- Professional tables.
+- Useful status indicators.
+
+Avoid:
+- Excessive glowing effects.
+- Unnecessary gradients.
+- Clutter.
+- Oversized cards.
+- Random animations.
+- Confusing navigation.
+
+Dashboard must show:
+- Backend status.
+- AI inference status.
+- Dataset status.
+- Workbook connection.
+- Recent uploads.
+- Active jobs.
+- Completed jobs.
+- Failed jobs.
+- Worksheet creation.
+- Synchronisation status.
+- Processing time.
+
+Every button must work.
+
+========================================================
+15. REAL-TIME FRONTEND COMMUNICATION
+========================================================
+
+Connect frontend and backend using reliable real-time events.
+
+Display genuine events:
+
+- Upload received.
+- Validation completed.
+- OCR started.
+- OCR completed.
+- Vision processing.
+- RAG retrieval.
+- Information extraction.
+- Table reconstruction.
+- Column mapping.
+- Data validation.
+- Worksheet creation.
+- Excel writing.
+- Formatting.
+- Workbook saving.
+- Read-back verification.
+- Completed.
+- Failed.
+
+Progress must be generated from actual backend job states.
+
+Do not use artificial timers.
+
+========================================================
+16. COMPLETE AUTOMATED TESTING
+========================================================
+
+Act as a world-class QA engineer.
+
+Create real test fixtures and run the complete workflow.
+
+Test:
+
+1. Normal PDF.
+2. Complex multi-page PDF.
+3. Scanned PDF.
+4. PDF containing multiple tables.
+5. Railway signal photograph.
+6. Photograph containing multiple signals.
+7. Railway technical diagram.
+8. Cost estimation PDF.
+9. Cost estimation image.
+10. Uploaded Excel reference workbook.
+11. Multiple consecutive uploads.
+12. Concurrent uploads.
+13. Failed processing retry.
+14. Microsoft authentication.
+15. Workbook synchronisation.
+16. Worksheet creation.
+17. Actual cell writing.
+18. Read-back verification.
+19. Backend restart recovery.
+20. Production deployment.
+
+For each test record:
+
+- Input.
+- Expected output.
+- Actual output.
+- Extraction accuracy.
+- Processing time.
+- OCR status.
+- RAG status.
+- Excel status.
+- Worksheet status.
+- Verification status.
+- Errors.
+
+Compare extracted information against human-verified ground truth.
+
+Do not fabricate accuracy percentages.
+
+Do not mark an untested feature as successful.
+
+========================================================
+17. PRODUCTION DEPLOYMENT
+========================================================
+
+Use the existing architecture wherever practical.
+
+Frontend:
+Vercel.
+
+Backend:
+Render.
+
+Use independent AI inference and worker services
+where the available hosting resources require them.
+
+Verify:
+
+- Production environment variables.
+- API URLs.
+- CORS.
+- OAuth callbacks.
+- File storage.
+- Database.
+- Vector database.
+- Background workers.
+- Queue connections.
+- Health endpoints.
+- AI inference connectivity.
+- Microsoft Graph integration.
+- Frontend/backend communication.
+
+Test the actual deployed application.
+
+Do not assume localhost success means production success.
+
+========================================================
+18. FINAL CODE REVIEW AND GITHUB PUSH
+========================================================
+
+Perform a complete final engineering review.
+
+Review every changed component.
+
+Fix:
+- Bugs.
+- Type errors.
+- Build failures.
+- Runtime exceptions.
+- Security problems.
+- Broken APIs.
+- Incorrect configurations.
+- Failed tests.
+- Deployment problems.
+
+Run:
+- Frontend tests.
+- Backend tests.
+- Integration tests.
+- Production build.
+- API tests.
+- OCR tests.
+- Excel tests.
+
+Inspect Git status.
+
+Preserve unrelated user changes.
+
+Never commit secrets or credentials.
+
+Commit and push the completed implementation
+to my existing GitHub repository and correct branch.
+
+Verify that the deployment uses the latest changes.
+
+========================================================
+19. FINAL ACCEPTANCE REQUIREMENTS
+========================================================
+
+The project is complete only when:
+
+[ ] Existing application works.
+[ ] Complex PDFs process correctly.
+[ ] Scanned PDFs process correctly.
+[ ] OCR extracts actual information.
+[ ] Images are visually understood.
+[ ] Tables are reconstructed correctly.
+[ ] Multi-page tables work.
+[ ] Railway signals are recognised.
+[ ] Multiple signals become separate records.
+[ ] Cost estimation extraction works.
+[ ] Reference datasets are indexed.
+[ ] RAG retrieval works.
+[ ] Excel skills execute automatically.
+[ ] Dynamic column mapping works.
+[ ] Professional Excel formatting works.
+[ ] Appropriate formulas work.
+[ ] Data validation works.
+[ ] Microsoft OAuth works.
+[ ] Actual workbook synchronisation works.
+[ ] Every successful upload creates a new worksheet.
+[ ] Actual extracted values appear in cells.
+[ ] Excel read-back verification works.
+[ ] Real-time frontend updates work.
+[ ] Concurrent uploads work.
+[ ] Backend recovery works.
+[ ] Production deployment works.
+[ ] GitHub changes are pushed.
+
+========================================================
+20. FINAL DELIVERY
+========================================================
+
+After completing implementation, provide:
+
+1. Project audit.
+2. Errors discovered and fixed.
+3. AI architecture implemented.
+4. OCR improvements.
+5. RAG improvements.
+6. Railway signal capabilities.
+7. Cost estimation capabilities.
+8. Excel Skills Engine capabilities.
+9. Dataset management status.
+10. Microsoft Excel integration status.
+11. Real-time processing test results.
+12. Excel worksheet verification results.
+13. Backend performance measurements.
+14. Frontend improvements.
+15. Security improvements.
+16. GitHub commit.
+17. Vercel production URL.
+18. Render backend URL.
+19. Remaining blockers, if any.
+
+Do not claim success without evidence.
+
+If an external account permission, credential or infrastructure
+limitation prevents a feature from working, identify the exact
+blocker rather than pretending it is complete.
+
+========================================================
+ULTIMATE OBJECTIVE
+========================================================
+
+I WANT A SYSTEM THAT WORKS LIKE A COMBINATION OF:
+
+THE WORLD'S BEST DOCUMENT ANALYST
++
+THE WORLD'S BEST OCR ENGINEER
++
+THE WORLD'S BEST RAILWAY SIGNAL IMAGE ANALYST
++
+THE WORLD'S BEST COST ESTIMATION ANALYST
++
+THE WORLD'S BEST MICROSOFT EXCEL ENGINEER
++
+THE WORLD'S BEST SPREADSHEET DESIGNER
++
+THE WORLD'S BEST SOFTWARE ENGINEERING TEAM.
+
+A USER SHOULD ONLY NEED TO UPLOAD A DOCUMENT OR IMAGE.
+
+THE APPLICATION MUST AUTOMATICALLY:
+
+UNDERSTAND IT.
+READ IT.
+ANALYSE IT.
+EXTRACT ITS INFORMATION.
+RECONSTRUCT ITS TABLES.
+UNDERSTAND ITS DIAGRAMS.
+RETRIEVE RELEVANT DATASETS.
+VALIDATE ITS VALUES.
+CHOOSE THE CORRECT EXCEL STRUCTURE.
+CREATE A NEW WORKSHEET.
+WRITE ACTUAL DATA INTO EXCEL.
+DESIGN A PROFESSIONAL SPREADSHEET.
+SAVE THE WORKBOOK.
+VERIFY THE RESULTS.
+
+EVERYTHING MUST WORK THROUGH THE ACTUAL DEPLOYED
+APPLICATION IN REAL TIME.
+
+NO DEMO.
+NO FAKE DATA.
+NO PLACEHOLDERS.
+NO MANUAL EXCEL COPYING.
+NO FAKE SYNCHRONISATION.
+NO UNFINISHED IMPLEMENTATIONS.
+
+ACTUALLY BUILD IT, TEST IT, FIX IT, DEPLOY IT AND PUSH IT.

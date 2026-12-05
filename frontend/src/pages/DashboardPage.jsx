@@ -19,6 +19,7 @@ import {
   getDashboardSummary,
   autoConnectExcel,
   downloadActiveExcel,
+  getWebSocketGlobalUrl,
   formatApiError,
 } from '../services/api';
 import VisualQueueDisplay from '../components/VisualQueueDisplay';
@@ -61,7 +62,43 @@ export default function DashboardPage() {
   useEffect(() => {
     loadDashboard();
     const timer = setInterval(loadDashboard, 20000);
-    return () => clearInterval(timer);
+    let ws = null;
+    let closed = false;
+    let debounceTimer = null;
+    try {
+      ws = new WebSocket(getWebSocketGlobalUrl());
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (
+            msg?.type === 'job_completed' ||
+            msg?.type === 'job_failed' ||
+            msg?.type === 'excel_sync' ||
+            msg?.type === 'job_stage'
+          ) {
+            setQueueRefreshKey((k) => k + 1);
+            if (msg.type !== 'job_stage') {
+              clearTimeout(debounceTimer);
+              debounceTimer = setTimeout(() => {
+                if (!closed) loadDashboard();
+              }, 350);
+            }
+          }
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+    } catch {
+      // Fallback polling remains active
+    }
+    return () => {
+      closed = true;
+      clearInterval(timer);
+      clearTimeout(debounceTimer);
+      try {
+        ws?.close();
+      } catch {}
+    };
   }, []);
 
   const backendHealthy = data?.backend_health?.status === 'healthy';

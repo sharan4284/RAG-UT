@@ -34,6 +34,8 @@ export interface ImageQualityReport {
   brightness_mean: number;
   contrast_spread: number;
   sharpness_score: number;
+  skew_angle_deg?: number;
+  orientation_deg?: number;
   warnings: string[];
   preprocessing_ms: number;
 }
@@ -153,22 +155,91 @@ export async function terminateOcrWorker(): Promise<void> {
 }
 
 /**
- * Step 1: Image Preprocessing (auto-orientation, quality & blur diagnostics,
+ * Estimates slight page skew angle (in degrees, within [-7, +7]) via horizontal
+ * dark-pixel projection profile variance on a downsampled grayscale image.
+ */
+function estimateSkewAngleDeg(
+  graySample: Buffer,
+  width: number,
+  height: number,
+  brightnessMean: number
+): number {
+  const threshold = Math.max(40, Math.min(200, brightnessMean * 0.78));
+  const darkCoords: Array<{ x: number; y: number }> = [];
+  const cx = width / 2;
+  const cy = height / 2;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (graySample[y * width + x] < threshold) {
+        darkCoords.push({ x: x - cx, y: y - cy });
+      }
+    }
+  }
+  if (darkCoords.length < 30 || darkCoords.length > width * height * 0.65) {
+    return 0;
+  }
+
+  const candidateAngles = [-6, -4.5, -3, -2, -1.5, -1, 0, 1, 1.5, 2, 3, 4.5, 6];
+  const binsLen = height * 3;
+  const shift = Math.floor(binsLen / 2);
+  let zeroScore = 0;
+  let bestAngle = 0;
+  let bestScore = -1;
+
+  for (const deg of candidateAngles) {
+    const rad = (deg * Math.PI) / 180;
+    const sinA = Math.sin(rad);
+    const cosA = Math.cos(rad);
+    const bins = new Int32Array(binsLen);
+    for (let i = 0; i < darkCoords.length; i++) {
+      const p = darkCoords[i];
+      const yRot = Math.round(p.x * sinA + p.y * cosA) + shift;
+      if (yRot >= 0 && yRot < binsLen) {
+        bins[yRot] += 1;
+      }
+    }
+    let energy = 0;
+    for (let b = 0; b < binsLen; b++) {
+      const c = bins[b];
+      if (c > 0) energy += c * c;
+    }
+    if (deg === 0) zeroScore = energy;
+    if (energy > bestScore) {
+      bestScore = energy;
+      bestAngle = deg;
+    }
+  }
+
+  // Require meaningful improvement (>= 8%) over 0 deg so straight text is never falsely rotated
+  if (bestAngle !== 0 && zeroScore > 0 && bestScore < zeroScore * 1.08) {
+    return 0;
+  }
+  return bestAngle;
+}
+
+/**
+ * Step 1: Image Preprocessing (auto-orientation, deskew, quality & blur diagnostics,
  * contrast normalization, denoising, sharpening, and adaptive upscaling).
  * Never mutates the preserved original file on disk.
  */
-export async function preprocessImageForOcr(input: string | Buffer): Promise<PreprocessedImageResult> {
+export async function preprocessImageForOcr(
+  input: string | Buffer,
+  forcedOrientationDeg = 0
+): Promise<PreprocessedImageResult> {
   const t0 = performance.now();
-  const baseSharp = sharp(input).rotate();
-  const meta = await baseSharp.metadata();
+  let basePipe = sharp(input).rotate();
+  if (forcedOrientationDeg && forcedOrientationDeg % 360 !== 0) {
+    basePipe = basePipe.rotate(forcedOrientationDeg, { background: '#FFFFFF' });
+  }
+  const orientedBuffer = await basePipe.png().toBuffer();
+  const meta = await sharp(orientedBuffer).metadata();
   const origW = Math.max(1, meta.width || 640);
   const origH = Math.max(1, meta.height || 480);
 
-  // Measure luminance mean, contrast spread, and edge gradient sharpness
-  const sampleW = Math.min(320, origW);
+  // Measure luminance mean, contrast spread, edge gradient sharpness, and skew
+  const sampleW = Math.min(280, origW);
   const sampleH = Math.max(16, Math.round((origH / origW) * sampleW));
-  const { data: graySample } = await sharp(input)
-    .rotate()
+  const { data: graySample } = await sharp(orientedBuffer)
     .resize(sampleW, sampleH, { fit: 'fill' })
     .grayscale()
     .raw()
@@ -199,6 +270,7 @@ export async function preprocessImageForOcr(input: string | Buffer): Promise<Pre
   const sharpnessScore = Number((gradEnergy / Math.max(1, gradCount)).toFixed(2));
   const isLowRes = origW < 500 || origH < 320;
   const isBlurry = sharpnessScore < 4.5 && contrastSpread > 25;
+  const skewAngleDeg = estimateSkewAngleDeg(graySample, sampleW, sampleH, brightnessMean);
 
   const warnings: string[] = [];
   if (isLowRes) {
@@ -209,6 +281,12 @@ export async function preprocessImageForOcr(input: string | Buffer): Promise<Pre
   }
   if (contrastSpread < 45 && contrastSpread > 0) {
     warnings.push(`Low contrast detected (range ${contrastSpread}); histogram normalization applied.`);
+  }
+  if (skewAngleDeg !== 0) {
+    warnings.push(`Document skew detected (~${skewAngleDeg > 0 ? '+' : ''}${skewAngleDeg} deg); deskew applied.`);
+  }
+  if (forcedOrientationDeg) {
+    warnings.push(`Visual orientation corrected by ${forcedOrientationDeg} deg for legible OCR.`);
   }
 
   // Adaptive scale for reliable Tesseract glyph recognition (target min width ~1400px for small docs/crops)
@@ -221,23 +299,28 @@ export async function preprocessImageForOcr(input: string | Buffer): Promise<Pre
   const procW = Math.round(origW * scaleFactor);
   const procH = Math.round(origH * scaleFactor);
 
-  // Enhance contrast, lightly denoise, grayscale, sharpen, and flatten onto white background
-  let pipeline = sharp(input)
-    .rotate()
+  // Enhance contrast, deskew if tilted, lightly denoise after upscaling, grayscale, sharpen
+  let pipeline = sharp(orientedBuffer)
     .flatten({ background: '#FFFFFF' })
     .grayscale()
     .normalize();
 
+  if (skewAngleDeg !== 0) {
+    pipeline = pipeline.rotate(skewAngleDeg, { background: '#FFFFFF' });
+  }
   if (scaleFactor > 1.05) {
     pipeline = pipeline.resize(procW, procH, { kernel: 'lanczos3' });
   }
   if (brightnessMean < 110) {
     pipeline = pipeline.gamma(1.35);
   }
-  const ocrBuffer = await pipeline
-    .sharpen({ sigma: 1.1, m1: 0.8, m2: 1.5 })
-    .png()
-    .toBuffer();
+  if (scaleFactor >= 1.4 && (isBlurry || contrastSpread < 110)) {
+    pipeline = pipeline.median(3);
+  }
+  if (isBlurry || isLowRes || contrastSpread < 90) {
+    pipeline = pipeline.sharpen({ sigma: 1.0, m1: 0.7, m2: 1.3 });
+  }
+  const ocrBuffer = await pipeline.png().toBuffer();
 
   return {
     ocrBuffer,
@@ -252,25 +335,20 @@ export async function preprocessImageForOcr(input: string | Buffer): Promise<Pre
       brightness_mean: brightnessMean,
       contrast_spread: contrastSpread,
       sharpness_score: sharpnessScore,
+      skew_angle_deg: skewAngleDeg,
+      orientation_deg: forcedOrientationDeg,
       warnings,
       preprocessing_ms: Number((performance.now() - t0).toFixed(2)),
     },
   };
 }
 
-/**
- * Step 3: Local Offline OCR Extraction with Bounding Boxes (tesseract.js + @tesseract.js-data/eng)
- */
-export async function runLocalOcrOnImage(input: string | Buffer): Promise<OcrExtractionResult> {
-  const prep = await preprocessImageForOcr(input);
-  const t0 = performance.now();
+function buildOcrExtractionFromRec(
+  rec: any,
+  prep: PreprocessedImageResult,
+  t0: number
+): OcrExtractionResult {
   const invScale = 1 / Math.max(0.1, prep.quality.scale_factor);
-
-  const rec = await withOcrLock(async () => {
-    const worker = await getOcrWorker();
-    return worker.recognize(prep.ocrBuffer, {}, { blocks: true, text: true, tsv: false });
-  });
-
   const words: OcrWordItem[] = [];
   const lines: OcrLineItem[] = [];
   const blocks = rec?.data?.blocks || [];
@@ -330,6 +408,60 @@ export async function runLocalOcrOnImage(input: string | Buffer): Promise<OcrExt
     ocr_ms: Number((performance.now() - t0).toFixed(2)),
     provider: 'tesseract_js_local_eng',
   };
+}
+
+function scoreOcrReadability(res: OcrExtractionResult): number {
+  const realWords = res.words.filter(
+    (w) => /[a-zA-Z0-9]{2,}/.test(w.text) && !/[^\x20-\x7E]/.test(w.text) && w.confidence >= 0.35
+  );
+  const junkWords = res.words.filter((w) => /[^\x20-\x7E]/.test(w.text));
+  return Math.max(0, realWords.length * (0.6 + res.confidence) + res.confidence * 2 - junkWords.length * 1.5);
+}
+
+/**
+ * Step 3: Local Offline OCR Extraction with Bounding Boxes (tesseract.js + @tesseract.js-data/eng)
+ * Automatically checks 90°/180°/270° visual orientation if initial 0° pass yields low readability.
+ */
+export async function runLocalOcrOnImage(input: string | Buffer): Promise<OcrExtractionResult> {
+  const tStart = performance.now();
+  const prep0 = await preprocessImageForOcr(input, 0);
+  const rec0 = await withOcrLock(async () => {
+    const worker = await getOcrWorker();
+    return worker.recognize(prep0.ocrBuffer, {}, { blocks: true, text: true, tsv: false });
+  });
+  let bestResult = buildOcrExtractionFromRec(rec0, prep0, tStart);
+  let bestScore = scoreOcrReadability(bestResult);
+
+  const meaningfulWords0 = bestResult.words.filter(
+    (w) => /[a-zA-Z0-9]{2,}/.test(w.text) && !/[^\x20-\x7E]/.test(w.text)
+  ).length;
+  const needsOrientationProbe =
+    bestResult.words.length === 0 ||
+    meaningfulWords0 === 0 ||
+    (meaningfulWords0 < 4 && bestResult.confidence < 0.72) ||
+    (bestResult.confidence < 0.58 && meaningfulWords0 < 12);
+
+  if (needsOrientationProbe) {
+    for (const deg of [90, 270, 180]) {
+      const prepRot = await preprocessImageForOcr(input, deg);
+      const recRot = await withOcrLock(async () => {
+        const worker = await getOcrWorker();
+        return worker.recognize(prepRot.ocrBuffer, {}, { blocks: true, text: true, tsv: false });
+      });
+      const cand = buildOcrExtractionFromRec(recRot, prepRot, tStart);
+      const candScore = scoreOcrReadability(cand);
+      if (candScore > bestScore * 1.35 && cand.words.length >= 2) {
+        bestResult = cand;
+        bestScore = candScore;
+        if (cand.confidence >= 0.78 && cand.words.length >= 5) {
+          break;
+        }
+      }
+    }
+  }
+
+  bestResult.ocr_ms = Number((performance.now() - tStart).toFixed(2));
+  return bestResult;
 }
 
 const TABLE_HEADER_KEYWORDS =
@@ -441,16 +573,43 @@ export function reconstructLayoutAndTablesFromOcr(params: {
     row.rawText = row.cells.map((c) => c.text).join('  ');
   }
 
-  // Signal / technical labels detection
+  // Signal / technical labels detection (handles single tokens like SIG-101, OCR I/1/l variants, or two-token pairs like SIG 204)
   const signalLabels: Array<{ label: string; bbox: OcrBBox; confidence: number }> = [];
+  const normalizeSignalToken = (tok: string): string =>
+    tok.replace(/^S[I1l|]{1,2}G(?=[-_]?\d)/i, 'SIG');
+  const SINGLE_SIG_RX = /^(?:SIG|SIGMA|S|H|D|SH|ADV|STR|TC|AXC|PT|RLY)[-_]?\d{1,4}[A-Z]?$/i;
+  const PREFIX_SIG_RX = /^(?:SIG|S|H|D|SH|ADV|STR|TC|AXC|PT|RLY)[-_]?$/i;
   for (const row of visualRows) {
-    for (const w of row.words) {
-      if (/^(?:SIG|S|H|D|SH|ADV|STR|TC|AXC|PT|RLY)[-_]?\d{1,4}[A-Z]?$/i.test(w.text)) {
+    for (let wi = 0; wi < row.words.length; wi++) {
+      const w = row.words[wi];
+      const rawClean = w.text.replace(/^[(["']+|[,.;:)\]"']+$/g, '').trim();
+      const cleanW = normalizeSignalToken(rawClean);
+      if (SINGLE_SIG_RX.test(cleanW)) {
         signalLabels.push({
-          label: w.text.toUpperCase(),
+          label: cleanW.replace(/\s+/g, '-').toUpperCase(),
           bbox: w.bbox,
           confidence: w.confidence,
         });
+        continue;
+      }
+      if (PREFIX_SIG_RX.test(cleanW) && wi + 1 < row.words.length) {
+        const nextW = row.words[wi + 1];
+        const cleanNext = nextW.text.replace(/^[(["']+|[,.;:)\]"']+$/g, '').trim();
+        const horizGap = nextW.bbox.x0 - w.bbox.x1;
+        if (/^\d{1,4}[A-Z]?$/i.test(cleanNext) && horizGap <= medianCharW * 2.5) {
+          const prefix = cleanW.replace(/[-_]+$/, '');
+          signalLabels.push({
+            label: `${prefix}-${cleanNext}`.toUpperCase(),
+            bbox: {
+              x0: Math.min(w.bbox.x0, nextW.bbox.x0),
+              y0: Math.min(w.bbox.y0, nextW.bbox.y0),
+              x1: Math.max(w.bbox.x1, nextW.bbox.x1),
+              y1: Math.max(w.bbox.y1, nextW.bbox.y1),
+            },
+            confidence: Math.min(w.confidence, nextW.confidence),
+          });
+          wi += 1;
+        }
       }
     }
   }

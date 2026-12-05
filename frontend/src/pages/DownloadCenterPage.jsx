@@ -74,12 +74,15 @@ export default function DownloadCenterPage() {
       const docIds = selectedDocs.length > 0 ? selectedDocs : completedDocs.map((d) => d.id);
       const { blob, stats } = await updateAuthorizedWorkbookBytes(fileObj, {
         documentIds: docIds,
-        worksheetName: dash?.worksheet_name || 'Extracted_Data',
+        worksheetName: null,
       });
       await writeBlobToAuthorizedHandle(savedHandle, blob);
+      const sheetsMsg = stats?.worksheets_written?.length
+        ? ` [${stats.worksheets_written.join(', ')}]`
+        : '';
       setBanner({
         type: 'success',
-        text: `Saved directly into "${savedHandle.name}" (${stats?.rows_added ?? 0} rows added, ${stats?.rows_updated ?? 0} updated).`,
+        text: `Saved directly into "${savedHandle.name}"${sheetsMsg} (${stats?.rows_added ?? 0} rows added, ${stats?.rows_updated ?? 0} updated).`,
       });
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });

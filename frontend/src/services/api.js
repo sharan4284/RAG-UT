@@ -358,10 +358,13 @@ export const downloadActiveCsv = async (filePath = null, worksheetName = null, f
   triggerBlobDownload(resp.data, filename, resp.headers?.['content-disposition'], 'text/csv; charset=utf-8');
 };
 
-export const downloadDocumentExcel = async (docId, sourceFilename = 'Extracted_Data', recordIds = null) => {
+export const downloadDocumentExcel = async (docId, sourceFilename = 'Extracted_Data', recordIds = null, includeSummary = false) => {
   const stem = String(sourceFilename || 'Extracted_Data').replace(/\.[^.]+$/, '');
+  const params = {};
+  if (recordIds?.length) params.record_ids = recordIds.join(',');
+  if (includeSummary) params.include_summary = 'true';
   const resp = await api.get(`/documents/${docId}/export-excel`, {
-    params: recordIds?.length ? { record_ids: recordIds.join(',') } : {},
+    params,
     responseType: 'blob',
   });
   triggerBlobDownload(resp.data, `${stem}_extracted.xlsx`, resp.headers?.['content-disposition']);

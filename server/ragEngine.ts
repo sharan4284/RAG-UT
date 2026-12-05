@@ -93,18 +93,29 @@ export function classifyDocumentDomain(
   ) {
     return 'railway_signalling';
   }
-  if (
-    /\b(cost sheet|boq|bill of quantities|quotation|estimate|unit price|unit rate|grand total|item no|qty|subtotal)\b/.test(hay)
-  ) {
-    return 'cost_sheet';
-  }
   if (/\b(account number|opening balance|closing balance|debit|credit|statement period|iban|ifsc)\b/.test(hay)) {
     return 'banking_statement';
   }
   if (
-    /\b(invoice|bill to|subtotal|tax|total due|purchase order|qty|unit price)\b/.test(hay)
+    /\b(cost sheet|boq|bill of quantities|rate analysis|project cost estimate|material cost sheet|labour cost)\b/.test(hay)
   ) {
-    return 'financial_invoice';
+    return 'cost_sheet';
+  }
+  if (/\b(purchase\s+order|p\.?o\.?\s*(?:no|number|#)|ship\s+to|delivery\s+challan)\b/.test(hay) && !/\btax\s+invoice\b/.test(hay)) {
+    return 'purchase_order';
+  }
+  if (/\b(quotation|quote\s*(?:no|number|#)|proforma|comparative\s+quote|valid\s+until)\b/.test(hay) && !/\btax\s+invoice\b/.test(hay)) {
+    return 'quotation';
+  }
+  if (
+    /\b(invoice|gstin|tax\s+invoice|cgst|sgst|igst|bill to|subtotal|total due|amount paid|balance due|unit price)\b/.test(hay)
+  ) {
+    return /\b(estimate|unit rate|item no|qty)\b/.test(hay) && !/\b(invoice|gstin|cgst|sgst|igst|bill to|total due)\b/.test(hay)
+      ? 'cost_sheet'
+      : 'financial_invoice';
+  }
+  if (/\b(estimate|unit rate|grand total|item no|qty)\b/.test(hay)) {
+    return 'cost_sheet';
   }
   if (/\b(voltage|frequency|tolerance|specification|impedance|schematic|relay|watt|ampere|khz|mhz)\b/.test(hay)) {
     return 'engineering_spec';
@@ -320,15 +331,32 @@ function getOrBuildBm25(cacheKey: string, chunks: RagChunkRecord[]): CachedBm25I
   return index;
 }
 
+export interface RagMetadataFilters {
+  chunk_type?: string;
+  page_number?: number;
+  section_heading?: string;
+  document_id?: number;
+}
+
 export function runHybridRagQuery(params: {
   sessionId: string;
   chunks: RagChunkRecord[];
   query: string;
   topK?: number;
   scopeKey: string;
+  filters?: RagMetadataFilters;
 }): HybridQueryResponse {
   const t0 = performance.now();
-  const { sessionId, chunks, query, topK = 6, scopeKey } = params;
+  const { sessionId, chunks: rawChunks, query, topK = 6, scopeKey, filters } = params;
+  const chunks = filters
+    ? rawChunks.filter((c) => {
+        if (filters.chunk_type && c.chunk_type !== filters.chunk_type) return false;
+        if (filters.page_number !== undefined && filters.page_number !== null && c.page_number !== Number(filters.page_number)) return false;
+        if (filters.document_id !== undefined && filters.document_id !== null && c.document_id !== Number(filters.document_id)) return false;
+        if (filters.section_heading && !c.section_heading.toLowerCase().includes(filters.section_heading.toLowerCase())) return false;
+        return true;
+      })
+    : rawChunks;
   if (chunks.length === 0) {
     return {
       query,
@@ -336,14 +364,19 @@ export function runHybridRagQuery(params: {
       analysis_provider: 'local_grounded_extractive_rag',
       retrieved_count: 0,
       latency_ms: Number((performance.now() - t0).toFixed(2)),
-      grounded_answer: 'No indexed chunks available for this document yet.',
+      grounded_answer: filters
+        ? 'No indexed chunks match the selected metadata filters.'
+        : 'No indexed chunks available for this document yet.',
       results: [],
     };
   }
 
+  const filterKey = filters
+    ? `:${filters.chunk_type || ''}:${filters.page_number ?? ''}:${filters.document_id ?? ''}:${filters.section_heading || ''}`
+    : '';
   const qVec = embedText384(query);
   const qTokens = tokenizeText(query);
-  const bm25Index = getOrBuildBm25(`${sessionId}:${scopeKey}`, chunks);
+  const bm25Index = getOrBuildBm25(`${sessionId}:${scopeKey}${filterKey}`, chunks);
 
   const N = chunks.length;
   const k1 = 1.5;
@@ -479,6 +512,97 @@ export function mapSignalAspectAndStatus(
   return { signal_aspect: col || 'Unknown', signal_status: 'Verify Required' };
 }
 
+export function evaluateRealtimeRailwaySignal(params: {
+  signalId: string;
+  stationCode?: string;
+  trackCircuit?: string;
+  signalType?: string;
+  visibleLightColor: string;
+  illuminationStatus?: string;
+  routeIndication?: string;
+  speedLimitKmh?: number | null;
+  confidenceScore?: number;
+  previousAspect?: string;
+}): {
+  signal_id: string;
+  station_code: string;
+  track_circuit: string;
+  signal_type: string;
+  visible_light_color: string;
+  illumination_status: 'ILLUMINATED' | 'UNLIT' | 'PARTIAL_GLARE' | 'UNKNOWN';
+  signal_aspect: string;
+  signal_status: string;
+  speed_limit_kmh: number;
+  route_indication: string;
+  confidence_score: number;
+  alert_level: 'NORMAL' | 'CAUTION' | 'STOP_DANGER' | 'FAULT_UNLIT';
+  previous_aspect: string;
+  aspect_changed: boolean;
+} {
+  const signalId = String(params.signalId || 'UNREAD').trim() || 'UNREAD';
+  const stationCode = String(params.stationCode || 'MAIN_YD').trim().toUpperCase();
+  const trackCircuit = String(params.trackCircuit || 'TC-01').trim().toUpperCase();
+  const signalType = String(params.signalType || 'Colour Light Main Signal').trim();
+  const rawColor = String(params.visibleLightColor || 'UNKNOWN').trim().toUpperCase();
+  const rawIllum = String(params.illuminationStatus || (rawColor === 'OFF' || rawColor === 'UNLIT' ? 'UNLIT' : 'ILLUMINATED'))
+    .trim()
+    .toUpperCase();
+  const illumStatus: 'ILLUMINATED' | 'UNLIT' | 'PARTIAL_GLARE' | 'UNKNOWN' =
+    rawIllum === 'UNLIT' || rawIllum === 'PARTIAL_GLARE' || rawIllum === 'ILLUMINATED'
+      ? (rawIllum as any)
+      : 'UNKNOWN';
+
+  const mapped = mapSignalAspectAndStatus(rawColor, illumStatus);
+  let speedLimit = Number.isFinite(Number(params.speedLimitKmh)) ? Number(params.speedLimitKmh) : -1;
+  let alertLevel: 'NORMAL' | 'CAUTION' | 'STOP_DANGER' | 'FAULT_UNLIT' = 'NORMAL';
+
+  if (illumStatus === 'UNLIT' || rawColor === 'UNLIT' || rawColor === 'OFF') {
+    alertLevel = 'FAULT_UNLIT';
+    if (speedLimit < 0) speedLimit = 0;
+  } else if (rawColor.includes('RED')) {
+    alertLevel = 'STOP_DANGER';
+    if (speedLimit < 0) speedLimit = 0;
+  } else if (rawColor.includes('DOUBLE') && rawColor.includes('YELLOW')) {
+    alertLevel = 'CAUTION';
+    if (speedLimit < 0) speedLimit = 60;
+  } else if (rawColor.includes('YELLOW')) {
+    alertLevel = 'CAUTION';
+    if (speedLimit < 0) speedLimit = 30;
+  } else if (rawColor.includes('BLUE') || rawColor.includes('WHITE')) {
+    alertLevel = 'CAUTION';
+    if (speedLimit < 0) speedLimit = 15;
+  } else if (rawColor.includes('GREEN')) {
+    alertLevel = 'NORMAL';
+    if (speedLimit < 0) speedLimit = 110;
+  } else {
+    alertLevel = 'CAUTION';
+    if (speedLimit < 0) speedLimit = 0;
+  }
+
+  const prevAspect = String(params.previousAspect || '').trim();
+  const aspectChanged = Boolean(prevAspect && prevAspect.toLowerCase() !== mapped.signal_aspect.toLowerCase());
+  const conf = Number.isFinite(Number(params.confidenceScore))
+    ? Math.max(0, Math.min(1, Number(params.confidenceScore)))
+    : 0.92;
+
+  return {
+    signal_id: signalId,
+    station_code: stationCode,
+    track_circuit: trackCircuit,
+    signal_type: signalType,
+    visible_light_color: rawColor,
+    illumination_status: illumStatus,
+    signal_aspect: mapped.signal_aspect,
+    signal_status: mapped.signal_status,
+    speed_limit_kmh: speedLimit,
+    route_indication: String(params.routeIndication || 'MAIN_LINE').trim().toUpperCase(),
+    confidence_score: Number(conf.toFixed(3)),
+    alert_level: alertLevel,
+    previous_aspect: prevAspect || mapped.signal_aspect,
+    aspect_changed: aspectChanged,
+  };
+}
+
 function parseNumericAmount(val: string): number | null {
   const cleaned = String(val ?? '')
     .replace(/[$€£₹,\s]/g, '')
@@ -566,6 +690,12 @@ export function extractStructuredRecords(params: {
       ['Confidence Score', `${Math.round(sig.confidence_score * 100)}%`, sig.confidence_score, 'valid', ''],
       ['Verification Status', sig.verification_status, 1.0, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Human operator review required'],
     ];
+    if (sig.location) {
+      pairs.push(['Location', sig.location, sig.confidence_score, 'valid', '']);
+    }
+    if (sig.direction) {
+      pairs.push(['Direction', sig.direction, sig.confidence_score, 'valid', '']);
+    }
     if (sig.indicators || sig.annotations || sig.extracted_text) {
       pairs.push([
         'Technical Annotations',
@@ -856,10 +986,84 @@ export function extractStructuredRecords(params: {
   return records;
 }
 
+export function extractDocumentMetadata(params: {
+  domain: string;
+  keyValues?: Array<{ key: string; value: string }>;
+  pages?: DocumentPage[];
+}): Record<string, string> {
+  const meta: Record<string, string> = {};
+  const domainLabels: Record<string, string> = {
+    railway_signalling: 'Railway Signal Document',
+    cost_sheet: 'Cost Estimation / BOQ',
+    financial_invoice: 'Invoice / Tax Bill',
+    purchase_order: 'Purchase Order',
+    quotation: 'Quotation / Estimate',
+    banking_statement: 'Financial Statement',
+    engineering_spec: 'Technical Specification',
+    general_technical: 'Technical Document',
+  };
+  meta['Document Type'] = domainLabels[params.domain] || params.domain;
+
+  const mapCanonicalKey = (rawKey: string): string | null => {
+    const k = rawKey.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (/^(invoice\s*(no|number|#)|inv\s*(no|#))$/.test(k)) return 'Invoice Number';
+    if (/^(po\s*(no|number|#)|purchase\s+order\s*(no|number|#))$/.test(k)) return 'PO Number';
+    if (/^(quotation\s*(no|number|#)|quote\s*(no|number|#))$/.test(k)) return 'Quotation Number';
+    if (/^(invoice\s*date|bill\s*date|quote\s*date|po\s*date|date)$/.test(k)) return 'Document Date';
+    if (/^(due\s*date|valid\s*until|validity)$/.test(k)) return 'Due / Validity Date';
+    if (/^(ref|reference(\s*(no|number|#))?)$/.test(k)) return 'Reference Number';
+    if (/^(currency|curr)$/.test(k)) return 'Currency';
+    if (/^(supplier|vendor|seller)(\s*name)?$/.test(k)) return 'Supplier Name';
+    if (/^(customer|buyer|client|bill\s*to|ship\s*to)(\s*name)?$/.test(k)) return 'Customer Name';
+    if (/^(seller\s*)?gstin|gst\s*(no|in|number)$/.test(k)) return 'Supplier GSTIN';
+    if (/^(buyer|customer)\s*gstin$/.test(k)) return 'Customer GSTIN';
+    if (/^(hsn|sac|hsn\/sac)(\s*code)?$/.test(k)) return 'HSN/SAC Code';
+    if (/^(payment\s*terms|terms)$/.test(k)) return 'Payment Terms';
+    if (/^(payment\s*status|status)$/.test(k)) return 'Payment Status';
+    if (/^sub\s*total|subtotal|taxable\s*(amount|value)$/.test(k)) return 'Subtotal';
+    if (/^(total\s*)?discount$/.test(k)) return 'Discount';
+    if (/^cgst(\s*amount)?$/.test(k)) return 'CGST';
+    if (/^sgst(\s*amount)?$/.test(k)) return 'SGST';
+    if (/^igst(\s*amount)?$/.test(k)) return 'IGST';
+    if (/^(total\s*)?(tax|gst|vat)(\s*amount)?$/.test(k)) return 'Tax';
+    if (/^round[\s-]*off$/.test(k)) return 'Round Off';
+    if (/^(additional|other|freight|shipping)\s*charges$/.test(k)) return 'Additional Charges';
+    if (/^(grand\s*total|total\s*due|net\s*total|invoice\s*total|total\s*amount)$/.test(k)) return 'Grand Total';
+    if (/^(amount\s*paid|paid)$/.test(k)) return 'Amount Paid';
+    if (/^(balance\s*due|amount\s*due)$/.test(k)) return 'Balance Due';
+    return null;
+  };
+
+  for (const kv of params.keyValues || []) {
+    const canon = mapCanonicalKey(kv.key);
+    const val = String(kv.value || '').trim();
+    if (canon && val && !isForbiddenCellArtifact(val) && !meta[canon]) {
+      meta[canon] = val;
+    }
+  }
+
+  for (const page of params.pages || []) {
+    for (const rawLine of (page.text || '').split(/\r?\n/)) {
+      const segs = rawLine.includes(' | ') ? rawLine.split(' | ') : [rawLine];
+      for (const seg of segs) {
+        const m = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,40}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
+        if (!m) continue;
+        const canon = mapCanonicalKey(m[1]);
+        const val = m[2].trim();
+        if (canon && val && val.length <= 120 && !isForbiddenCellArtifact(val) && !meta[canon]) {
+          meta[canon] = val;
+        }
+      }
+    }
+  }
+
+  return meta;
+}
+
 /**
  * Step 6 & F: Data Validation and Quality Control
  * Detects duplicates (without auto-deleting), missing values, numeric outliers,
- * unit inconsistencies, arithmetic mismatches, and subtotal/grand-total reconciliation.
+ * unit inconsistencies, arithmetic mismatches, and subtotal/tax/GST/grand-total reconciliation.
  */
 export function validateExtractedDataset(params: {
   records: ExtractedDataRecord[];
@@ -960,9 +1164,30 @@ export function validateExtractedDataset(params: {
     }
   }
 
-  // 5. Subtotal / Total reconciliation across extracted cost tables & footer key-values
+  // 5. Subtotal / Tax / GST / Grand Total / Balance Due reconciliation across tables & footer key-values
   let totalStatus: QualityControlReport['total_reconciliation_status'] = 'not_applicable';
   let totalNote = 'No document subtotal/total footer to reconcile.';
+
+  const findKvVal = (re: RegExp): number | null => {
+    const match = keyValues.find((kv) => re.test(kv.key.trim()));
+    return match ? parseNumericAmount(match.value) : null;
+  };
+  const statedSub = findKvVal(/^(sub\s*total|subtotal|taxable\s*(amount|value))$/i);
+  const statedTaxDirect = findKvVal(/^(total\s*)?(tax|gst|vat)(\s*amount)?$/i);
+  const cgst = findKvVal(/^cgst(\s*amount)?$/i) || 0;
+  const sgst = findKvVal(/^sgst(\s*amount)?$/i) || 0;
+  const igst = findKvVal(/^igst(\s*amount)?$/i) || 0;
+  const splitGstSum = cgst + sgst + igst;
+  const effectiveTax = statedTaxDirect !== null ? statedTaxDirect : splitGstSum > 0 ? splitGstSum : 0;
+  const statedDiscount = findKvVal(/^(total\s*)?discount$/i) || 0;
+  const extraCharges = findKvVal(/^(additional|other|freight|shipping)\s*charges$/i) || 0;
+  const roundOff = findKvVal(/^round[\s-]*off$/i) || 0;
+  const statedGrand = findKvVal(/^(grand\s*total|total\s*due|net\s*total|invoice\s*total|total\s*amount)$/i);
+  const amountPaid = findKvVal(/^(amount\s*paid|paid)$/i);
+  const balanceDue = findKvVal(/^(balance\s*due|amount\s*due)$/i);
+
+  let matchedTableSum: number | null = null;
+  let matchedTableCount = 0;
   for (const tbl of tables) {
     if (!isCostSheetHeaders(tbl.headers)) continue;
     const amtIdx = findHeaderCol(tbl.headers, [/\bamount\b/i, /\bline\s*total\b/i]);
@@ -976,21 +1201,64 @@ export function validateExtractedDataset(params: {
         countAmt += 1;
       }
     }
-    const subtotalKv = keyValues.find((kv) => /^sub\s*total|subtotal$/i.test(kv.key.trim()));
-    const statedSub = subtotalKv ? parseNumericAmount(subtotalKv.value) : null;
-    if (countAmt > 0 && statedSub !== null) {
-      const diff = Math.abs(sumAmt - statedSub);
-      if (diff <= Math.max(0.05, statedSub * 0.005)) {
+    if (countAmt > 0) {
+      matchedTableSum = (matchedTableSum ?? 0) + sumAmt;
+      matchedTableCount += countAmt;
+    }
+  }
+
+  if (statedTaxDirect !== null && splitGstSum > 0) {
+    const taxDiff = Math.abs(statedTaxDirect - splitGstSum);
+    if (taxDiff > Math.max(0.05, statedTaxDirect * 0.005)) {
+      totalStatus = 'mismatch';
+      const gstMsg = `CGST+SGST+IGST (${splitGstSum.toFixed(2)}) differs from stated Tax (${statedTaxDirect.toFixed(2)}) by ${taxDiff.toFixed(2)}.`;
+      totalNote = gstMsg;
+      warnings.push(gstMsg);
+    }
+  }
+
+  if (matchedTableCount > 0 && matchedTableSum !== null && statedSub !== null) {
+    const diff = Math.abs(matchedTableSum - statedSub);
+    if (diff <= Math.max(0.05, statedSub * 0.005)) {
+      if (totalStatus !== 'mismatch') {
         totalStatus = 'reconciled';
-        totalNote = `Sum of ${countAmt} line-item amount(s) (${sumAmt.toFixed(2)}) matches document Subtotal (${statedSub.toFixed(2)}).`;
-      } else {
-        totalStatus = 'mismatch';
-        totalNote = `Line-item sum (${sumAmt.toFixed(2)}) differs from stated Subtotal (${statedSub.toFixed(2)}) by ${diff.toFixed(2)}.`;
-        warnings.push(totalNote);
+        totalNote = `Sum of ${matchedTableCount} line-item amount(s) (${matchedTableSum.toFixed(2)}) matches document Subtotal (${statedSub.toFixed(2)}).`;
       }
-    } else if (countAmt > 0) {
+    } else {
+      totalStatus = 'mismatch';
+      totalNote = `Line-item sum (${matchedTableSum.toFixed(2)}) differs from stated Subtotal (${statedSub.toFixed(2)}) by ${diff.toFixed(2)}.`;
+      warnings.push(totalNote);
+    }
+  } else if (matchedTableCount > 0 && matchedTableSum !== null && totalStatus !== 'mismatch') {
+    totalStatus = 'reconciled';
+    totalNote = `Computed sum across ${matchedTableCount} line-item amount(s): ${matchedTableSum.toFixed(2)}.`;
+  }
+
+  if (statedGrand !== null && (statedSub !== null || matchedTableCount > 0)) {
+    const baseSub = statedSub !== null ? statedSub : matchedTableSum!;
+    const expectedGrand = baseSub + effectiveTax + extraCharges - statedDiscount + roundOff;
+    const grandDiff = Math.abs(expectedGrand - statedGrand);
+    if (grandDiff > Math.max(0.05, statedGrand * 0.005)) {
+      totalStatus = 'mismatch';
+      const grandMsg = `Subtotal + Tax/Charges - Discount (${expectedGrand.toFixed(2)}) differs from stated Grand Total (${statedGrand.toFixed(2)}) by ${grandDiff.toFixed(2)}.`;
+      totalNote =
+        totalNote.startsWith('Computed') || totalNote.startsWith('No document')
+          ? grandMsg
+          : `${totalNote} ${grandMsg}`;
+      warnings.push(grandMsg);
+    } else if (totalStatus === 'not_applicable') {
       totalStatus = 'reconciled';
-      totalNote = `Computed sum across ${countAmt} line-item amount(s): ${sumAmt.toFixed(2)}.`;
+      totalNote = `Document Subtotal + Tax/Charges - Discount (${expectedGrand.toFixed(2)}) matches Grand Total (${statedGrand.toFixed(2)}).`;
+    }
+  }
+
+  if (statedGrand !== null && amountPaid !== null && balanceDue !== null) {
+    const expectedBal = Number((statedGrand - amountPaid).toFixed(2));
+    const balDiff = Math.abs(expectedBal - balanceDue);
+    if (balDiff > 0.05) {
+      totalStatus = 'mismatch';
+      const balMsg = `Grand Total - Amount Paid (${expectedBal.toFixed(2)}) differs from stated Balance Due (${balanceDue.toFixed(2)}).`;
+      warnings.push(balMsg);
     }
   }
 
