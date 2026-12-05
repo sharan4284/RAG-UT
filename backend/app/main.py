@@ -17,6 +17,7 @@ from app.core.database import create_tables, ensure_db_connected, get_db_pool_st
 from app.api.routes import router as api_router
 from app.api.cloud_agent_routes import cloud_router
 from app.api.excel_online_and_signals_routes import online_signals_router
+from app.api.datasets_skills_routes import datasets_skills_router
 from app.models.schemas import HealthCheck
 from app.services.job_queue import worker_manager, get_process_telemetry
 
@@ -93,6 +94,7 @@ upload_dir.mkdir(parents=True, exist_ok=True)
 app.include_router(api_router)
 app.include_router(cloud_router)
 app.include_router(online_signals_router)
+app.include_router(datasets_skills_router)
 
 
 @app.get("/health", tags=["System"])
