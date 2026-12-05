@@ -1181,7 +1181,6 @@ export class MicrosoftGraphExcelClient {
     if (process.env.MICROSOFT_CLIENT_ID || process.env.AZURE_CLIENT_ID || process.env.MS_CLIENT_ID) return;
     const candidates = [
       path.resolve(process.cwd(), '.env'),
-      path.resolve(process.cwd(), 'backend', '.env'),
     ];
     for (const envPath of candidates) {
       try {
@@ -1698,11 +1697,8 @@ export class MicrosoftGraphExcelClient {
     const conn = this.store.state.onlineConnections[sessionId];
     if (!conn || conn.selected_item_id) return;
     const wbs = await this.listWorkbooks(sessionId).catch(() => []);
-    if (wbs.length > 0) {
-      const preferred =
-        wbs.find((w) => /excelflow/i.test(w.name)) ||
-        wbs.find((w) => /\.xlsx$/i.test(w.name)) ||
-        wbs[0];
+    const preferred = wbs.find((w) => /excelflow/i.test(w.name));
+    if (preferred) {
       const sheets = await this.listWorksheets(sessionId, preferred.item_id, preferred.drive_id).catch(() => []);
       const targetSheet =
         sheets.find((s: any) => s.name === 'Extracted_Data')?.name ||
@@ -2008,6 +2004,26 @@ export class MicrosoftGraphExcelClient {
       throw new Error(`Failed to add Excel Online worksheet: ${parseGraphErrorMessage(data, resp.status)}`);
     }
     return data;
+  }
+
+  public async deleteWorksheet(
+    sessionId: string,
+    itemId: string,
+    worksheetName: string,
+    driveId?: string | null,
+    wbSessionId?: string
+  ) {
+    const base = this.itemBase(itemId, driveId);
+    const sheetEnc = this.escapeSheet(worksheetName);
+    const resp = await this.authorizedGraphFetch(sessionId, `${base}/workbook/worksheets('${sheetEnc}')`, {
+      method: 'DELETE',
+      headers: wbSessionId ? { 'workbook-session-id': wbSessionId } : {},
+    });
+    if (!resp.ok && resp.status !== 204) {
+      const data = (await resp.json().catch(() => ({}))) as any;
+      throw new Error(`Failed to delete Excel Online worksheet: ${parseGraphErrorMessage(data, resp.status)}`);
+    }
+    return { deleted: true, worksheet_name: worksheetName };
   }
 
   public async discoverWorksheetHeaders(

@@ -2350,6 +2350,28 @@ export function createAppServer(customDataDir?: string) {
     }
   });
 
+  app.delete('/api/excel/online/worksheets/:worksheetName', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const conn = store.state.onlineConnections[sessionId];
+    const itemId = String(req.query.item_id || req.body?.item_id || conn?.selected_item_id || '');
+    const sheetName = String(req.params.worksheetName || '').trim();
+    if (!itemId || !sheetName) {
+      res.status(400).json({ detail: 'item_id and worksheetName are required.' });
+      return;
+    }
+    try {
+      const out = await graphClient.deleteWorksheet(sessionId, itemId, sheetName, conn?.selected_drive_id);
+      if (conn && conn.selected_item_id === itemId && conn.selected_worksheet_name === sheetName) {
+        const remaining = await graphClient.listWorksheets(sessionId, itemId, conn.selected_drive_id).catch(() => []);
+        conn.selected_worksheet_name = remaining[0]?.name || 'Sheet1';
+        store.saveNow();
+      }
+      res.json(out);
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
+  });
+
   // ── Unified Dual-Destination Sync Manager ────────────────────────────────
   app.get('/api/sync/status', (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
@@ -2559,7 +2581,12 @@ async function startServer() {
   const frontendRoot = path.resolve(process.cwd(), 'frontend');
   const distDir = path.join(frontendRoot, 'dist');
 
-  if (!isProd) {
+  if (isProd && fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.use((_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       root: frontendRoot,
@@ -2568,11 +2595,6 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.use((_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
   server.listen(PORT, '0.0.0.0', () => {

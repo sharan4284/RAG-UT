@@ -9,8 +9,7 @@ const RUNTIME_API_KEY = 'excelflow_runtime_api_url';
 const DEFAULT_CLOUD_API_URL = 'https://excelflow-backend.onrender.com';
 
 function isSameOriginHost(host) {
-  return /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(host || '') ||
-    /\.run\.app$/i.test(host || '');
+  return !/\.vercel\.app$/i.test(host || '');
 }
 
 function normalizeApiOrigin(raw) {
