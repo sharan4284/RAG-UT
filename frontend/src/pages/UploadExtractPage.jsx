@@ -162,6 +162,10 @@ export default function UploadExtractPage() {
             overall_status: msg.status === 'failed' ? 'failed' : (msg.stage === 'completed' ? 'completed' : 'processing'),
             sync_status: msg.data?.sync_status || prev?.sync_status || 'processing',
             progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+            skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
+            stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
+            quality_report: msg.data?.quality_report ?? prev?.quality_report,
+            image_quality: msg.data?.image_quality ?? prev?.image_quality,
             stages: [
               ...(prev?.stages || []),
               { stage: msg.stage, status: msg.status, message: msg.message, timestamp: msg.timestamp },
@@ -590,6 +594,42 @@ export default function UploadExtractPage() {
               </div>
             ))}
           </div>
+
+          {(liveStatus.skills_applied?.length > 0 || liveStatus.stage_timings_ms || liveStatus.quality_report?.warnings?.length > 0 || liveStatus.image_quality?.warnings?.length > 0) && (
+            <div style={{ marginTop: 12, padding: '9px 11px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.76rem' }}>
+              {liveStatus.skills_applied?.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>Skills Selected:</span>
+                  {liveStatus.skills_applied.map((sk) => (
+                    <span key={sk} className="meta-tag">{sk}</span>
+                  ))}
+                </div>
+              )}
+              {liveStatus.stage_timings_ms && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontFamily: 'JetBrains Mono, monospace', color: 'var(--text-secondary)' }}>
+                  {[
+                    ['preproc', liveStatus.stage_timings_ms.preprocessing_ms],
+                    ['ocr', liveStatus.stage_timings_ms.ocr_ms],
+                    ['vision', liveStatus.stage_timings_ms.vision_ms],
+                    ['tables', liveStatus.stage_timings_ms.table_reconstruction_ms],
+                    ['rag', liveStatus.stage_timings_ms.rag_retrieval_ms],
+                    ['excel', liveStatus.stage_timings_ms.excel_writing_ms],
+                    ['verify', liveStatus.stage_timings_ms.verification_ms],
+                  ]
+                    .filter(([, v]) => v !== undefined && v !== null)
+                    .map(([k, v]) => (
+                      <span key={k} className="meta-tag">{k}: {Math.round(v)}ms</span>
+                    ))}
+                </div>
+              )}
+              {((liveStatus.quality_report?.warnings || []).length > 0 || (liveStatus.image_quality?.warnings || []).length > 0) && (
+                <div style={{ color: 'var(--warning-text)' }}>
+                  <strong>QC Notice:</strong>{' '}
+                  {[...(liveStatus.image_quality?.warnings || []), ...(liveStatus.quality_report?.warnings || [])].slice(0, 3).join(' · ')}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

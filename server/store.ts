@@ -49,11 +49,39 @@ export interface ExtractedDataRecord {
   validation_note: string;
   is_approved: boolean;
   source_ref: string;
-  source_origin?: 'document_extracted' | 'reference_retrieved' | 'ai_inferred' | 'uncertain';
+  source_origin?: 'document_extracted' | 'reference_retrieved' | 'ai_inferred' | 'calculated' | 'uncertain';
+  bbox?: { x0: number; y0: number; x1: number; y1: number };
   reference_dataset_id?: number | null;
   synced_to_excel: boolean;
   excel_row_number?: number;
   updated_at: string;
+}
+
+export interface QualityControlReport {
+  overall_confidence: number;
+  total_records: number;
+  duplicate_rows_count: number;
+  missing_values_count: number;
+  outliers_count: number;
+  unit_inconsistencies_count: number;
+  arithmetic_discrepancies_count: number;
+  total_reconciliation_status: 'reconciled' | 'mismatch' | 'not_applicable';
+  total_reconciliation_note: string;
+  warnings: string[];
+}
+
+export interface PipelineStageTimings {
+  preprocessing_ms?: number;
+  ocr_ms?: number;
+  vision_ms?: number;
+  table_reconstruction_ms?: number;
+  rag_retrieval_ms?: number;
+  extraction_ms?: number;
+  validation_ms?: number;
+  excel_mapping_ms?: number;
+  excel_writing_ms?: number;
+  verification_ms?: number;
+  total_ms?: number;
 }
 
 export interface DetectedLens {
@@ -183,6 +211,14 @@ export interface DocumentRecord {
   engine_used: string;
   error_message: string;
   failed_pages: Array<{ page: number; error: string }>;
+  skills_applied?: string[];
+  stage_timings_ms?: PipelineStageTimings;
+  quality_report?: QualityControlReport;
+  image_quality?: {
+    is_low_resolution: boolean;
+    is_blurry: boolean;
+    warnings: string[];
+  };
   upload_time: string;
   completed_at: string | null;
 }
@@ -216,6 +252,8 @@ export interface ProcessingJobRecord {
     target_fields?: string | null;
   };
   stages: ProcessingStageEvent[];
+  skills_applied?: string[];
+  stage_timings_ms?: PipelineStageTimings;
   error_message: string;
   created_at: string;
   started_at: string | null;
@@ -433,6 +471,7 @@ export interface ExcelSkillRuleRecord {
     border_style: string;
   };
   validation_rules: string[];
+  correction_mappings?: Record<string, string>;
   learned_from_corrections_count: number;
   version: number;
   version_history: Array<{ version: number; updated_at: string; note: string }>;

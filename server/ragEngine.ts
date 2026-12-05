@@ -3,6 +3,7 @@ import type {
   DocumentPage,
   ExtractedDataRecord,
   ExtractedTableRecord,
+  QualityControlReport,
   RagChunkRecord,
   RailwaySignalRecord,
 } from './store.ts';
@@ -513,9 +514,29 @@ export function extractStructuredRecords(params: {
   signals: RailwaySignalRecord[];
   targetFields?: string | null;
   referenceHits?: Array<{ dataset_id: number; dataset_name: string; title: string; content: string; score: number }>;
+  keyValues?: Array<{ key: string; value: string; page: number; bbox?: { x0: number; y0: number; x1: number; y1: number }; confidence?: number }>;
+  columnAliasMap?: Record<string, string>;
   nextRecordId: () => number;
 }): ExtractedDataRecord[] {
-  const { documentId, sessionId, filename, domain, pages, tables, signals, targetFields, referenceHits = [], nextRecordId } = params;
+  const {
+    documentId,
+    sessionId,
+    filename,
+    domain,
+    pages,
+    tables,
+    signals,
+    targetFields,
+    referenceHits = [],
+    keyValues = [],
+    columnAliasMap = {},
+    nextRecordId,
+  } = params;
+  const resolveAlias = (rawHeader: string): string => {
+    const trimmed = rawHeader.trim();
+    const mapped = columnAliasMap[trimmed] || columnAliasMap[trimmed.toLowerCase()];
+    return mapped || trimmed;
+  };
   const nowIso = new Date().toISOString();
   const records: ExtractedDataRecord[] = [];
   const requestedSet = new Set(
@@ -577,6 +598,12 @@ export function extractStructuredRecords(params: {
         is_approved: vStatus === 'valid',
         source_ref: `${filename} · Signal Head #${sig.signal_head_number}`,
         source_origin: origin,
+        bbox: {
+          x0: sig.bbox.x,
+          y0: sig.bbox.y,
+          x1: sig.bbox.x + sig.bbox.w,
+          y1: sig.bbox.y + sig.bbox.h,
+        },
         reference_dataset_id: null,
         synced_to_excel: false,
         updated_at: nowIso,
@@ -627,7 +654,7 @@ export function extractStructuredRecords(params: {
       }
 
       for (let cIdx = 0; cIdx < tbl.headers.length; cIdx++) {
-        const header = (tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim();
+        const header = resolveAlias((tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim());
         const rawCell = String(row[cIdx] ?? '').trim();
         if (isForbiddenCellArtifact(rawCell)) continue;
         // Preserve unit column intact when a dedicated Unit column exists on a cost sheet
@@ -670,11 +697,24 @@ export function extractStructuredRecords(params: {
     }
   }
 
-  // 3. Key-Value extraction from local page text
+  // 3. Key-Value extraction from spatial OCR key-values + local page text
   const seenKeys = new Set<string>();
-  const kvPairs: Array<{ key: string; value: string; unit: string; page: number; conf?: number }> = [];
+  const kvPairs: Array<{ key: string; value: string; unit: string; page: number; bbox?: { x0: number; y0: number; x1: number; y1: number }; conf?: number }> = [];
 
   if (signals.length === 0) {
+    for (const kv of keyValues) {
+      const key = kv.key.trim().replace(/\s+/g, ' ');
+      const valRaw = kv.value.trim();
+      if (!key || !valRaw || isForbiddenCellArtifact(valRaw)) continue;
+      const normKey = key.toLowerCase();
+      if (seenKeys.has(normKey)) continue;
+      if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
+        continue;
+      }
+      seenKeys.add(normKey);
+      const { value, unit } = splitValueAndUnit(valRaw);
+      kvPairs.push({ key, value, unit, page: kv.page || 1, bbox: kv.bbox, conf: kv.confidence });
+    }
     for (const page of pages) {
       const lines = (page.text || '').split(/\r?\n/);
       for (const rawLine of lines) {
@@ -731,7 +771,7 @@ export function extractStructuredRecords(params: {
         document_id: documentId,
         session_id: sessionId,
         row_group_id: kvGroupId,
-        field_name: kv.key,
+        field_name: resolveAlias(kv.key),
         value: kv.value,
         unit: kv.unit,
         category: domain,
@@ -742,6 +782,7 @@ export function extractStructuredRecords(params: {
         is_approved: true,
         source_ref: `${filename} · Page ${kv.page}`,
         source_origin: 'document_extracted',
+        ...(kv.bbox ? { bbox: kv.bbox } : {}),
         reference_dataset_id: null,
         synced_to_excel: false,
         updated_at: nowIso,
@@ -813,4 +854,160 @@ export function extractStructuredRecords(params: {
   }
 
   return records;
+}
+
+/**
+ * Step 6 & F: Data Validation and Quality Control
+ * Detects duplicates (without auto-deleting), missing values, numeric outliers,
+ * unit inconsistencies, arithmetic mismatches, and subtotal/grand-total reconciliation.
+ */
+export function validateExtractedDataset(params: {
+  records: ExtractedDataRecord[];
+  tables: ExtractedTableRecord[];
+  keyValues?: Array<{ key: string; value: string }>;
+  imageWarnings?: string[];
+}): QualityControlReport {
+  const { records, tables, keyValues = [], imageWarnings = [] } = params;
+  const warnings: string[] = [...imageWarnings];
+
+  const byGroup = new Map<string, ExtractedDataRecord[]>();
+  for (const r of records) {
+    const grp = byGroup.get(r.row_group_id) || [];
+    grp.push(r);
+    byGroup.set(r.row_group_id, grp);
+  }
+
+  // 1. Duplicate row-group detection (flagged as warning only — never auto-deleted)
+  const seenFingerprints = new Set<string>();
+  let duplicateRowsCount = 0;
+  for (const grp of byGroup.values()) {
+    const fp = grp
+      .map((g) => `${g.field_name.toLowerCase()}=${g.value.trim().toLowerCase()}`)
+      .sort()
+      .join('|');
+    if (seenFingerprints.has(fp)) {
+      duplicateRowsCount += 1;
+    } else {
+      seenFingerprints.add(fp);
+    }
+  }
+  if (duplicateRowsCount > 0) {
+    warnings.push(`${duplicateRowsCount} repeated/duplicate row(s) preserved (review advised before consolidation).`);
+  }
+
+  // 2. Missing values & arithmetic discrepancies already flagged on records
+  const missingValuesCount = records.filter(
+    (r) => !String(r.value || '').trim() || /empty cell detected/i.test(r.validation_note || '')
+  ).length;
+  const arithmeticDiscrepanciesCount = records.filter(
+    (r) => /arithmetic check failed|total check failed/i.test(r.validation_note || '')
+  ).length;
+  if (missingValuesCount > 0) {
+    warnings.push(`${missingValuesCount} cell(s) have missing/empty values.`);
+  }
+  if (arithmeticDiscrepanciesCount > 0) {
+    warnings.push(`${arithmeticDiscrepanciesCount} row(s) have Quantity × Rate or Total arithmetic discrepancies.`);
+  }
+
+  // 3. Outlier detection (IQR fence on numeric columns with >= 4 rows)
+  const numsByField = new Map<string, Array<{ rec: ExtractedDataRecord; num: number }>>();
+  const unitsByField = new Map<string, Set<string>>();
+  for (const r of records) {
+    if (r.unit && r.unit.trim()) {
+      const key = r.field_name.trim().toLowerCase();
+      const set = unitsByField.get(key) || new Set<string>();
+      set.add(r.unit.trim().toLowerCase());
+      unitsByField.set(key, set);
+    }
+    const n = parseNumericAmount(r.value);
+    if (n !== null && !/\b(id|code|no|serial|item)\b/i.test(r.field_name)) {
+      const key = r.field_name.trim().toLowerCase();
+      const arr = numsByField.get(key) || [];
+      arr.push({ rec: r, num: n });
+      numsByField.set(key, arr);
+    }
+  }
+
+  let outliersCount = 0;
+  for (const [field, entries] of numsByField.entries()) {
+    if (entries.length < 4) continue;
+    const sorted = entries.map((e) => e.num).sort((a, b) => a - b);
+    const q1 = sorted[Math.floor(sorted.length * 0.25)];
+    const q3 = sorted[Math.floor(sorted.length * 0.75)];
+    const iqr = q3 - q1;
+    if (iqr <= 0) continue;
+    const upper = q3 + iqr * 3.0;
+    const lower = q1 - iqr * 3.0;
+    for (const e of entries) {
+      if (e.num > upper || e.num < lower) {
+        outliersCount += 1;
+        if (!e.rec.validation_note) {
+          e.rec.validation_note = `Numeric outlier detected in "${e.rec.field_name}" (${e.num} outside typical range [${lower.toFixed(1)}, ${upper.toFixed(1)}])`;
+        }
+      }
+    }
+    if (outliersCount > 0) {
+      warnings.push(`Detected ${outliersCount} numeric outlier value(s) in column "${field}".`);
+    }
+  }
+
+  // 4. Unit consistency check
+  let unitInconsistenciesCount = 0;
+  for (const [field, unitSet] of unitsByField.entries()) {
+    if (unitSet.size > 1) {
+      unitInconsistenciesCount += 1;
+      warnings.push(`Mixed units (${Array.from(unitSet).join(', ')}) detected in "${field}".`);
+    }
+  }
+
+  // 5. Subtotal / Total reconciliation across extracted cost tables & footer key-values
+  let totalStatus: QualityControlReport['total_reconciliation_status'] = 'not_applicable';
+  let totalNote = 'No document subtotal/total footer to reconcile.';
+  for (const tbl of tables) {
+    if (!isCostSheetHeaders(tbl.headers)) continue;
+    const amtIdx = findHeaderCol(tbl.headers, [/\bamount\b/i, /\bline\s*total\b/i]);
+    if (amtIdx < 0) continue;
+    let sumAmt = 0;
+    let countAmt = 0;
+    for (const row of tbl.rows) {
+      const n = parseNumericAmount(row[amtIdx] ?? '');
+      if (n !== null) {
+        sumAmt += n;
+        countAmt += 1;
+      }
+    }
+    const subtotalKv = keyValues.find((kv) => /^sub\s*total|subtotal$/i.test(kv.key.trim()));
+    const statedSub = subtotalKv ? parseNumericAmount(subtotalKv.value) : null;
+    if (countAmt > 0 && statedSub !== null) {
+      const diff = Math.abs(sumAmt - statedSub);
+      if (diff <= Math.max(0.05, statedSub * 0.005)) {
+        totalStatus = 'reconciled';
+        totalNote = `Sum of ${countAmt} line-item amount(s) (${sumAmt.toFixed(2)}) matches document Subtotal (${statedSub.toFixed(2)}).`;
+      } else {
+        totalStatus = 'mismatch';
+        totalNote = `Line-item sum (${sumAmt.toFixed(2)}) differs from stated Subtotal (${statedSub.toFixed(2)}) by ${diff.toFixed(2)}.`;
+        warnings.push(totalNote);
+      }
+    } else if (countAmt > 0) {
+      totalStatus = 'reconciled';
+      totalNote = `Computed sum across ${countAmt} line-item amount(s): ${sumAmt.toFixed(2)}.`;
+    }
+  }
+
+  const avgConf = records.length
+    ? records.reduce((s, r) => s + Number(r.confidence || 0), 0) / records.length
+    : 0;
+
+  return {
+    overall_confidence: Number(avgConf.toFixed(3)),
+    total_records: records.length,
+    duplicate_rows_count: duplicateRowsCount,
+    missing_values_count: missingValuesCount,
+    outliers_count: outliersCount,
+    unit_inconsistencies_count: unitInconsistenciesCount,
+    arithmetic_discrepancies_count: arithmeticDiscrepanciesCount,
+    total_reconciliation_status: totalStatus,
+    total_reconciliation_note: totalNote,
+    warnings,
+  };
 }

@@ -29,6 +29,7 @@ import {
   MicrosoftGraphExcelClient,
   previewWorkbook,
   recordsToWideRows,
+  renameWorksheetInWorkbook,
   suggestDynamicColumnMapping,
   syncAppRecordsFromWorkbook,
   updateWorkbookBuffer,
@@ -41,6 +42,7 @@ import {
   mapStageToCanonicalStage,
 } from './server/jobQueue.ts';
 import { getLocalInferenceStatus } from './server/localInference.ts';
+import { terminateOcrWorker } from './server/ocrEngine.ts';
 import {
   deleteDataset,
   ingestReferenceDataset,
@@ -50,7 +52,9 @@ import {
 } from './server/datasetEngine.ts';
 import {
   analyzeReferenceWorkbook,
+  CORE_EXCEL_SKILLS,
   recordSkillCorrectionFeedback,
+  runExcelSkillsSelfTest,
 } from './server/skillsEngine.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -983,6 +987,10 @@ export function createAppServer(customDataDir?: string) {
       sync_status: doc.sync_status,
       progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
       processing_time_ms: doc.processing_time_ms,
+      skills_applied: doc.skills_applied || job?.skills_applied || [],
+      stage_timings_ms: doc.stage_timings_ms || job?.stage_timings_ms || null,
+      quality_report: doc.quality_report || null,
+      image_quality: doc.image_quality || null,
       stages: job?.stages || [],
       error_message: doc.error_message || job?.error_message || '',
     });
@@ -1059,6 +1067,10 @@ export function createAppServer(customDataDir?: string) {
         page_count: doc.page_count,
         processing_time_ms: doc.processing_time_ms,
         sync_status: doc.sync_status,
+        skills_applied: doc.skills_applied || [],
+        stage_timings_ms: doc.stage_timings_ms || null,
+        quality_report: doc.quality_report || null,
+        image_quality: doc.image_quality || null,
       },
       tables: tbls,
       railway_signals: sigs,
@@ -1155,6 +1167,7 @@ export function createAppServer(customDataDir?: string) {
       return;
     }
     const patch = req.body || {};
+    const previousFieldName = rec.field_name;
     const previousValue = rec.value;
     if (typeof patch.field_name === 'string') rec.field_name = patch.field_name.trim();
     if (typeof patch.value === 'string') rec.value = patch.value;
@@ -1165,12 +1178,16 @@ export function createAppServer(customDataDir?: string) {
     }
     rec.updated_at = new Date().toISOString();
     const docForFeedback = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
-    if (docForFeedback && (patch.value !== undefined || patch.is_approved === true)) {
+    if (
+      docForFeedback &&
+      (patch.field_name !== undefined || patch.value !== undefined || patch.is_approved === true)
+    ) {
       recordSkillCorrectionFeedback({
         store,
         sessionId,
         domain: docForFeedback.domain,
         fieldName: rec.field_name,
+        previousFieldName: previousFieldName !== rec.field_name ? previousFieldName : undefined,
         note: `Updated "${rec.field_name}" (${rec.validation_status})`,
       });
     }
@@ -1576,6 +1593,43 @@ export function createAppServer(customDataDir?: string) {
       active_worksheet: insp.active_worksheet,
       sheets: insp.sheets,
     });
+  });
+
+  app.post('/api/excel/rename-worksheet', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const activeWb = getActiveWorkbook(sessionId);
+    const rawPath = String(req.body?.file_path || activeWb?.file_path || '').trim();
+    const oldName = String(req.body?.old_name || '').trim();
+    const newName = String(req.body?.new_name || '').trim();
+    if (!rawPath || !oldName || !newName) {
+      res.status(400).json({ detail: 'file_path, old_name, and new_name are required.' });
+      return;
+    }
+    let safePath: string;
+    try {
+      safePath = store.assertSafeFilePath(rawPath);
+    } catch (err: any) {
+      res.status(403).json({ detail: err.message });
+      return;
+    }
+    try {
+      const insp = await renameWorksheetInWorkbook(safePath, oldName, newName);
+      const wb = store.state.workbooks.find((w) => w.session_id === sessionId && w.file_path === safePath);
+      if (wb) {
+        if (wb.default_worksheet === oldName) wb.default_worksheet = insp.active_worksheet;
+        wb.sheets_json = JSON.stringify(insp.sheets);
+        wb.last_saved_at = new Date().toISOString();
+        store.saveNow();
+      }
+      res.json({
+        workbook_name: insp.workbook_name,
+        file_path: safePath,
+        active_worksheet: insp.active_worksheet,
+        sheets: insp.sheets,
+      });
+    } catch (err: any) {
+      res.status(400).json({ detail: String(err?.message || err) });
+    }
   });
 
   app.post('/api/excel/open-desktop', (_req, res) => {
@@ -2872,6 +2926,23 @@ export function createAppServer(customDataDir?: string) {
   });
 
   // ── Excel Skills Library & Human Workflow Learning ───────────────────────
+  app.get('/api/skills/catalog', (_req, res) => {
+    res.json({
+      total: CORE_EXCEL_SKILLS.length,
+      skills: CORE_EXCEL_SKILLS,
+    });
+  });
+
+  app.post('/api/skills/evaluate', async (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    try {
+      const report = await runExcelSkillsSelfTest(store, sessionId);
+      res.json(report);
+    } catch (err: any) {
+      res.status(500).json({ detail: String(err?.message || err) });
+    }
+  });
+
   app.get('/api/skills', (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const categoryFilter = req.query.category ? String(req.query.category) : null;
@@ -2882,6 +2953,7 @@ export function createAppServer(customDataDir?: string) {
     );
     res.json({
       skills,
+      core_catalog: CORE_EXCEL_SKILLS,
       summary: {
         total: skills.length,
         approved: skills.filter((s) => s.approval_status === 'approved').length,
@@ -3206,6 +3278,10 @@ export function createAppServer(customDataDir?: string) {
                 canonical_pipeline_stages: CANONICAL_PROCESSING_STAGES,
                 sync_status: doc.sync_status,
                 progress_percent: job?.progress_percent ?? (doc.status === 'completed' ? 100 : 0),
+                skills_applied: doc.skills_applied || job?.skills_applied || [],
+                stage_timings_ms: doc.stage_timings_ms || job?.stage_timings_ms || null,
+                quality_report: doc.quality_report || null,
+                image_quality: doc.image_quality || null,
                 stages: job?.stages || [],
               },
             })
@@ -3259,6 +3335,7 @@ async function startServer() {
 
   const shutdown = async () => {
     await worker.stop(5000);
+    await terminateOcrWorker().catch(() => {});
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);

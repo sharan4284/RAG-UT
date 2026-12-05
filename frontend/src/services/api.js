@@ -270,6 +270,7 @@ export const autoConnectExcel = async (openInDesktop = false) =>
   (await api.post('/excel/auto-connect', { open_in_desktop: openInDesktop })).data;
 export const createExcelWorkbook = async (payload) => (await api.post('/excel/create-workbook', payload)).data;
 export const createExcelWorksheet = async (payload) => (await api.post('/excel/create-worksheet', payload)).data;
+export const renameExcelWorksheet = async (payload) => (await api.post('/excel/rename-worksheet', payload)).data;
 export const openWorkbookInDesktop = async (filePath) => (await api.post('/excel/open-desktop', { file_path: filePath })).data;
 
 export const listConnectedWorkbooks = async () => (await api.get('/excel/workbooks')).data;
@@ -521,6 +522,8 @@ export const listExcelSkills = async (category = 'all') =>
   (await api.get('/skills', {
     params: category && category !== 'all' ? { category } : {},
   })).data;
+export const getSkillsCatalog = async () => (await api.get('/skills/catalog')).data;
+export const evaluateExcelSkills = async () => (await api.post('/skills/evaluate')).data;
 export const learnSkillFromWorkbook = async (fileObj, { category = '', autoApprove = false } = {}) => {
   const fd = new FormData();
   fd.append('file', fileObj);

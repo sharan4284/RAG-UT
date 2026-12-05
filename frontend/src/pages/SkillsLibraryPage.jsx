@@ -8,9 +8,11 @@ import {
   Save,
   Trash2,
   RefreshCw,
+  Play,
 } from 'lucide-react';
 import {
   listExcelSkills,
+  evaluateExcelSkills,
   learnSkillFromWorkbook,
   approveExcelSkill,
   rejectExcelSkill,
@@ -40,9 +42,12 @@ const APPROVAL_COLORS = {
 
 export default function SkillsLibraryPage() {
   const [skills, setSkills] = useState([]);
+  const [coreCatalog, setCoreCatalog] = useState([]);
   const [summary, setSummary] = useState({ total: 0, approved: 0, pending_review: 0, rejected: 0 });
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [loading, setLoading] = useState(true);
+  const [benchmarkRunning, setBenchmarkRunning] = useState(false);
+  const [benchmarkResult, setBenchmarkResult] = useState(null);
   const [banner, setBanner] = useState(null);
 
   const [workbookFile, setWorkbookFile] = useState(null);
@@ -59,6 +64,7 @@ export default function SkillsLibraryPage() {
       setLoading(true);
       const res = await listExcelSkills(categoryFilter);
       setSkills(res.skills || []);
+      setCoreCatalog(res.core_catalog || []);
       setSummary(res.summary || { total: 0, approved: 0, pending_review: 0, rejected: 0 });
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });
@@ -70,6 +76,27 @@ export default function SkillsLibraryPage() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  const handleRunBenchmark = async () => {
+    try {
+      setBenchmarkRunning(true);
+      setBanner(null);
+      const res = await evaluateExcelSkills();
+      const items = res.fixtures || res.results || [];
+      const totalMs = Math.round(
+        res.duration_ms ?? items.reduce((sum, item) => sum + (item.duration_ms || 0), 0)
+      );
+      setBenchmarkResult({ ...res, duration_ms: totalMs });
+      setBanner({
+        type: res.all_passed ? 'success' : 'warning',
+        text: `Skills Benchmark finished: ${res.fixtures_passed}/${res.fixtures_run} fixtures passed (${Math.round((res.overall_accuracy || 0) * 100)}% accuracy in ${totalMs}ms).`,
+      });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setBenchmarkRunning(false);
+    }
+  };
 
   const handleLearnWorkbook = async (e) => {
     e.preventDefault();
@@ -157,14 +184,66 @@ export default function SkillsLibraryPage() {
             Learn column hierarchy, formats, formula patterns, and naming rules from completed workbooks — without copying old business rows.
           </p>
         </div>
-        <button className="btn btn-secondary" onClick={refresh} disabled={loading}>
-          <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn btn-primary" onClick={handleRunBenchmark} disabled={benchmarkRunning}>
+            <Play size={14} /> {benchmarkRunning ? 'Running Benchmark...' : 'Run Skills Benchmark'}
+          </button>
+          <button className="btn btn-secondary" onClick={refresh} disabled={loading}>
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh
+          </button>
+        </div>
       </div>
 
       {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
 
+      {benchmarkResult && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+            <h3 className="card-title" style={{ marginBottom: 0 }}>
+              Operational Skills Benchmark Results
+            </h3>
+            <span className={`badge ${benchmarkResult.all_passed ? 'badge-success' : 'badge-warning'}`}>
+              {benchmarkResult.fixtures_passed}/{benchmarkResult.fixtures_run} PASSED · {Math.round((benchmarkResult.overall_accuracy || 0) * 100)}% ACCURACY · {benchmarkResult.duration_ms}ms
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+            {(benchmarkResult.fixtures || benchmarkResult.results || []).map((fr) => {
+              const metricAcc = fr.accuracy ?? (
+                fr.metrics
+                  ? (
+                      (fr.metrics.field_extraction_accuracy || 0) +
+                      (fr.metrics.column_mapping_accuracy || 0) +
+                      (fr.metrics.row_reconstruction_accuracy || 0) +
+                      (fr.metrics.data_type_accuracy || 0) +
+                      (fr.metrics.formula_correctness || 0) +
+                      (fr.metrics.formatting_correctness || 0) +
+                      (fr.metrics.excel_write_accuracy || 0)
+                    ) / 7
+                  : 1
+              );
+              return (
+                <div key={fr.fixture_name || fr.fixture} style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-subtle)', fontSize: '0.8rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <strong>{fr.fixture_name || fr.fixture}</strong>
+                    <span className={`badge ${fr.passed ? 'badge-success' : 'badge-danger'}`}>{fr.passed ? 'PASSED' : 'FAILED'}</span>
+                  </div>
+                  <div style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    Accuracy: {Math.round(metricAcc * 100)}% · Duration: {fr.duration_ms}ms
+                  </div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>{fr.details}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-label">Operational Engine Skills</div>
+          <div className="kpi-value">{coreCatalog.length || 13}</div>
+          <div className="kpi-sub">OCR, Layout, Types, Formulas &amp; QC</div>
+        </div>
         <div className="kpi-card">
           <div className="kpi-label">Learned Skill Templates</div>
           <div className="kpi-value">{summary.total}</div>
@@ -181,6 +260,28 @@ export default function SkillsLibraryPage() {
           <div className="kpi-sub">Requires operator review</div>
         </div>
       </div>
+
+      {coreCatalog.length > 0 && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <h3 className="card-title">Built-in Operational Excel Intelligence Skills ({coreCatalog.length})</h3>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+            {coreCatalog.map((skill) => (
+              <div key={skill.id} style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 4 }}>
+                  <strong style={{ fontSize: '0.86rem' }}>{skill.name}</strong>
+                  <span className="meta-tag">{skill.category}</span>
+                </div>
+                <p style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', marginBottom: 6 }}>{skill.description}</p>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {(skill.capabilities || []).map((cap) => (
+                    <span key={cap} className="meta-tag">{cap}</span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Learn Conventions from Reference Workbook */}
       <div className="card" style={{ marginBottom: 18 }}>

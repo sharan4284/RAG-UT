@@ -6,6 +6,12 @@ import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { analyzeRailwaySignalImage, type SignalImageAnalysisResult } from './railwaySignalCv.ts';
 import { analyzeImageWithSelfHostedVlm, getSelfHostedInferenceConfig } from './localInference.ts';
+import {
+  reconstructLayoutAndTablesFromOcr,
+  runLocalOcrOnImage,
+  type ImageQualityReport,
+  type OcrBBox,
+} from './ocrEngine.ts';
 import type { DiagramRecord, DocumentPage, ExtractedTableRecord } from './store.ts';
 
 export class PDFPasswordRequiredError extends Error {
@@ -58,6 +64,14 @@ export interface ParsedDocumentOutput {
   }>;
   failedPages: Array<{ page: number; error: string }>;
   contentHash: string;
+  keyValues?: Array<{ key: string; value: string; page: number; bbox?: OcrBBox; confidence?: number }>;
+  imageQuality?: ImageQualityReport;
+  timings: {
+    preprocessing_ms: number;
+    ocr_ms: number;
+    vision_ms: number;
+    table_reconstruction_ms: number;
+  };
 }
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff']);
@@ -454,11 +468,36 @@ async function parsePdfWithPdfJs(
 
       let pageText = pageLines.join('\n').trim();
       let ocrEngine = 'pdfjs_coordinate_extractor';
+      let embeddedOcrTables: Omit<ExtractedTableRecord, 'id' | 'document_id'>[] = [];
       if (!pageText) {
         const recovered = recoverScannedPdfStreamText(fileBuffer);
         if (recovered.length > 0) {
           pageText = recovered.join('\n');
           ocrEngine = 'local_scanned_pdf_stream_ocr';
+        } else {
+          // Extract embedded JPEG / PNG image streams inside scanned image-only PDFs and run local OCR
+          const embeddedImages = extractEmbeddedImagesFromPdfBytes(fileBuffer);
+          const targetImg = embeddedImages[p - 1] || embeddedImages[0];
+          if (targetImg) {
+            try {
+              const ocrRes = await runLocalOcrOnImage(targetImg);
+              if (ocrRes.text.trim()) {
+                pageText = ocrRes.text.trim();
+                ocrEngine = ocrRes.provider;
+                const layout = reconstructLayoutAndTablesFromOcr({
+                  ocr: ocrRes,
+                  pageNumber: p,
+                  startTableIdx: tableIdx,
+                });
+                if (layout.tables.length > 0) {
+                  embeddedOcrTables = layout.tables;
+                  tableIdx += embeddedOcrTables.length;
+                }
+              }
+            } catch {
+              // ignore OCR error on unreadable embedded image
+            }
+          }
         }
       }
 
@@ -473,6 +512,10 @@ async function parsePdfWithPdfJs(
         image_path: previewPath,
         confidence: pageText.length > 0 ? 0.96 : 0.6,
       });
+
+      if (embeddedOcrTables.length > 0) {
+        tables.push(...embeddedOcrTables);
+      }
 
       // Extract tables: prefer delimiter-detected tables (which support multiple distinct tables per page),
       // falling back to coordinate XY grid when no pipe/tsv/column-aligned tables are detected.
@@ -562,6 +605,15 @@ export async function parseUploadedDocument(params: {
   const signalAnalyses: ParsedDocumentOutput['signalAnalyses'] = [];
   const failedPages: Array<{ page: number; error: string }> = [];
 
+  const keyValues: NonNullable<ParsedDocumentOutput['keyValues']> = [];
+  let imageQuality: ImageQualityReport | undefined;
+  const timings = {
+    preprocessing_ms: 0,
+    ocr_ms: 0,
+    vision_ms: 0,
+    table_reconstruction_ms: 0,
+  };
+
   if (IMAGE_EXTS.has(ext)) {
     // Preserve unaltered original image for audit & human railway signal review
     const preservedName = `original_page_1${ext === '.jpeg' ? '.jpg' : ext}`;
@@ -570,10 +622,64 @@ export async function parseUploadedDocument(params: {
 
     // Also render PNG preview copy for browser display (handles TIFF/BMP reliably)
     const previewPath = path.join(docOutDir, 'page_1.png');
-    await sharp(filePath).png().toFile(previewPath);
+    await sharp(filePath).rotate().png().toFile(previewPath);
     const imageUrl = `/outputs/doc_${documentId}/page_1.png`;
 
-    const cvResult = await analyzeRailwaySignalImage(preservedPath, filename, '');
+    // Step 1-3: Image Preprocessing + Local Offline Tesseract OCR with Word/Line BBoxes
+    const ocrResult = await runLocalOcrOnImage(preservedPath).catch(() => null);
+    if (ocrResult) {
+      imageQuality = ocrResult.quality;
+      timings.preprocessing_ms = ocrResult.quality.preprocessing_ms;
+      timings.ocr_ms = ocrResult.ocr_ms;
+    }
+
+    // Step 2 & 5: Layout Detection + Bounding-Box Table Reconstruction from OCR
+    const layoutResult = ocrResult
+      ? reconstructLayoutAndTablesFromOcr({ ocr: ocrResult, pageNumber: 1, startTableIdx: 1 })
+      : null;
+    if (layoutResult) {
+      timings.table_reconstruction_ms = layoutResult.table_reconstruction_ms;
+      for (const kv of layoutResult.key_values) {
+        keyValues.push({
+          key: kv.key,
+          value: kv.value,
+          page: 1,
+          bbox: kv.bbox,
+          confidence: kv.confidence,
+        });
+      }
+      if (layoutResult.tables.length > 0) {
+        tables.push(...layoutResult.tables);
+      }
+    }
+
+    // Step 4: Local CV Vision Understanding for Railway Signals & Diagrams + Label Matching
+    const cvResult = await analyzeRailwaySignalImage(
+      preservedPath,
+      filename,
+      ocrResult?.text || ''
+    );
+    timings.vision_ms = cvResult.processing_ms;
+
+    // Associate OCR-detected spatial signal ID labels to nearest signal head bbox
+    if (layoutResult?.signal_labels?.length && cvResult.heads.length > 0) {
+      for (const head of cvResult.heads) {
+        const hCx = head.bbox.x + head.bbox.w / 2;
+        const hCy = head.bbox.y + head.bbox.h / 2;
+        const nearest = [...layoutResult.signal_labels]
+          .map((lbl) => {
+            const lCx = (lbl.bbox.x0 + lbl.bbox.x1) / 2;
+            const lCy = (lbl.bbox.y0 + lbl.bbox.y1) / 2;
+            return { lbl, dist: Math.hypot(hCx - lCx, hCy - lCy) };
+          })
+          .sort((a, b) => a.dist - b.dist)[0];
+        if (nearest && (!head.signal_id || head.signal_id === 'UNREAD')) {
+          head.signal_id = nearest.lbl.label;
+          head.extracted_text = [head.extracted_text, nearest.lbl.label].filter(Boolean).join(' · ');
+        }
+      }
+    }
+
     const vlmCfg = getSelfHostedInferenceConfig();
     let vlmResult: Awaited<ReturnType<typeof analyzeImageWithSelfHostedVlm>> = null;
     if (vlmCfg.configured) {
@@ -582,9 +688,9 @@ export async function parseUploadedDocument(params: {
         imageBuffer: fs.readFileSync(preservedPath),
         mimeType: mime,
         filename,
-        ocrHint: cvResult.summary_description,
+        ocrHint: [ocrResult?.text, cvResult.summary_description].filter(Boolean).join('\n'),
       });
-      if (vlmResult?.tables?.length) {
+      if (vlmResult?.tables?.length && tables.length === 0) {
         let tblNum = tables.length + 1;
         for (const t of vlmResult.tables) {
           if (t.headers.length > 0 && t.rows.length > 0) {
@@ -616,7 +722,12 @@ export async function parseUploadedDocument(params: {
       }
     }
 
-    if (cvResult.is_railway_signal_scene) {
+    // Treat genuine railway scenes cleanly (but don't turn a plain white/colored table badge into a fake railway signal!)
+    const ocrLooksLikeCostOrInvoice =
+      Boolean(ocrResult?.text) &&
+      /\b(invoice|subtotal|grand\s*total|unit\s*price|qty|quantity|amount|rate|boq|estimate)\b/i.test(ocrResult!.text) &&
+      !/\b(signal|aspect|interlocking|mast|track circuit|shunt)\b/i.test(`${filename} ${ocrResult!.text}`);
+    if (cvResult.is_railway_signal_scene && !ocrLooksLikeCostOrInvoice) {
       signalAnalyses.push({
         page: 1,
         imageUrl,
@@ -624,8 +735,19 @@ export async function parseUploadedDocument(params: {
       });
     }
 
-    const summaryLines = [cvResult.summary_description, vlmResult?.extracted_text || '', vlmResult?.summary || ''].filter(Boolean);
-    const activeHeads = signalAnalyses[0]?.result.heads || cvResult.heads;
+    // Fallback delimiter parser on raw OCR text if spatial column projection didn't already capture tables
+    if (tables.length === 0 && ocrResult?.text) {
+      const delimiterTables = detectTextTables(ocrResult.text, 1, 1);
+      if (delimiterTables.length > 0) tables.push(...delimiterTables);
+    }
+
+    const summaryLines = [
+      ocrResult?.text || '',
+      cvResult.is_railway_signal_scene && !ocrLooksLikeCostOrInvoice ? cvResult.summary_description : '',
+      vlmResult?.extracted_text || '',
+      vlmResult?.summary || '',
+    ].filter(Boolean);
+    const activeHeads = signalAnalyses[0]?.result.heads || [];
     for (const h of activeHeads) {
       summaryLines.push(
         `Signal Head #${h.signal_head_number}: ID=${h.signal_id || 'UNREAD'}, Aspect=${h.visible_light_color}, Illumination=${h.illumination_status}, Type=${h.signal_type}, Confidence=${Math.round(h.confidence_score * 100)}%, Status=${h.verification_status}`
@@ -633,7 +755,15 @@ export async function parseUploadedDocument(params: {
     }
 
     const pageText = summaryLines.join('\n');
-    const usedEngine = vlmResult ? `${cvResult.provider}+${vlmCfg.visionModel}` : cvResult.provider;
+    const usedEngine = [
+      ocrResult ? ocrResult.provider : '',
+      activeHeads.length > 0 ? cvResult.provider : '',
+      vlmResult ? vlmCfg.visionModel : '',
+    ]
+      .filter(Boolean)
+      .join('+') || cvResult.provider;
+    const textSymbols = extractDiagramSymbolsFromText(pageText);
+
     pages.push({
       page: 1,
       text: pageText,
@@ -641,7 +771,7 @@ export async function parseUploadedDocument(params: {
       ocr_engine: usedEngine,
       image_path: previewPath,
       original_image_path: preservedPath,
-      confidence: activeHeads[0]?.confidence_score ?? 0.88,
+      confidence: activeHeads[0]?.confidence_score ?? ocrResult?.confidence ?? 0.88,
     });
 
     diagrams.push({
@@ -650,14 +780,31 @@ export async function parseUploadedDocument(params: {
       url: imageUrl,
       provider: usedEngine,
       analysis: {
-        diagram_type: signalAnalyses.length > 0 ? 'railway_signal_vision' : 'uploaded_image_inspection',
-        confidence: activeHeads[0]?.confidence_score ?? 0.85,
-        description: vlmResult?.summary || cvResult.summary_description,
-        symbols: activeHeads.map((h) => ({
-          designator: h.signal_id || `HEAD-${h.signal_head_number}`,
-          symbol_name: `${h.visible_light_color} (${h.illumination_status})`,
-        })),
-        labels: cvResult.boards.map((b) => `${b.board_type} (${b.dominant_color})`),
+        diagram_type:
+          signalAnalyses.length > 0
+            ? 'railway_signal_vision'
+            : tables.length > 0
+              ? 'document_table_ocr'
+              : textSymbols.length >= 2
+                ? 'technical_diagram_ocr'
+                : 'uploaded_image_inspection',
+        confidence: activeHeads[0]?.confidence_score ?? ocrResult?.confidence ?? 0.85,
+        description:
+          vlmResult?.summary ||
+          (tables.length > 0
+            ? `Extracted ${tables.length} structured table(s) and ${pages[0].word_count} OCR words from image.`
+            : cvResult.summary_description),
+        symbols:
+          activeHeads.length > 0
+            ? activeHeads.map((h) => ({
+                designator: h.signal_id || `HEAD-${h.signal_head_number}`,
+                symbol_name: `${h.visible_light_color} (${h.illumination_status})`,
+              }))
+            : textSymbols,
+        labels:
+          cvResult.boards.length > 0
+            ? cvResult.boards.map((b) => `${b.board_type} (${b.dominant_color})`)
+            : layoutResult?.headings || [],
       },
     });
   } else if (ext === '.pdf') {
@@ -848,5 +995,43 @@ export async function parseUploadedDocument(params: {
     signalAnalyses,
     failedPages,
     contentHash,
+    keyValues,
+    imageQuality,
+    timings,
   };
+}
+
+function extractEmbeddedImagesFromPdfBytes(pdfBuf: Buffer): Buffer[] {
+  const images: Buffer[] = [];
+  // Scan for embedded JPEG streams (FF D8 FF ... FF D9)
+  let pos = 0;
+  while (pos < pdfBuf.length - 4 && images.length < 8) {
+    const start = pdfBuf.indexOf(Buffer.from([0xff, 0xd8, 0xff]), pos);
+    if (start === -1) break;
+    const end = pdfBuf.indexOf(Buffer.from([0xff, 0xd9]), start + 3);
+    if (end === -1) break;
+    const slice = pdfBuf.subarray(start, end + 2);
+    if (slice.length > 512) {
+      images.push(Buffer.from(slice));
+    }
+    pos = end + 2;
+  }
+  // Scan for embedded PNG streams if no JPEGs found
+  if (images.length === 0) {
+    pos = 0;
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngEnd = Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+    while (pos < pdfBuf.length - 16 && images.length < 8) {
+      const start = pdfBuf.indexOf(pngSig, pos);
+      if (start === -1) break;
+      const end = pdfBuf.indexOf(pngEnd, start + 8);
+      if (end === -1) break;
+      const slice = pdfBuf.subarray(start, end + 8);
+      if (slice.length > 256) {
+        images.push(Buffer.from(slice));
+      }
+      pos = end + 8;
+    }
+  }
+  return images;
 }

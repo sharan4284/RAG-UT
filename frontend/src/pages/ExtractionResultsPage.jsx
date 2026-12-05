@@ -363,6 +363,37 @@ export default function ExtractionResultsPage() {
         </div>
       )}
 
+      {(docDetail?.quality_report || docDetail?.skills_applied?.length > 0) && (
+        <div className="card" style={{ marginBottom: 14, padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.8rem' }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <strong>Excel Intelligence &amp; Quality Audit:</strong>
+              {docDetail?.quality_report && (
+                <span className="meta-tag">
+                  Avg Conf {Math.round((docDetail.quality_report.overall_confidence || 0) * 100)}%
+                </span>
+              )}
+              {docDetail?.stage_timings_ms?.total_ms !== undefined && (
+                <span className="meta-tag">{Math.round(docDetail.stage_timings_ms.total_ms)}ms total</span>
+              )}
+              {(docDetail?.skills_applied || []).map((sk) => (
+                <span key={sk} className="meta-tag">{sk}</span>
+              ))}
+            </div>
+            {docDetail?.quality_report?.total_reconciliation_note && (
+              <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                {docDetail.quality_report.total_reconciliation_note}
+              </span>
+            )}
+          </div>
+          {(docDetail?.quality_report?.warnings || []).length > 0 && (
+            <div style={{ fontSize: '0.77rem', color: 'var(--warning-text)' }}>
+              {docDetail.quality_report.warnings.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
       {!docDetail ? (
         <div className="card empty-state">Upload and select a document to view extracted tables and data.</div>
       ) : (
@@ -426,6 +457,7 @@ export default function ExtractionResultsPage() {
                   <select className="input" style={{ width: 'auto' }} value={provenanceFilter} onChange={(e) => setProvenanceFilter(e.target.value)}>
                     <option value="all">All Origins</option>
                     <option value="document_extracted">Document Extracted</option>
+                    <option value="calculated">Calculated</option>
                     <option value="reference_retrieved">Reference Retrieved</option>
                     <option value="ai_inferred">AI Inferred</option>
                     <option value="uncertain">Uncertain</option>
@@ -462,11 +494,13 @@ export default function ExtractionResultsPage() {
                         const originLabel =
                           origin === 'reference_retrieved'
                             ? 'Ref Dataset'
-                            : origin === 'ai_inferred'
-                              ? 'AI Inferred'
-                              : origin === 'uncertain'
-                                ? 'Uncertain'
-                                : 'Doc Extracted';
+                            : origin === 'calculated'
+                              ? 'Calculated'
+                              : origin === 'ai_inferred'
+                                ? 'AI Inferred'
+                                : origin === 'uncertain'
+                                  ? 'Uncertain'
+                                  : 'Doc Extracted';
                         return (
                           <tr key={r.id}>
                             <td>

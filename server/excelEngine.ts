@@ -171,10 +171,15 @@ export function parseTypedExcelValue(
     return { value: s, numFmt: '@', isNumeric: false };
   }
   const isTextIdHeader =
-    /\b(id|code|no|number|phone|signal|date|ref|gst|pan|ifsc|technical)\b/.test(h) &&
+    /\b(id|code|no|number|phone|signal|ref|gst|pan|ifsc|technical)\b/.test(h) &&
     !/\b(item\s*no|qty|quantity|amount|rate|price|total|tax|subtotal|cost)\b/.test(h);
   if (isTextIdHeader) {
     return { value: s, numFmt: '@', isNumeric: false };
+  }
+
+  // Boolean values
+  if (/^(true|false|yes|no)$/i.test(s) && /\b(status|active|approved|valid|flag|enabled|bool)\b/.test(h)) {
+    return { value: /^true|yes$/i.test(s), isNumeric: false };
   }
 
   // Percentage values e.g. 18% or 18.5%
@@ -225,6 +230,34 @@ export function parseTypedExcelValue(
     if (!Number.isNaN(d.getTime())) {
       return { value: d, numFmt: 'yyyy-mm-dd', isNumeric: false };
     }
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY dates
+  const dmyMatch = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec(s);
+  if (dmyMatch && /\b(date|issued|due|period|time)\b/.test(h)) {
+    const day = Number(dmyMatch[1]);
+    const mon = Number(dmyMatch[2]);
+    const yr = Number(dmyMatch[3]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      const d = new Date(Date.UTC(yr, mon - 1, day));
+      if (!Number.isNaN(d.getTime())) {
+        return { value: d, numFmt: 'yyyy-mm-dd', isNumeric: false };
+      }
+    }
+  }
+
+  // DD-MMM-YYYY dates (e.g. 05-Dec-2026)
+  const dMmmY = /^(\d{1,2})[-\s](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-\s](\d{4})$/i.exec(s);
+  if (dMmmY) {
+    const d = new Date(`${dMmmY[1]} ${dMmmY[2]} ${dMmmY[3]} UTC`);
+    if (!Number.isNaN(d.getTime())) {
+      return { value: d, numFmt: 'yyyy-mm-dd', isNumeric: false };
+    }
+  }
+
+  // Time values HH:MM or HH:MM:SS
+  if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(s) && /\b(time|timestamp|hour)\b/.test(h)) {
+    return { value: s, numFmt: '@', isNumeric: false };
   }
 
   return { value: s, isNumeric: false };
@@ -308,15 +341,21 @@ function applyProfessionalSheetStyling(
     }
   }
 
-  // Style data rows + auto-calculate column widths
+  // Style data rows + dynamic row heights + alternating shading + auto-calculate column widths
   const widths = headers.map((h) => Math.max(12, h.length + 4));
   const scanRows = Math.min(ws.rowCount, 500);
   for (let r = 2; r <= scanRows; r++) {
     const row = ws.getRow(r);
+    let maxWrappedLines = 1;
+    const isTotalFooter = /\b(total|grand total|subtotal)\b/i.test(
+      `${cellToString(row.getCell(1))} ${cellToString(row.getCell(2))}`
+    );
     for (let c = 1; c <= headers.length; c++) {
       const cell = row.getCell(c);
       const txt = cellToString(cell);
       widths[c - 1] = Math.min(48, Math.max(widths[c - 1], txt.length + 4));
+      const estLines = txt.split(/\r?\n/).reduce((acc, part) => acc + Math.max(1, Math.ceil(part.length / 40)), 0);
+      if (estLines > maxWrappedLines) maxWrappedLines = estLines;
       if (!cell.border) {
         cell.border = {
           top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
@@ -325,14 +364,24 @@ function applyProfessionalSheetStyling(
           right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
         };
       }
+      if (!isTotalFooter && r % 2 === 0 && !cell.fill) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFF8FAFC' },
+        };
+      }
       if (!cell.alignment) {
         const isNum = typeof cell.value === 'number' || (cell.value && typeof cell.value === 'object' && 'formula' in cell.value);
         cell.alignment = {
           vertical: 'middle',
           horizontal: isNum ? 'right' : 'left',
-          wrapText: txt.length > 40,
+          wrapText: txt.length > 40 || txt.includes('\n'),
         };
       }
+    }
+    if (!row.height && maxWrappedLines > 1) {
+      row.height = Math.max(20, Math.min(96, 16 * maxWrappedLines + 4));
     }
   }
 
@@ -340,7 +389,7 @@ function applyProfessionalSheetStyling(
     ws.getColumn(c).width = widths[c - 1];
   }
 
-  // Freeze Row (defaults to Row 1) and add AutoFilter
+  // Freeze Row (defaults to Row 1), AutoFilter, and Print Page Setup
   const freezeSplit = Math.max(1, Number(options.skillStyling?.freeze_row ?? 1));
   ws.views = [{ state: 'frozen', ySplit: freezeSplit }];
   if (options.skillStyling?.auto_filter !== false) {
@@ -349,6 +398,13 @@ function applyProfessionalSheetStyling(
       to: { row: 1, column: headers.length },
     };
   }
+  ws.pageSetup = {
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    orientation: headers.length > 6 ? 'landscape' : 'portrait',
+    printTitlesRow: '1:1',
+  };
 }
 
 function colIndexToLetterStatic(colIndex: number): string {
@@ -484,6 +540,150 @@ export async function createOrEnsureWorkbook(
     fs.renameSync(tmp, filePath);
     return inspectWorkbook(filePath, worksheetName);
   });
+}
+
+export async function renameWorksheetInWorkbook(
+  filePath: string,
+  oldName: string,
+  newName: string
+): Promise<WorkbookInspection> {
+  return withAsyncLock(`file:${path.resolve(filePath)}`, async () => {
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Workbook not found: ${path.basename(filePath)}`);
+    }
+    const cleanNew =
+      String(newName || '')
+        .replace(/[\[\]*?:/\\]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 31) || 'Renamed_Sheet';
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(filePath);
+    const ws = wb.getWorksheet(oldName);
+    if (!ws) {
+      throw new Error(`Worksheet "${oldName}" does not exist.`);
+    }
+    const duplicate = wb.worksheets.find(
+      (s) => s.id !== ws.id && s.name.trim().toLowerCase() === cleanNew.toLowerCase()
+    );
+    if (duplicate) {
+      throw new Error(`Worksheet "${cleanNew}" already exists.`);
+    }
+    ws.name = cleanNew;
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    await wb.xlsx.writeFile(tmp);
+    fs.renameSync(tmp, filePath);
+    return inspectWorkbook(filePath, cleanNew);
+  });
+}
+
+export type ExcelFormulaKind =
+  | 'SUM'
+  | 'SUBTOTAL'
+  | 'AVERAGE'
+  | 'MIN'
+  | 'MAX'
+  | 'COUNT'
+  | 'COUNTA'
+  | 'IF'
+  | 'IFS'
+  | 'AND'
+  | 'OR'
+  | 'IFERROR'
+  | 'ROUND'
+  | 'ROUNDUP'
+  | 'ROUNDDOWN'
+  | 'SUMIF'
+  | 'SUMIFS'
+  | 'COUNTIF'
+  | 'COUNTIFS'
+  | 'VLOOKUP'
+  | 'XLOOKUP'
+  | 'INDEX_MATCH'
+  | 'CONCAT'
+  | 'TEXT'
+  | 'DATE'
+  | 'TAX'
+  | 'QTY_RATE'
+  | 'RUNNING_TOTAL';
+
+const SUPPORTED_EXCEL_FORMULA_NAMES = new Set([
+  'SUM',
+  'SUBTOTAL',
+  'AVERAGE',
+  'MIN',
+  'MAX',
+  'COUNT',
+  'COUNTA',
+  'IF',
+  'IFS',
+  'AND',
+  'OR',
+  'IFERROR',
+  'ROUND',
+  'ROUNDUP',
+  'ROUNDDOWN',
+  'SUMIF',
+  'SUMIFS',
+  'COUNTIF',
+  'COUNTIFS',
+  'VLOOKUP',
+  'XLOOKUP',
+  'INDEX',
+  'MATCH',
+  'CONCAT',
+  'TEXT',
+  'DATE',
+]);
+
+export function generateExcelFormula(kind: ExcelFormulaKind, args: string[]): string {
+  const cleanArgs = args.map((a) => String(a || '').trim()).filter(Boolean);
+  switch (kind) {
+    case 'INDEX_MATCH': {
+      const [returnRange, lookupVal, lookupRange] = cleanArgs;
+      return `=INDEX(${returnRange || 'B2:B10'},MATCH(${lookupVal || 'A2'},${lookupRange || 'A2:A10'},0))`;
+    }
+    case 'TAX': {
+      const [amtCell, rateExpr] = cleanArgs;
+      return `=ROUND(${amtCell || 'D2'}*${rateExpr || '0.18'},2)`;
+    }
+    case 'QTY_RATE': {
+      const [qtyCell, rateCell] = cleanArgs;
+      return `=ROUND(${qtyCell || 'B2'}*${rateCell || 'C2'},2)`;
+    }
+    case 'RUNNING_TOTAL': {
+      const [colLetter, rowNum] = cleanArgs;
+      const col = colLetter || 'D';
+      const row = Number(rowNum || 2);
+      return row <= 2 ? `=${col}2` : `=SUM($${col}$2:${col}${row})`;
+    }
+    default:
+      return `=${kind}(${cleanArgs.join(',')})`;
+  }
+}
+
+export function validateFormulaSyntax(formula: string): { valid: boolean; reason?: string; functionsUsed: string[] } {
+  const s = String(formula || '').trim();
+  if (!s.startsWith('=')) {
+    return { valid: false, reason: 'Formula must start with "="', functionsUsed: [] };
+  }
+  let depth = 0;
+  let inQuotes = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    if (inQuotes) continue;
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (depth < 0) return { valid: false, reason: 'Unbalanced closing parenthesis', functionsUsed: [] };
+  }
+  if (depth !== 0) return { valid: false, reason: 'Unbalanced parentheses', functionsUsed: [] };
+  const fnMatches = Array.from(s.matchAll(/\b([A-Z][A-Z0-9_.]+)\s*\(/g)).map((m) => m[1].toUpperCase());
+  const unsupported = fnMatches.filter((fn) => !SUPPORTED_EXCEL_FORMULA_NAMES.has(fn));
+  if (unsupported.length > 0) {
+    return { valid: false, reason: `Unsupported formula function(s): ${unsupported.join(', ')}`, functionsUsed: fnMatches };
+  }
+  return { valid: true, functionsUsed: fnMatches };
 }
 
 export async function inspectWorkbook(
@@ -644,6 +844,7 @@ export async function writeRowsToWorkbook(params: {
   duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
   createMissingColumns?: boolean;
   skillStyling?: ExcelSkillStylingConfig;
+  cellWarnings?: Record<string, string>;
 }): Promise<ExcelWriteResult> {
   return withAsyncLock(`file:${path.resolve(params.filePath)}`, async () => {
     const {
@@ -655,6 +856,7 @@ export async function writeRowsToWorkbook(params: {
       duplicateHandling = 'update_existing',
       createMissingColumns = true,
       skillStyling,
+      cellWarnings = {},
     } = params;
 
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -743,7 +945,22 @@ export async function writeRowsToWorkbook(params: {
     let duplicatesSkipped = 0;
     const writtenCheckTargets: Array<{ rowNum: number; expected: string[] }> = [];
 
-    for (const rowObj of rows) {
+    const applyWarningIfPresent = (cell: ExcelJS.Cell, srcRowIndex: number, hdrName: string, srcField?: string) => {
+      const note =
+        cellWarnings[`${srcRowIndex}:${hdrName}`] ||
+        (srcField ? cellWarnings[`${srcRowIndex}:${srcField}`] : undefined);
+      if (note) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFFEF3C7' },
+        };
+        cell.note = note;
+      }
+    };
+
+    for (let srcRowIdx = 0; srcRowIdx < rows.length; srcRowIdx++) {
+      const rowObj = rows[srcRowIdx];
       const mappedVals = effectiveHeaders.map((hdr) => {
         const srcField = effectiveMapping[hdr];
         return srcField ? String(rowObj[srcField] ?? '') : '';
@@ -786,6 +1003,7 @@ export async function writeRowsToWorkbook(params: {
           } else if (typed.numFmt) {
             cell.numFmt = typed.numFmt;
           }
+          applyWarningIfPresent(cell, srcRowIdx, hdrName, effectiveMapping[hdrName]);
         });
         targetRow.commit();
         existingFingerprints.add(fp);
@@ -810,6 +1028,7 @@ export async function writeRowsToWorkbook(params: {
         } else if (typed.numFmt) {
           cell.numFmt = typed.numFmt;
         }
+        applyWarningIfPresent(cell, srcRowIdx, hdrName, effectiveMapping[hdrName]);
       });
       addedRow.commit();
       existingFingerprints.add(fp);

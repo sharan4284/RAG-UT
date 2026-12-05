@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ExtractedDataRecord,
   PersistentStore,
+  PipelineStageTimings,
   ProcessingJobRecord,
   RailwaySignalRecord,
   UnifiedSyncStatusRecord,
@@ -15,6 +17,7 @@ import {
   invalidateBm25Cache,
   mapSignalAspectAndStatus,
   runHybridRagQuery,
+  validateExtractedDataset,
 } from './ragEngine.ts';
 import {
   buildUniqueWorksheetName,
@@ -26,7 +29,11 @@ import {
   writeRowsToWorkbook,
 } from './excelEngine.ts';
 import { searchApprovedReferenceDatasets } from './datasetEngine.ts';
-import { matchApprovedSkillsForDomain } from './skillsEngine.ts';
+import {
+  getApprovedColumnAliases,
+  matchApprovedSkillsForDomain,
+  selectSkillsForDocument,
+} from './skillsEngine.ts';
 
 export const CANONICAL_PROCESSING_STAGES = [
   'UPLOADED',
@@ -45,6 +52,7 @@ export function mapStageToCanonicalStage(stage: string): string {
       return 'UPLOADED';
     case 'validating':
       return 'VALIDATING';
+    case 'preprocessing':
     case 'reading':
     case 'ocr':
     case 'vision_analysis':
@@ -275,7 +283,8 @@ export class BackgroundJobWorker {
     status: 'running' | 'completed' | 'failed' | 'needs_review',
     message: string,
     progressPercent: number,
-    syncStatus?: string
+    syncStatus?: string,
+    extraData?: Record<string, unknown>
   ): void {
     const ts = new Date().toISOString();
     const canonicalStage = mapStageToCanonicalStage(stage);
@@ -298,6 +307,7 @@ export class BackgroundJobWorker {
         progress_percent: progressPercent,
         sync_status: job.sync_status,
         canonical_stage: canonicalStage,
+        ...(extraData || {}),
       },
     });
   }
@@ -379,8 +389,44 @@ export class BackgroundJobWorker {
       doc.failed_pages = parsed.failedPages;
       this.store.state.documentPages[String(doc.id)] = parsed.pages;
 
+      if (parsed.imageQuality) {
+        doc.image_quality = {
+          is_low_resolution: parsed.imageQuality.is_low_resolution,
+          is_blurry: parsed.imageQuality.is_blurry,
+          warnings: parsed.imageQuality.warnings,
+        };
+      }
+      const timings: PipelineStageTimings = {
+        preprocessing_ms: parsed.timings.preprocessing_ms,
+        ocr_ms: parsed.timings.ocr_ms,
+        vision_ms: parsed.timings.vision_ms,
+        table_reconstruction_ms: parsed.timings.table_reconstruction_ms,
+      };
+      doc.stage_timings_ms = timings;
+      job.stage_timings_ms = timings;
+
+      this.recordStage(
+        job,
+        'preprocessing',
+        parsed.imageQuality?.warnings.length ? 'needs_review' : 'completed',
+        parsed.imageQuality?.warnings.length
+          ? `Image preprocessed (${timings.preprocessing_ms}ms): ${parsed.imageQuality.warnings[0]}`
+          : `Document preprocessed cleanly (${timings.preprocessing_ms}ms).`,
+        22,
+        undefined,
+        { stage_timings_ms: timings, image_quality: doc.image_quality }
+      );
       this.recordStage(job, 'reading', 'completed', `Read ${doc.page_count} page(s) cleanly.`, 26);
-      this.recordStage(job, 'ocr', 'completed', `Local OCR/text extractor completed (${parsed.pages.reduce((s, p) => s + p.word_count, 0)} words).`, 34);
+      const usedLocalOcr = parsed.pages.some((p) => /tesseract/i.test(p.ocr_engine || ''));
+      this.recordStage(
+        job,
+        'ocr',
+        'completed',
+        `${usedLocalOcr ? 'Local Tesseract OCR' : 'Text extractor'} completed (${parsed.pages.reduce((s, p) => s + p.word_count, 0)} words in ${timings.ocr_ms}ms).`,
+        34,
+        undefined,
+        { stage_timings_ms: timings }
+      );
 
       const storedTables = parsed.tables.map((t) => ({
         id: this.store.nextId('table'),
@@ -389,7 +435,15 @@ export class BackgroundJobWorker {
       }));
       this.store.state.tables.push(...storedTables);
       doc.tables_detected = storedTables.length;
-      this.recordStage(job, 'table_extraction', 'completed', `Detected ${storedTables.length} structured table(s).`, 42);
+      this.recordStage(
+        job,
+        'table_extraction',
+        'completed',
+        `Detected ${storedTables.length} structured table(s) (${timings.table_reconstruction_ms}ms).`,
+        42,
+        undefined,
+        { stage_timings_ms: timings }
+      );
 
       const storedDiagrams = parsed.diagrams.map((d) => ({
         id: this.store.nextId('diagram'),
@@ -439,9 +493,11 @@ export class BackgroundJobWorker {
         'vision_analysis',
         storedSignals.length > 0 ? 'needs_review' : 'completed',
         storedSignals.length > 0
-          ? `Vision detected ${storedSignals.length} railway signal head(s) (${storedSignals.map((s) => s.visible_light_color).join(', ')}).`
-          : `Vision inspected ${storedDiagrams.length} diagram(s).`,
-        52
+          ? `Vision detected ${storedSignals.length} railway signal head(s) (${storedSignals.map((s) => s.visible_light_color).join(', ')}) in ${timings.vision_ms}ms.`
+          : `Vision inspected ${storedDiagrams.length} diagram(s) (${timings.vision_ms}ms).`,
+        52,
+        undefined,
+        { stage_timings_ms: timings }
       );
 
       // Classify domain + build structure-aware chunks + 384-d embeddings
@@ -464,6 +520,7 @@ export class BackgroundJobWorker {
       this.recordStage(job, 'vector_storage', 'completed', `Persisted ${chunks.length} vectors to local index.`, 72);
 
       // Grounded contextual retrieval log
+      const tRag0 = performance.now();
       const seedQuery =
         storedSignals.length > 0
           ? 'railway signal visible light color aspect confidence verification'
@@ -488,6 +545,21 @@ export class BackgroundJobWorker {
         category: refCategory,
         topK: 4,
       });
+      timings.rag_retrieval_ms = Number((performance.now() - tRag0).toFixed(1));
+
+      // Autonomous Multi-Skill Selection
+      const skillSelection = selectSkillsForDocument({
+        store: this.store,
+        sessionId: doc.session_id,
+        fileType: doc.file_type,
+        domain: doc.domain,
+        tablesCount: storedTables.length,
+        signalsCount: storedSignals.length,
+        usedOcr: usedLocalOcr,
+        referenceHitsCount: referenceHits.length,
+      });
+      doc.skills_applied = skillSelection.selected_skill_ids;
+      job.skills_applied = skillSelection.selected_skill_ids;
 
       this.store.state.ragLogs.unshift({
         id: this.store.nextId('ragLog'),
@@ -504,11 +576,15 @@ export class BackgroundJobWorker {
         job,
         'retrieval',
         'completed',
-        `Hybrid BM25+Cosine RRF retrieved ${retrievalRes.retrieved_count} doc chunk(s) + ${referenceHits.length} approved reference chunk(s) in ${retrievalRes.latency_ms}ms.`,
-        78
+        `Hybrid BM25+Cosine RRF retrieved ${retrievalRes.retrieved_count} doc chunk(s) + ${referenceHits.length} approved reference chunk(s); selected ${skillSelection.selected_skill_ids.length} skill(s).`,
+        78,
+        undefined,
+        { skills_applied: skillSelection.selected_skill_ids, stage_timings_ms: timings }
       );
 
-      // Structured extraction & validation
+      // Structured extraction & quality control validation
+      const tExt0 = performance.now();
+      const columnAliasMap = getApprovedColumnAliases(this.store, doc.session_id, doc.domain);
       const extracted = extractStructuredRecords({
         documentId: doc.id,
         sessionId: doc.session_id,
@@ -519,21 +595,36 @@ export class BackgroundJobWorker {
         signals: storedSignals,
         targetFields: job.options.target_fields,
         referenceHits,
+        keyValues: parsed.keyValues,
+        columnAliasMap,
         nextRecordId: () => this.store.nextId('record'),
       });
+      timings.extraction_ms = Number((performance.now() - tExt0).toFixed(1));
       this.store.state.records.push(...extracted);
       doc.records_extracted = extracted.length;
-      this.recordStage(job, 'structured_extraction', 'completed', `Extracted ${extracted.length} structured field record(s).`, 83);
+      this.recordStage(job, 'structured_extraction', 'completed', `Extracted ${extracted.length} structured field record(s) in ${timings.extraction_ms}ms.`, 83);
+
+      const tVal0 = performance.now();
+      const qualityReport = validateExtractedDataset({
+        records: extracted,
+        tables: storedTables,
+        keyValues: parsed.keyValues,
+        imageWarnings: parsed.imageQuality?.warnings || [],
+      });
+      timings.validation_ms = Number((performance.now() - tVal0).toFixed(1));
+      doc.quality_report = qualityReport;
 
       const reviewCount = extracted.filter((r) => r.validation_status === 'needs_review').length;
       this.recordStage(
         job,
         'validation',
-        reviewCount > 0 ? 'needs_review' : 'completed',
-        reviewCount > 0
-          ? `Validated ${extracted.length} record(s); ${reviewCount} flagged for human review.`
-          : `All ${extracted.length} extracted record(s) validated.`,
-        87
+        reviewCount > 0 || qualityReport.warnings.length > 0 ? 'needs_review' : 'completed',
+        reviewCount > 0 || qualityReport.warnings.length > 0
+          ? `Quality control flagged ${reviewCount} review item(s) across ${extracted.length} records (Confidence ${Math.round(qualityReport.overall_confidence * 100)}%).`
+          : `All ${extracted.length} extracted record(s) passed quality checks (${Math.round(qualityReport.overall_confidence * 100)}% confidence).`,
+        87,
+        undefined,
+        { quality_report: qualityReport, stage_timings_ms: timings }
       );
 
       // Automatic Excel Sync (Local/Desktop Workbook + Optional Microsoft Excel Online)
@@ -544,9 +635,31 @@ export class BackgroundJobWorker {
         doc.sync_status = 'awaiting_review';
         this.recordStage(job, 'excel_mapping', 'completed', 'Review mode active — awaiting user approval before Excel sync.', 95, 'awaiting_review');
       } else {
+        const tMap0 = performance.now();
         const { headers: rawHeaders, rows: wideRows } = recordsToWideRows(extracted);
+        // Build cell warning notes keyed by rowIdx:fieldName matching recordsToWideRows row order
+        const rowGroupOrder: string[] = [];
+        const seenGroups = new Set<string>();
+        for (const rec of extracted) {
+          if (rec.validation_status === 'rejected') continue;
+          const gid = rec.row_group_id || `rec_${rec.id}`;
+          if (!seenGroups.has(gid)) {
+            seenGroups.add(gid);
+            rowGroupOrder.push(gid);
+          }
+        }
+        const cellWarnings: Record<string, string> = {};
+        for (const rec of extracted) {
+          if (rec.validation_note && rec.validation_status === 'needs_review') {
+            const gid = rec.row_group_id || `rec_${rec.id}`;
+            const rowIdx = rowGroupOrder.indexOf(gid);
+            if (rowIdx >= 0) {
+              cellWarnings[`${rowIdx}:${rec.field_name.trim() || 'Field'}`] = rec.validation_note;
+            }
+          }
+        }
         const approvedSkills = matchApprovedSkillsForDomain(this.store, doc.session_id, doc.domain);
-        const matchedSkill = approvedSkills[0];
+        const matchedSkill = skillSelection.matched_template_skill || approvedSkills[0];
         let sourceHeaders = rawHeaders;
         let skillStyling: ExcelSkillStylingConfig | undefined;
         if (matchedSkill) {
@@ -570,6 +683,7 @@ export class BackgroundJobWorker {
             column_num_fmts: numFmts,
           };
         }
+        timings.excel_mapping_ms = Number((performance.now() - tMap0).toFixed(1));
         this.recordStage(
           job,
           'excel_mapping',
@@ -771,7 +885,8 @@ export class BackgroundJobWorker {
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to local backup workbook ${activeWb.workbook_name} [${targetSheet}]...`, 92);
           }
-          const writeRes = await writeRowsToWorkbook({
+          const tWrite0 = performance.now();
+          let writeRes = await writeRowsToWorkbook({
             filePath: targetPath,
             worksheetName: targetSheet,
             sourceHeaders,
@@ -779,14 +894,30 @@ export class BackgroundJobWorker {
             duplicateHandling: cfg.duplicate_handling,
             createMissingColumns: cfg.create_missing_columns,
             skillStyling,
+            cellWarnings,
           });
+          if (!writeRes.verified) {
+            writeRes = await writeRowsToWorkbook({
+              filePath: targetPath,
+              worksheetName: targetSheet,
+              sourceHeaders,
+              rows: wideRows,
+              duplicateHandling: cfg.duplicate_handling,
+              createMissingColumns: cfg.create_missing_columns,
+              skillStyling,
+              cellWarnings,
+            });
+          }
+          timings.excel_writing_ms = Number((performance.now() - tWrite0).toFixed(1));
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to local backup ${targetSheet}.`, 94);
             this.recordStage(job, 'workbook_saving', 'completed', `Atomically saved local backup ${activeWb.workbook_name}.`, 96);
             this.recordStage(job, 'cell_verification', writeRes.verified ? 'completed' : 'failed', writeRes.verification_details, 98);
           }
 
+          const tVer0 = performance.now();
           const updatedInsp = await inspectWorkbook(targetPath, targetSheet);
+          timings.verification_ms = Number((performance.now() - tVer0).toFixed(1));
           activeWb.sheets_json = JSON.stringify(updatedInsp.sheets);
           activeWb.total_rows_inserted += writeRes.rows_added;
           activeWb.last_saved_at = new Date().toISOString();
@@ -846,6 +977,9 @@ export class BackgroundJobWorker {
 
       doc.status = 'completed';
       doc.processing_time_ms = Number((performance.now() - t0).toFixed(2));
+      timings.total_ms = doc.processing_time_ms;
+      doc.stage_timings_ms = timings;
+      job.stage_timings_ms = timings;
       doc.completed_at = new Date().toISOString();
       job.status = 'completed';
       job.completed_at = doc.completed_at;
@@ -855,7 +989,13 @@ export class BackgroundJobWorker {
         'completed',
         `Completed in ${doc.processing_time_ms}ms (${doc.records_extracted} records, ${doc.signals_detected} signals, sync: ${doc.sync_status}).`,
         100,
-        doc.sync_status
+        doc.sync_status,
+        {
+          skills_applied: doc.skills_applied,
+          stage_timings_ms: doc.stage_timings_ms,
+          quality_report: doc.quality_report,
+          image_quality: doc.image_quality,
+        }
       );
       this.store.saveNow();
     } catch (err: any) {

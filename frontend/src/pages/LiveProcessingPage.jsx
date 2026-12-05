@@ -12,7 +12,7 @@ import VisualQueueDisplay from '../components/VisualQueueDisplay';
 const CANONICAL_STAGES = [
   { label: 'UPLOADED', substages: ['uploaded'] },
   { label: 'VALIDATING', substages: ['validating'] },
-  { label: 'PROCESSING', substages: ['reading', 'ocr', 'vision_analysis', 'chunking', 'embeddings', 'vector_storage', 'retrieval', 'recovered_after_restart', 'retrying'] },
+  { label: 'PROCESSING', substages: ['reading', 'preprocessing', 'ocr', 'vision_analysis', 'chunking', 'embeddings', 'vector_storage', 'retrieval', 'recovered_after_restart', 'retrying'] },
   { label: 'EXTRACTING', substages: ['table_extraction', 'structured_extraction'] },
   { label: 'VALIDATING DATA', substages: ['validation'] },
   { label: 'SYNCING TO EXCEL', substages: ['excel_mapping', 'excel_writing', 'workbook_saving'] },
@@ -21,7 +21,7 @@ const CANONICAL_STAGES = [
 ];
 
 const PIPELINE_STAGES = [
-  'uploaded', 'validating', 'reading', 'ocr', 'table_extraction', 'vision_analysis',
+  'uploaded', 'validating', 'reading', 'preprocessing', 'ocr', 'table_extraction', 'vision_analysis',
   'chunking', 'embeddings', 'vector_storage', 'retrieval', 'structured_extraction',
   'validation', 'excel_mapping', 'excel_writing', 'workbook_saving', 'cell_verification', 'completed'
 ];
@@ -132,6 +132,10 @@ export default function LiveProcessingPage() {
             current_stage: msg.stage,
             canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || prev?.canonical_stage,
             progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
+            skills_applied: msg.data?.skills_applied ?? prev?.skills_applied,
+            stage_timings_ms: msg.data?.stage_timings_ms ?? prev?.stage_timings_ms,
+            quality_report: msg.data?.quality_report ?? prev?.quality_report,
+            image_quality: msg.data?.image_quality ?? prev?.image_quality,
             stages: [...(prev?.stages || []), {
               stage: msg.stage,
               canonical_stage: msg.canonical_stage,
@@ -338,7 +342,7 @@ export default function LiveProcessingPage() {
         </div>
 
         <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
-          Detailed Sub-Stage Telemetry (17 Checkpoints)
+          Detailed Sub-Stage Telemetry ({PIPELINE_STAGES.length} Checkpoints)
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
           {PIPELINE_STAGES.map((st, idx) => {
@@ -368,6 +372,66 @@ export default function LiveProcessingPage() {
             );
           })}
         </div>
+
+        {(statusData?.skills_applied?.length > 0 || statusData?.stage_timings_ms || statusData?.quality_report || statusData?.image_quality) && (
+          <div style={{ marginTop: 14, padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+              Selected Skills, Stage Timings &amp; Quality Control
+            </div>
+            {statusData?.skills_applied?.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600 }}>Skills Applied:</span>
+                {statusData.skills_applied.map((sk) => (
+                  <span key={sk} className="meta-tag">{sk}</span>
+                ))}
+              </div>
+            )}
+            {statusData?.stage_timings_ms && (
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: '0.74rem', fontFamily: 'JetBrains Mono, monospace', color: 'var(--text-secondary)' }}>
+                {[
+                  ['preproc', statusData.stage_timings_ms.preprocessing_ms],
+                  ['ocr', statusData.stage_timings_ms.ocr_ms],
+                  ['vision', statusData.stage_timings_ms.vision_ms],
+                  ['tables', statusData.stage_timings_ms.table_reconstruction_ms],
+                  ['rag', statusData.stage_timings_ms.rag_retrieval_ms],
+                  ['excel', statusData.stage_timings_ms.excel_writing_ms],
+                  ['verify', statusData.stage_timings_ms.verification_ms],
+                  ['total', statusData.stage_timings_ms.total_ms],
+                ]
+                  .filter(([, val]) => val !== undefined && val !== null)
+                  .map(([lbl, val]) => (
+                    <span key={lbl} className="meta-tag">
+                      {lbl}: {Math.round(val)}ms
+                    </span>
+                  ))}
+              </div>
+            )}
+            {statusData?.image_quality && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                <strong>Image Scan Quality:</strong> {statusData.image_quality.original_width}×{statusData.image_quality.original_height}px · sharpness={statusData.image_quality.sharpness_score}
+                {(statusData.image_quality.warnings || []).length > 0 && (
+                  <span style={{ color: 'var(--warning-text)', marginLeft: 6 }}>
+                    ({statusData.image_quality.warnings.join('; ')})
+                  </span>
+                )}
+              </div>
+            )}
+            {statusData?.quality_report && (
+              <div style={{ fontSize: '0.75rem', color: statusData.quality_report.warnings?.length > 0 ? 'var(--warning-text)' : 'var(--text-secondary)' }}>
+                <strong>Quality Control:</strong> {Math.round((statusData.quality_report.overall_confidence || 0) * 100)}% avg confidence ·{' '}
+                {statusData.quality_report.flagged_count || 0} flagged cell(s)
+                {statusData.quality_report.total_reconciliation_note ? ` · ${statusData.quality_report.total_reconciliation_note}` : ''}
+                {(statusData.quality_report.warnings || []).length > 0 && (
+                  <div style={{ marginTop: 4 }}>
+                    {statusData.quality_report.warnings.slice(0, 4).map((w, wi) => (
+                      <div key={wi}>• {w}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="card">
