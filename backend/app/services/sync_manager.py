@@ -420,7 +420,16 @@ class UnifiedSyncManager:
                 "error": err_msg,
             }
 
-        tab_name = (target_worksheet or conn.selected_worksheet_name or "Extracted_Data")[:31]
+        per_doc_sheet = bool(getattr(user_cfg, "separate_worksheet_per_doc", True)) if user_cfg else True
+        tab_name = (
+            target_worksheet
+            or (
+                ExcelAutomationEngine.make_document_worksheet_name(doc.filename, doc.id)
+                if per_doc_sheet
+                else conn.selected_worksheet_name
+            )
+            or "Extracted_Data"
+        )[:31]
         await self._upsert_status(
             db,
             session_id,

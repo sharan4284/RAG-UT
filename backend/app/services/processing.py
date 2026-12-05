@@ -188,7 +188,7 @@ class DocumentProcessor:
         dest_path = None if excel_explicit_disconnected else (
             workbook_path or (active_conn.file_path if active_conn else (user_cfg.default_workbook_path if user_cfg else None))
         )
-        sep_mode = bool(user_cfg.separate_worksheet_per_doc if user_cfg else (active_conn.separate_worksheet_per_doc if active_conn else False))
+        sep_mode = bool(user_cfg.separate_worksheet_per_doc if user_cfg else (active_conn.separate_worksheet_per_doc if active_conn else True))
         dup_mode = (user_cfg.duplicate_handling if user_cfg else (active_conn.duplicate_handling if active_conn else "update_existing")) or "update_existing"
         create_cols = bool(user_cfg.create_missing_columns if user_cfg else (active_conn.create_missing_columns if active_conn else True))
         streamed_rows_added = 0
@@ -807,7 +807,7 @@ class DocumentProcessor:
                         file_path=dest_path,
                         default_worksheet=chosen_auto_tab,
                         operating_mode="auto",
-                        separate_worksheet_per_doc=False,
+                        separate_worksheet_per_doc=True,
                         duplicate_handling=dup_mode,
                         create_missing_columns=True,
                         sheets_json=json.dumps(info.get("sheets", []), default=str),
@@ -1092,12 +1092,20 @@ class DocumentProcessor:
                         97,
                         f"Synchronizing extracted records to Microsoft Excel Online '{online_conn.selected_workbook_name}'...",
                     )
+                    online_target_sheet = (
+                        worksheet_name
+                        or (
+                            ExcelAutomationEngine.make_document_worksheet_name(document.filename, document_id)
+                            if sep_mode
+                            else online_conn.selected_worksheet_name
+                        )
+                    )
                     online_sync_res = await UnifiedSyncManager().sync_document(
                         db_session,
                         document_id=document_id,
                         session_id=sid_scope,
                         destinations=["online"],
-                        target_worksheet=worksheet_name or online_conn.selected_worksheet_name,
+                        target_worksheet=online_target_sheet,
                         force=True,
                     )
                     online_dest = (online_sync_res.get("destinations") or {}).get("online") or {}

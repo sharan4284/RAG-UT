@@ -241,7 +241,7 @@ class ExcelWorkbookConnection(Base):
     file_path: str = Column(String(1024), nullable=False, index=True)
     default_worksheet: str = Column(String(128), nullable=False, default="Sheet1")
     operating_mode: str = Column(String(32), nullable=False, default="auto")  # auto | review
-    separate_worksheet_per_doc: bool = Column(Boolean, nullable=False, default=False)
+    separate_worksheet_per_doc: bool = Column(Boolean, nullable=False, default=True)
     duplicate_handling: str = Column(String(32), nullable=False, default="update_existing")
     create_missing_columns: bool = Column(Boolean, nullable=False, default=True)
     is_active: bool = Column(Boolean, nullable=False, default=True)
@@ -299,7 +299,7 @@ class UserSettings(Base):
     default_workbook_path: Optional[str] = Column(String(1024), nullable=True)
     default_workbook_name: Optional[str] = Column(String(256), nullable=True)
     default_worksheet_name: Optional[str] = Column(String(128), nullable=True)
-    separate_worksheet_per_doc: bool = Column(Boolean, nullable=False, default=False)
+    separate_worksheet_per_doc: bool = Column(Boolean, nullable=False, default=True)
     duplicate_handling: str = Column(String(32), nullable=False, default="update_existing")
     create_missing_columns: bool = Column(Boolean, nullable=False, default=True)
     use_excel_com_when_closed: bool = Column(Boolean, nullable=False, default=False)
