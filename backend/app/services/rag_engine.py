@@ -354,6 +354,13 @@ class EmbeddingProvider:
             if model_name in cls._models:
                 return cls._models[model_name]
 
+            from app.services.ocr_service import OCRService
+
+            if OCRService._is_low_memory_container() or os.environ.get("EXCELFLOW_LOW_MEM") == "1":
+                cls._backends[model_name] = "low_mem_projection"
+                logger.info("Low-memory container detected; using 384-d projection + BM25 hybrid RAG to stay within 512MB RAM.")
+                return None
+
             # Primary: ChromaDB built-in quantized ONNX all-MiniLM-L6-v2 (~106 MB RAM vs ~520 MB PyTorch).
             # Skip remote ONNX S3 fetch only when explicit offline mode is enabled and not cached yet.
             onnx_model_file = Path.home() / ".cache" / "chroma" / "onnx_models" / "all-MiniLM-L6-v2" / "onnx" / "model.onnx"
