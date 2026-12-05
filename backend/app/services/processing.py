@@ -1,0 +1,1321 @@
+"""
+Real-Time RAG Document Intelligence & Direct Microsoft Excel Automation Orchestrator.
+
+Canonical Real-Time Pipeline Stages:
+ 1. uploaded               - Upload acknowledged by processing worker
+ 2. validating             - Integrity, file format & SHA-256 duplicate identification
+ 3. reading                - PDF structure inspection / image preprocessing
+ 4. ocr                    - Selectable text + RapidOCR / Tesseract on scanned pages
+ 5. table_extraction       - 2D bordered/borderless table detection & incremental Excel streaming
+ 6. vision_analysis        - OpenCV + Vision AI schematic, symbol & signal analysis
+ 7. chunking               - Normalization, heading detection & structure-aware chunking
+ 8. embeddings             - Dense 384-d SentenceTransformer vector generation
+ 9. vector_storage         - Persistent ChromaDB vector store + SQLite DocumentChunk save
+10. retrieval              - Hybrid Dense Cosine + BM25 + Metadata-Filtered RRF Retrieval
+11. structured_extraction  - RAG contextual grounding + domain extractors -> structured JSON
+12. validation             - Evidence corroboration & schema validation (flags needs_review)
+13. excel_mapping          - Synonym & pairwise intelligent Excel column mapping
+14. excel_writing          - Live Microsoft Excel COM (xlwings) / Atomic File (openpyxl)
+15. workbook_saving        - Workbook save preserving formulas & .xlsm macros
+16. cell_verification      - Cell-level readback verification & audit logging
+17. completed              - Complete pipeline confirmed
+"""
+
+import asyncio
+import ctypes
+import gc
+import json
+import sys
+import time
+import uuid
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import List, Dict, Any, Optional
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, delete
+
+from app.models.database_models import (
+    Document,
+    ProcessingJob,
+    ProcessingLog,
+    ExtractedData,
+    ExtractedTable,
+    ExtractedDiagram,
+    RailwaySignalRecord,
+    UserSettings,
+    ExcelWorkbookConnection,
+    ExcelSyncAudit,
+    PendingExcelUpdate,
+    UserSettings,
+)
+from app.services.document_parser import MultiFormatDocumentParser, PDFPasswordRequiredError
+from app.services.document_classifier import DocumentClassifier, SpecializedDomainExtractor
+from app.services.diagram_analyzer import DiagramAnalyzer
+from app.services.vision_service import VisionService
+from app.services.extraction import InformationExtractor
+from app.services.excel_automation import ExcelAutomationEngine
+from app.services.bidirectional_sync import excel_dispatch, capture_workbook_snapshot
+from app.services.rag_engine import (
+    DocumentNormalizer,
+    RagDocumentEngine,
+    StructureAwareChunker,
+    compute_sha256,
+)
+from app.websocket.manager import ws_manager
+from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+class JobCancelledException(Exception):
+    """Raised when an active processing job is cancelled."""
+
+
+class DocumentProcessor:
+    """Executes end-to-end multimodal parsing, persistent RAG indexing/retrieval, and live Microsoft Excel updates."""
+
+    def __init__(
+        self,
+        diagram_analyzer: DiagramAnalyzer,
+        extractor: InformationExtractor,
+        vision_service: Optional[VisionService] = None,
+    ):
+        self.settings = get_settings()
+        self.parser = MultiFormatDocumentParser(preferred_ocr_engine=self.settings.ocr_engine)
+        self.classifier = DocumentClassifier()
+        self.specialized_extractor = SpecializedDomainExtractor()
+        self.diagram_analyzer = diagram_analyzer
+        self.vision_service = vision_service or VisionService()
+        self.extractor = extractor
+
+    async def process_document(
+        self,
+        document_id: int,
+        db_session: AsyncSession,
+        job_id: Optional[str] = None,
+        workbook_path: Optional[str] = None,
+        worksheet_name: Optional[str] = None,
+        operating_mode: Optional[str] = None,
+        pdf_password: Optional[str] = None,
+        target_fields: Optional[List[str]] = None,
+        re_raise_transient: bool = False,
+    ) -> Dict[str, Any]:
+        start_time = time.time()
+        document = (await db_session.execute(select(Document).where(Document.id == document_id))).scalar_one_or_none()
+        if not document:
+            raise ValueError(f"Document #{document_id} not found.")
+
+        sid_scope = document.session_id or "default"
+        user_cfg = (
+            await db_session.execute(select(UserSettings).where(UserSettings.session_id == sid_scope))
+        ).scalar_one_or_none()
+        eff_mode = (operating_mode or (user_cfg.operating_mode if user_cfg else None) or self.settings.default_operating_mode).lower()
+        if eff_mode not in ("auto", "review"):
+            eff_mode = "auto"
+
+        job: Optional[ProcessingJob] = None
+        if job_id:
+            job = (await db_session.execute(select(ProcessingJob).where(ProcessingJob.id == job_id))).scalar_one_or_none()
+        if not job:
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            job = ProcessingJob(
+                id=job_id,
+                document_id=document_id,
+                status="processing",
+                current_stage="uploaded",
+                progress_percent=2,
+                target_workbook_path=workbook_path,
+                target_worksheet_name=worksheet_name,
+                operating_mode=eff_mode,
+                sync_status="pending",
+                started_at=datetime.now(),
+            )
+            db_session.add(job)
+        else:
+            job.status = "processing"
+            job.current_stage = "uploaded"
+            job.operating_mode = eff_mode
+            job.started_at = datetime.now()
+
+        document.status = "processing"
+        document.sync_status = "processing"
+        document.sync_error = None
+        await db_session.commit()
+
+        await db_session.execute(delete(ExtractedData).where(ExtractedData.document_id == document_id))
+        await db_session.execute(delete(ExtractedTable).where(ExtractedTable.document_id == document_id))
+        await db_session.execute(delete(ExtractedDiagram).where(ExtractedDiagram.document_id == document_id))
+        await db_session.execute(delete(RailwaySignalRecord).where(RailwaySignalRecord.document_id == document_id))
+        await db_session.commit()
+
+        file_path = Path(document.file_path).resolve()
+        output_dir = get_settings().output_path / f"doc_{document_id}"
+        images_dir = output_dir / "images"
+        images_dir.mkdir(parents=True, exist_ok=True)
+
+        # Resolve target Excel workbook upfront so validated batches can stream live into Excel!
+        active_conn: Optional[ExcelWorkbookConnection] = None
+        if workbook_path:
+            active_conn = (
+                await db_session.execute(
+                    select(ExcelWorkbookConnection).where(
+                        ExcelWorkbookConnection.session_id == sid_scope,
+                        ExcelWorkbookConnection.file_path == workbook_path,
+                    )
+                )
+            ).scalar_one_or_none()
+        if not active_conn:
+            active_conn = (
+                await db_session.execute(
+                    select(ExcelWorkbookConnection).where(
+                        ExcelWorkbookConnection.session_id == sid_scope,
+                        ExcelWorkbookConnection.is_active.is_(True),
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+
+        all_approved_paths = [
+            c.file_path
+            for c in (
+                await db_session.execute(
+                    select(ExcelWorkbookConnection).where(ExcelWorkbookConnection.session_id == sid_scope)
+                )
+            ).scalars().all()
+        ]
+        excel_explicit_disconnected = bool(user_cfg and user_cfg.excel_disconnected and not workbook_path)
+        dest_path = None if excel_explicit_disconnected else (
+            workbook_path or (active_conn.file_path if active_conn else (user_cfg.default_workbook_path if user_cfg else None))
+        )
+        sep_mode = bool(user_cfg.separate_worksheet_per_doc if user_cfg else (active_conn.separate_worksheet_per_doc if active_conn else False))
+        dup_mode = (user_cfg.duplicate_handling if user_cfg else (active_conn.duplicate_handling if active_conn else "update_existing")) or "update_existing"
+        create_cols = bool(user_cfg.create_missing_columns if user_cfg else (active_conn.create_missing_columns if active_conn else True))
+        streamed_rows_added = 0
+        streamed_rows_updated = 0
+        streamed_excel_result: Optional[Dict[str, Any]] = None
+
+        try:
+            # 1 & 2. UPLOADED -> VALIDATING + SHA-256 IDENTIFICATION
+            await self._step(db_session, job, document_id, "uploaded", "completed", 3, f"Queued '{document.filename}' ({document.file_size} bytes)")
+            await self._step(db_session, job, document_id, "validating", "running", 5, f"Validating {document.filename} & computing SHA-256")
+            if not file_path.exists():
+                raise FileNotFoundError(f"Uploaded file missing on disk: {file_path}")
+
+            file_hash = document.content_hash or await asyncio.to_thread(compute_sha256, file_path)
+            document.content_hash = file_hash
+            if not document.duplicate_of_document_id:
+                prior_dup = (
+                    await db_session.execute(
+                        select(Document).where(
+                            Document.session_id == sid_scope,
+                            Document.content_hash == file_hash,
+                            Document.id != document_id,
+                        ).order_by(Document.id.asc()).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if prior_dup:
+                    document.duplicate_of_document_id = prior_dup.id
+            dup_note = (
+                f" (duplicate content match of Doc #{document.duplicate_of_document_id}; incremental re-index)"
+                if document.duplicate_of_document_id else ""
+            )
+            await self._step(
+                db_session, job, document_id, "validating", "completed", 8,
+                f"Validated {file_path.name} (SHA-256 {file_hash[:12]}){dup_note}",
+            )
+
+            # 3 & 4. READING -> OCR
+            await self._check_cancelled(db_session, job)
+            document.sync_status = "extracting"
+            job.sync_status = "extracting"
+            await db_session.commit()
+
+            text_pages: List[Dict[str, Any]] = []
+            tables: List[Dict[str, Any]] = []
+            extracted_images: List[Dict[str, Any]] = []
+            failed_pages: List[Dict[str, Any]] = []
+
+            if file_path.suffix.lower() == ".pdf":
+                meta = await asyncio.to_thread(self.parser.inspect_pdf_metadata, file_path, pdf_password)
+                page_count = meta["page_count"]
+                document.page_count = page_count
+
+                await self._step(db_session, job, document_id, "reading", "completed", 12, f"Opened PDF ({page_count} page(s))")
+                await self._step(db_session, job, document_id, "ocr", "running", 14, f"Parsing & running OCR across {page_count} PDF page(s)")
+                progress_stride = max(1, page_count // 12)
+                fitz_handle = None
+                plumber_handle = None
+                try:
+                    from app.services.document_parser import HAS_PYMUPDF, HAS_PDFPLUMBER, fitz as _fitz, pdfplumber as _pdfplumber
+                    if HAS_PYMUPDF and _fitz is not None:
+                        fitz_handle = _fitz.open(str(file_path))
+                        if fitz_handle.is_encrypted and not fitz_handle.authenticate(pdf_password or ""):
+                            raise PDFPasswordRequiredError("PDF is password-protected.")
+                    if HAS_PDFPLUMBER and _pdfplumber is not None:
+                        try:
+                            plumber_handle = _pdfplumber.open(str(file_path), password=pdf_password or "")
+                        except Exception:
+                            plumber_handle = None
+
+                    for p_idx in range(page_count):
+                        if p_idx == 0 or p_idx == page_count - 1 or (p_idx % progress_stride == 0):
+                            await self._check_cancelled(db_session, job)
+                        try:
+                            p_res = await asyncio.to_thread(
+                                self.parser.parse_pdf_page,
+                                file_path,
+                                images_dir,
+                                p_idx,
+                                pdf_password,
+                                fitz_handle,
+                                plumber_handle,
+                            )
+                        except PDFPasswordRequiredError:
+                            raise
+                        except Exception as page_exc:
+                            failed_pages.append({"page": p_idx + 1, "error": str(page_exc)})
+                            text_pages.append({
+                                "page": p_idx + 1,
+                                "text": "",
+                                "is_scanned": True,
+                                "ocr_engine": "failed",
+                                "word_count": 0,
+                                "preview_path": "",
+                                "error": str(page_exc),
+                            })
+                            continue
+
+                        tp = p_res["text_page"]
+                        if not (tp.get("text") or "").strip():
+                            failed_pages.append({"page": p_idx + 1, "error": "Blank page or zero extractable text"})
+                        text_pages.append(tp)
+                        tables.extend(p_res["tables"])
+                        extracted_images.extend(p_res["extracted_images"])
+                        if (p_idx + 1) % 5 == 0:
+                            gc.collect()
+                            if sys.platform.startswith("linux"):
+                                try:
+                                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                                except Exception:
+                                    pass
+
+                        pct = 15 + int(((p_idx + 1) / max(page_count, 1)) * 16)
+                        mode_tag = f"OCR ({tp['ocr_engine']})" if tp["is_scanned"] else "Selectable PDF text"
+                        if page_count <= 8 or (p_idx % progress_stride == 0) or p_idx == page_count - 1:
+                            await self._step(
+                                db_session, job, document_id, "ocr", "running", pct,
+                                f"Page {p_idx + 1}/{page_count}: {mode_tag} ({len(p_res['tables'])} table(s))",
+                            )
+
+                        # Incremental batch flush during multi-page processing if standalone table batch is ready & workbook connected!
+                        if (
+                            eff_mode == "auto"
+                            and dest_path
+                            and not sep_mode
+                            and page_count >= 2
+                            and p_res["tables"]
+                        ):
+                            early_tab = (worksheet_name or (active_conn.default_worksheet if active_conn else None) or (user_cfg.default_worksheet_name if user_cfg else None) or "Sheet1")
+                            early_recs = []
+                            for t_obj in p_res["tables"]:
+                                early_recs.extend(self.extractor._extract_from_table(t_obj["headers"], t_obj["rows"], tp.get("page", p_idx + 1)))
+                            valid_early = [r for r in self.extractor.validate_records(early_recs) if r.get("validation_status") != "needs_review"]
+                            if valid_early:
+                                early_payload = self._to_excel_payload(valid_early, document.filename)
+                                try:
+                                    e_res = await excel_dispatch(
+                                        sid_scope,
+                                        "update_workbook",
+                                        {
+                                            "file_path": dest_path,
+                                            "worksheet_name": early_tab,
+                                            "records": early_payload,
+                                            "column_mapping": None,
+                                            "duplicate_handling": dup_mode,
+                                            "create_missing_columns": create_cols,
+                                            "force_incompatible_columns": False,
+                                            "approved_paths": all_approved_paths,
+                                        },
+                                        ExcelAutomationEngine.update_workbook_records,
+                                        file_path_str=dest_path,
+                                        worksheet_name=early_tab,
+                                        records_to_insert=early_payload,
+                                        column_mapping=None,
+                                        duplicate_handling=dup_mode,
+                                        create_missing_columns=create_cols,
+                                        force_incompatible_columns=False,
+                                        approved_paths=all_approved_paths,
+                                    )
+                                    if e_res.get("verified") and e_res.get("status") != "awaiting_approval":
+                                        streamed_rows_added += int(e_res.get("rows_added", 0))
+                                        streamed_rows_updated += int(e_res.get("rows_updated", 0))
+                                        streamed_excel_result = e_res
+                                        await self._step(
+                                            db_session, job, document_id, "excel_writing", "running", pct,
+                                            f"Streamed Page {p_idx + 1} validated table to Excel (+{e_res['rows_added']} rows saved)",
+                                            e_res,
+                                        )
+                                except Exception as stream_err:
+                                    logger.debug(f"Early table stream deferred to final write: {stream_err}")
+                finally:
+                    if fitz_handle is not None:
+                        fitz_handle.close()
+                    if plumber_handle is not None:
+                        try:
+                            plumber_handle.close()
+                        except Exception:
+                            pass
+
+                tables = self.parser.stitch_multipage_tables(tables)
+            else:
+                await self._step(db_session, job, document_id, "reading", "completed", 12, f"Loaded {document.filename}")
+                await self._step(db_session, job, document_id, "ocr", "running", 18, f"Preprocessing & running OCR on {document.filename}")
+                parsed = await asyncio.to_thread(self.parser.parse_document, file_path, images_dir, pdf_password)
+                page_count = parsed.get("page_count", 1)
+                document.page_count = page_count
+                text_pages = parsed.get("text_pages", [])
+                tables = parsed.get("tables", [])
+                extracted_images = parsed.get("extracted_images", [])
+                failed_pages = parsed.get("failed_pages", [])
+
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+
+            document.failed_pages_json = json.dumps(failed_pages) if failed_pages else None
+            if failed_pages:
+                await self._step(
+                    db_session, job, document_id, "ocr", "needs_review", 32,
+                    f"Completed OCR with {len(failed_pages)} page warning(s): pages {[fp['page'] for fp in failed_pages[:6]]}",
+                    {"failed_pages": failed_pages},
+                )
+
+            for tp in text_pages:
+                tp["text"] = DocumentNormalizer.normalize_text(tp.get("text", ""))
+
+            page_texts_payload = [
+                {
+                    "page": tp.get("page", 1),
+                    "text": tp.get("text", ""),
+                    "is_scanned": bool(tp.get("is_scanned", False)),
+                    "ocr_engine": tp.get("ocr_engine", "native"),
+                    "word_count": tp.get("word_count", 0),
+                    "preview_url": f"/api/documents/{document_id}/pages/{tp.get('page', 1)}/preview",
+                }
+                for tp in text_pages
+            ]
+            full_text = "\n\n".join(f"--- Page {p['page']} ---\n{p['text']}" for p in page_texts_payload)
+            document.full_text = full_text
+            document.page_texts_json = json.dumps(page_texts_payload, ensure_ascii=False)
+            await self._step(db_session, job, document_id, "ocr", "completed", 34, f"OCR & text extraction finished across {page_count} page(s)")
+
+            # 5 & 6. TABLE EXTRACTION & VISION ANALYSIS
+            await self._check_cancelled(db_session, job)
+            vision_health = self.vision_service.get_health()
+            await self._step(
+                db_session, job, document_id, "vision_analysis", "running", 38,
+                f"Analyzing visual diagrams, symbols & schematics ({vision_health['provider']})",
+            )
+
+            diagram_analyses: List[Dict[str, Any]] = []
+            vision_signals: List[Dict[str, Any]] = []
+            detected_railway_signals: List[Dict[str, Any]] = []
+            seen_pages_vision = set()
+
+            from app.services.railway_signal_analyzer import RailwaySignalAnalyzer, SAFETY_NOTICE
+
+            for idx, img_info in enumerate(extracted_images, start=1):
+                await self._check_cancelled(db_session, job)
+                pno = int(img_info.get("page_number", 1))
+                seen_pages_vision.add(pno)
+                img_p = Path(img_info["image_path"])
+                orig_img_p = Path(img_info.get("original_image_path") or img_info["image_path"])
+                cv_res = await asyncio.to_thread(
+                    self.diagram_analyzer.analyze_image,
+                    str(img_p),
+                    img_info.get("ocr_boxes"),
+                    bool(img_info.get("ocr_already_run")),
+                )
+                page_txt_hint = next((tp["text"] for tp in text_pages if tp.get("page") == pno), "")
+
+                vision_res = await self.vision_service.analyze_page_or_diagram(
+                    orig_img_p, ocr_context=page_txt_hint, page_number=pno
+                )
+                provider = vision_res.get("provider", "local_cv_ocr")
+
+                if vision_res.get("raw_vision_output"):
+                    structured = vision_res.get("structured") or {}
+                    cv_res["description"] = vision_res.get("description") or cv_res["description"]
+                    cv_res["confidence"] = max(cv_res.get("confidence", 0.7), float(vision_res.get("confidence", 0.9)))
+                    if structured.get("diagram_type"):
+                        cv_res["diagram_type"] = structured["diagram_type"]
+                    cv_res["needs_review"] = cv_res["confidence"] < 0.72 or bool(structured.get("uncertain_fields"))
+                    self._merge_vision_structured_findings(structured, pno, tables, vision_signals)
+
+                fname = img_info.get("filename") or orig_img_p.name
+                image_url = f"/outputs/doc_{document_id}/images/{fname}"
+
+                # Dedicated Railway Signal CV analysis on UNALTERED original RGB image (preserves true HSV colors)
+                if await asyncio.to_thread(
+                    RailwaySignalAnalyzer.should_analyze,
+                    document.filename,
+                    "",
+                    page_txt_hint or full_text,
+                    orig_img_p,
+                ):
+                    sig_records = await RailwaySignalAnalyzer.analyze_image(
+                        image_path=orig_img_p,
+                        document_id=document_id,
+                        image_filename=document.filename,
+                        image_reference=image_url,
+                        vision_service=self.vision_service,
+                        ocr_hint=page_txt_hint,
+                        skip_redundant_ocr=bool(img_info.get("ocr_already_run") and page_txt_hint.strip()),
+                    )
+                    for sr in sig_records:
+                        detected_railway_signals.append(sr)
+                        meta_blob = sr.get("metadata") or {}
+                        db_session.add(RailwaySignalRecord(
+                            document_id=document_id,
+                            session_id=sid_scope,
+                            image_filename=sr["image_filename"],
+                            signal_id=sr.get("signal_id"),
+                            signal_type=sr.get("signal_type"),
+                            signal_head_number=sr.get("signal_head_number"),
+                            visible_light_color_json=json.dumps([sr.get("visible_light_color")], ensure_ascii=False),
+                            illumination_status=sr.get("illumination_status") or "UNKNOWN",
+                            light_positions_json=json.dumps([sr.get("light_position")], ensure_ascii=False),
+                            visible_aspect_count=sr.get("number_of_visible_aspects"),
+                            extracted_text_json=json.dumps([sr.get("extracted_text") or ""], ensure_ascii=False),
+                            confidence_score=sr.get("confidence_score"),
+                            verification_status="REVIEW_REQUIRED",
+                            image_reference=sr.get("image_reference") or image_url,
+                            bbox_json=json.dumps(meta_blob.get("lenses", []), ensure_ascii=False),
+                            analysis_notes=meta_blob.get("notes") or SAFETY_NOTICE,
+                            extraction_timestamp=sr["extraction_timestamp"],
+                        ))
+                        row_map = RailwaySignalAnalyzer.to_excel_structured_row(sr)
+                        vision_signals.append({
+                            "category": "Railway Signal Inspection",
+                            "field_name": sr.get("signal_id") or f"Signal Head #{sr.get('signal_head_number', 1)}",
+                            "value": f"{sr.get('visible_light_color')} ({sr.get('illumination_status')})",
+                            "unit": f"{sr.get('number_of_visible_aspects', 0)} aspects",
+                            "confidence": float(sr.get("confidence_score") or 0.5),
+                            "page_number": pno,
+                            "source_type": "railway_signal_cv",
+                            "validation_status": "needs_review",
+                            "validation_note": SAFETY_NOTICE,
+                            "structured_row": row_map,
+                        })
+                    cv_res["diagram_type"] = "railway_signal_image"
+                    cv_res["needs_review"] = True
+                    sig_desc = "; ".join(
+                        f"Head#{r['signal_head_number']}: {r['visible_light_color']} [{r['illumination_status']}]"
+                        for r in sig_records
+                    )
+                    if sig_desc:
+                        cv_res["description"] = f"Railway Signal Inspection (REVIEW_REQUIRED): {sig_desc}"
+                db_session.add(ExtractedDiagram(
+                    document_id=document_id,
+                    page_number=pno,
+                    diagram_index=idx,
+                    filename=fname,
+                    image_path=str(img_p),
+                    image_url=image_url,
+                    diagram_type=cv_res.get("diagram_type", "technical_diagram"),
+                    provider=provider,
+                    description=cv_res.get("description", ""),
+                    components_json=json.dumps(cv_res.get("components", []), ensure_ascii=False),
+                    connections_json=json.dumps(cv_res.get("connections", []), ensure_ascii=False),
+                    symbols_json=json.dumps(cv_res.get("symbols", []), ensure_ascii=False),
+                    labels_json=json.dumps(cv_res.get("labels", []), ensure_ascii=False),
+                    measurements_json=json.dumps(cv_res.get("measurements", []), ensure_ascii=False),
+                    confidence=float(cv_res.get("confidence", 0.7)),
+                    needs_review=bool(cv_res.get("needs_review", False)),
+                ))
+                diagram_analyses.append({
+                    "page_number": pno,
+                    "filename": fname,
+                    "image_path": str(img_p),
+                    "image_url": image_url,
+                    "provider": provider,
+                    **cv_res,
+                })
+
+            if self.vision_service.is_configured():
+                for tp in text_pages:
+                    pno = int(tp.get("page", 1))
+                    if pno in seen_pages_vision:
+                        continue
+                    # Skip redundant OpenCV pass on digital text/spreadsheet/tabular pages already parsed
+                    if tp.get("ocr_engine") in ("text", "pandas_excel"):
+                        continue
+                    if not tp.get("is_scanned") and any(t.get("page") == pno for t in tables):
+                        continue
+                    prev_p = Path(tp.get("preview_path", ""))
+                    if prev_p.exists():
+                        v_res = await self.vision_service.analyze_page_or_diagram(
+                            prev_p, ocr_context=tp.get("text", ""), page_number=pno
+                        )
+                        if v_res.get("structured"):
+                            self._merge_vision_structured_findings(v_res["structured"], pno, tables, vision_signals)
+
+            persisted_tables = []
+            for idx_t, tbl in enumerate(tables, start=1):
+                headers = tbl.get("headers", [])
+                rows = tbl.get("rows", [])
+                if not headers or not rows:
+                    continue
+                db_session.add(ExtractedTable(
+                    document_id=document_id,
+                    page_number=int(tbl.get("page", 1)),
+                    table_index=idx_t,
+                    title=tbl.get("title") or tbl.get("sheet_name") or f"Table {idx_t} (Page {tbl.get('page', 1)})",
+                    category="Detected Table",
+                    headers_json=json.dumps(headers, ensure_ascii=False),
+                    rows_json=json.dumps(rows, ensure_ascii=False),
+                    row_count=len(rows),
+                    col_count=len(headers),
+                    confidence=float(tbl.get("confidence", 0.90)),
+                    extraction_method=str(tbl.get("extraction_method", "pdfplumber")),
+                ))
+                persisted_tables.append(tbl)
+            await db_session.flush()
+
+            await self._step(
+                db_session, job, document_id, "table_extraction", "completed", 46,
+                f"Detected {len(persisted_tables)} table(s) across {page_count} page(s)",
+            )
+            await self._step(
+                db_session, job, document_id, "vision_analysis", "completed", 50,
+                f"Analyzed {len(diagram_analyses)} diagram/visual region(s) ({vision_health['provider']})",
+            )
+
+            classification = self.classifier.classify(full_text, document.filename)
+            if detected_railway_signals and classification["domain"] == "general":
+                classification["domain"] = "railway_signalling"
+                classification["domain_label"] = "Railway Signalling & Technical Control"
+                classification["confidence"] = max(float(classification.get("confidence", 0.5)), 0.90)
+            domain = classification["domain"]
+            document.domain = domain
+            document.domain_confidence = classification["confidence"]
+
+            # 7. CHUNKING
+            await self._check_cancelled(db_session, job)
+            await self._step(db_session, job, document_id, "chunking", "running", 54, "Normalizing & building structure-aware RAG chunks")
+            chunks = await asyncio.to_thread(
+                StructureAwareChunker.build_chunks,
+                document_id=document_id,
+                session_id=sid_scope,
+                filename=document.filename,
+                content_hash=file_hash,
+                domain=domain,
+                text_pages=text_pages,
+                tables=persisted_tables,
+                diagram_analyses=diagram_analyses,
+            )
+            await self._step(
+                db_session, job, document_id, "chunking", "completed", 58,
+                f"Built {len(chunks)} structure-aware chunk(s) preserving headings, row/col headers & page refs",
+            )
+
+            # 8 & 9. EMBEDDINGS & VECTOR STORAGE
+            await self._check_cancelled(db_session, job)
+            await self._step(db_session, job, document_id, "embeddings", "running", 62, f"Generating dense embeddings for {len(chunks)} chunk(s)")
+            indexed_chunks, vec_stats = await asyncio.to_thread(
+                RagDocumentEngine.index_chunks_to_vector_db,
+                document_id=document_id,
+                session_id=sid_scope,
+                chunks=chunks,
+            )
+            await self._step(
+                db_session, job, document_id, "embeddings", "completed", 67,
+                f"Generated {vec_stats['vector_count']} {vec_stats['embedding_dim']}-d embedding(s) via {vec_stats['embedding_model']}",
+            )
+
+            await self._step(db_session, job, document_id, "vector_storage", "running", 70, "Storing vectors in persistent ChromaDB & SQLite chunk store")
+            await RagDocumentEngine.persist_chunks_to_sqlite(db_session, document_id, sid_scope, indexed_chunks)
+            document.rag_indexed = True
+            document.rag_chunk_count = len(indexed_chunks)
+            await self._step(
+                db_session, job, document_id, "vector_storage", "completed", 74,
+                f"Stored {len(indexed_chunks)} vectors in ChromaDB ({vec_stats.get('collection_total_vectors', len(indexed_chunks))} collection total)",
+            )
+
+            # 10 & 11. RETRIEVAL & STRUCTURED EXTRACTION
+            await self._check_cancelled(db_session, job)
+            await self._step(
+                db_session, job, document_id, "retrieval", "running", 78,
+                "Running hybrid ChromaDB Cosine + BM25 + Metadata-Filtered retrieval",
+            )
+
+            raw_records: List[Dict[str, Any]] = []
+            raw_records.extend(vision_signals)
+
+            specialized_recs: List[Dict[str, Any]] = []
+            if domain == "banking_statement":
+                specialized_recs = self.specialized_extractor.extract_banking_records(text_pages, persisted_tables)
+            elif domain == "railway_signalling":
+                specialized_recs = self.specialized_extractor.extract_railway_records(text_pages, persisted_tables, diagram_analyses)
+            elif domain == "financial_invoice":
+                specialized_recs = self.specialized_extractor.extract_invoice_records(text_pages, persisted_tables)
+
+            skip_gen_tables = any(r.get("source_type") == "table" for r in specialized_recs)
+
+            general_records = await self.extractor.extract_structured_data(
+                document_id=document_id,
+                text_pages=text_pages,
+                tables=persisted_tables,
+                diagram_analyses=diagram_analyses,
+                db_session=None,
+                skip_table_extraction=skip_gen_tables,
+            )
+            raw_records.extend(general_records)
+            raw_records.extend(specialized_recs)
+            deduped = self.extractor._deduplicate_records(raw_records)
+
+            rag_analysis = await RagDocumentEngine.analyze_with_rag(
+                db_session=db_session,
+                document_id=document_id,
+                session_id=sid_scope,
+                filename=document.filename,
+                domain=domain,
+                indexed_chunks=indexed_chunks,
+                existing_records=deduped,
+                target_fields=target_fields,
+            )
+            await self._step(
+                db_session, job, document_id, "retrieval", "completed", 82,
+                f"Retrieved {rag_analysis['retrieved_chunks_count']} ranked evidence chunk(s) — {rag_analysis['context_summary']}",
+            )
+
+            # 12. STRUCTURED EXTRACTION & VALIDATION
+            await self._check_cancelled(db_session, job)
+            grounded_records = rag_analysis["records"]
+            validated = self.extractor.validate_records(grounded_records)
+
+            for r in validated:
+                db_session.add(ExtractedData(
+                    document_id=document_id,
+                    category=r.get("category"),
+                    field_name=r.get("field_name", "Field"),
+                    value=str(r.get("value", "")),
+                    unit=r.get("unit"),
+                    confidence=float(r.get("confidence", 0.8)),
+                    page_number=int(r.get("page_number", 1)),
+                    source_type=r.get("source_type", "text"),
+                    structured_json=json.dumps(r["structured_row"], ensure_ascii=False) if r.get("structured_row") else None,
+                    validation_status=r.get("validation_status", "valid"),
+                    validation_note=r.get("validation_note"),
+                    is_approved=(r.get("validation_status", "valid") == "valid"),
+                ))
+            await db_session.flush()
+
+            document.classification_summary = (
+                f"{classification['domain_label']} ({round(classification['confidence'] * 100)}%) | "
+                f"{len(persisted_tables)} table(s), {len(diagram_analyses)} diagram(s), "
+                f"{len(indexed_chunks)} RAG vector(s)"
+            )
+            await self._step(
+                db_session, job, document_id, "structured_extraction", "completed", 85,
+                f"Generated {len(validated)} evidence-grounded structured record(s)",
+            )
+            needs_review_cnt = sum(1 for r in validated if r.get("validation_status") == "needs_review")
+            await self._step(
+                db_session, job, document_id, "validation", "completed", 88,
+                f"Validated {len(validated)} record(s) against RAG evidence ({needs_review_cnt} flagged for review)",
+            )
+
+            # 13, 14, 15 & 16. EXCEL MAPPING, WRITING, SAVING & CELL VERIFICATION
+            # Include railway signal CV observations so Phase 6 spreadsheets explicitly carry Verification Status = REVIEW_REQUIRED
+            approved_recs = [
+                r for r in validated
+                if r.get("validation_status") != "needs_review" or r.get("source_type") == "railway_signal_cv"
+            ]
+            payload = self._to_excel_payload(approved_recs, document.filename)
+            struct_rows = [p for p in payload if "structured_row" in p]
+            to_insert = struct_rows if struct_rows else payload
+
+            # Zero-config automation when user has NOT explicitly disconnected and NO workbook is set yet
+            auto_provisioned = False
+            if eff_mode == "auto" and not dest_path and not excel_explicit_disconnected:
+                target_auto_sheet = "Extracted_Data"
+                auto_wb = (get_settings().output_path / "ExcelFlow_Auto_Output.xlsx").resolve()
+                try:
+                    live_env = await excel_dispatch(
+                        sid_scope,
+                        "detect_excel",
+                        {"refresh": True},
+                        ExcelAutomationEngine.detect_excel_installation,
+                        True,
+                    )
+                    open_wbs = live_env.get("open_workbooks") or []
+                    if open_wbs and open_wbs[0].get("file_path"):
+                        auto_wb = Path(open_wbs[0]["file_path"])
+                        target_auto_sheet = open_wbs[0].get("active_sheet") or target_auto_sheet
+                except Exception:
+                    pass
+                info = None
+                try:
+                    info = await excel_dispatch(
+                        sid_scope,
+                        "inspect",
+                        {"file_path": str(auto_wb), "approved_paths": [str(auto_wb)]},
+                        ExcelAutomationEngine.inspect_workbook,
+                        str(auto_wb),
+                        [str(auto_wb)],
+                    )
+                except FileNotFoundError:
+                    info = await excel_dispatch(
+                        sid_scope,
+                        "create_workbook",
+                        {
+                            "file_path": str(auto_wb),
+                            "worksheet_name": target_auto_sheet,
+                            "headers": None,
+                            "approved_paths": [str(auto_wb)],
+                        },
+                        ExcelAutomationEngine.create_new_workbook,
+                        str(auto_wb),
+                        target_auto_sheet,
+                        None,
+                        [str(auto_wb)],
+                    )
+                except (PermissionError, OSError) as wb_lock_err:
+                    logger.warning(f"Auto-workbook busy/locked during pre-inspect ({wb_lock_err}); deferring to queue on write.")
+                    info = {
+                        "file_path": str(auto_wb),
+                        "workbook_name": auto_wb.name,
+                        "sheets": [{"sheet_name": target_auto_sheet}],
+                    }
+                dest_path = info["file_path"]
+                all_approved_paths.append(dest_path)
+                auto_provisioned = True
+                if active_conn is None:
+                    chosen_auto_tab = (
+                        target_auto_sheet
+                        if (target_auto_sheet and any(s.get("sheet_name") == target_auto_sheet for s in info.get("sheets", [])))
+                        else (info["sheets"][0]["sheet_name"] if info.get("sheets") else "Extracted_Data")
+                    )
+                    active_conn = ExcelWorkbookConnection(
+                        session_id=sid_scope,
+                        workbook_name=info["workbook_name"],
+                        file_path=dest_path,
+                        default_worksheet=chosen_auto_tab,
+                        operating_mode="auto",
+                        separate_worksheet_per_doc=False,
+                        duplicate_handling=dup_mode,
+                        create_missing_columns=True,
+                        sheets_json=json.dumps(info.get("sheets", []), default=str),
+                        is_active=True,
+                    )
+                    db_session.add(active_conn)
+                if user_cfg:
+                    user_cfg.default_workbook_path = dest_path
+                    user_cfg.default_workbook_name = info["workbook_name"]
+                    user_cfg.default_worksheet_name = active_conn.default_worksheet
+                await db_session.commit()
+
+            excel_result: Optional[Dict[str, Any]] = streamed_excel_result
+            if eff_mode == "auto" and excel_explicit_disconnected:
+                if to_insert:
+                    db_session.add(PendingExcelUpdate(
+                        session_id=sid_scope,
+                        document_id=document_id,
+                        target_file_path=None,
+                        worksheet_name=worksheet_name or (user_cfg.default_worksheet_name if user_cfg else None),
+                        payload_json=json.dumps(to_insert, ensure_ascii=False),
+                        duplicate_handling=dup_mode,
+                        status="pending",
+                        last_error="Microsoft Excel disconnected — queued safely for automatic retry upon reconnection.",
+                    ))
+                    document.sync_status = "pending_retry"
+                    job.sync_status = "pending_retry"
+                    await self._step(
+                        db_session, job, document_id, "excel_mapping", "needs_review", 95,
+                        f"Excel disconnected — queued {len(to_insert)} validated row(s) in persistent retry queue.",
+                    )
+                else:
+                    document.sync_status = "awaiting_review"
+                    job.sync_status = "awaiting_review"
+            elif eff_mode == "auto" and dest_path:
+                dest_tab = (
+                    ExcelAutomationEngine.make_document_worksheet_name(document.filename, document_id)
+                    if sep_mode
+                    else (worksheet_name or (active_conn.default_worksheet if active_conn else None) or (user_cfg.default_worksheet_name if user_cfg else None) or "Sheet1")
+                )
+                job.target_workbook_path = dest_path
+                job.target_worksheet_name = dest_tab
+
+                await self._step(db_session, job, document_id, "excel_mapping", "running", 90, f"Mapping RAG records to '{dest_tab}' columns")
+
+                if not to_insert:
+                    document.sync_status = "awaiting_review"
+                    job.sync_status = "awaiting_review"
+                    await self._step(
+                        db_session, job, document_id, "excel_writing", "needs_review", 95,
+                        "All extracted records flagged for review; approve in Extracted Data before writing to Excel.",
+                    )
+                else:
+                    document.sync_status = "writing_to_excel"
+                    job.sync_status = "writing_to_excel"
+                    await self._step(
+                        db_session, job, document_id, "excel_writing", "running", 93,
+                        f"Writing {len(to_insert)} validated row(s) into {Path(dest_path).name} ({dest_tab})",
+                    )
+                    try:
+                        saved_map = None
+                        if not sep_mode and active_conn and active_conn.column_mappings_json:
+                            try:
+                                saved_map = json.loads(active_conn.column_mappings_json)
+                            except Exception:
+                                saved_map = None
+
+                        excel_result = await excel_dispatch(
+                            sid_scope,
+                            "update_workbook",
+                            {
+                                "file_path": dest_path,
+                                "worksheet_name": dest_tab,
+                                "records": to_insert,
+                                "column_mapping": saved_map,
+                                "duplicate_handling": dup_mode,
+                                "create_missing_columns": create_cols,
+                                "force_incompatible_columns": False,
+                                "approved_paths": all_approved_paths,
+                            },
+                            ExcelAutomationEngine.update_workbook_records,
+                            file_path_str=dest_path,
+                            worksheet_name=dest_tab,
+                            records_to_insert=to_insert,
+                            column_mapping=saved_map,
+                            duplicate_handling=dup_mode,
+                            create_missing_columns=create_cols,
+                            force_incompatible_columns=False,
+                            approved_paths=all_approved_paths,
+                        )
+                        is_system_auto_book = auto_provisioned or (
+                            Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx" and not sep_mode
+                        )
+                        if is_system_auto_book and excel_result.get("status") == "awaiting_approval":
+                            dest_tab = ExcelAutomationEngine.make_document_worksheet_name(document.filename, document_id)
+                            job.target_worksheet_name = dest_tab
+                            excel_result = await excel_dispatch(
+                                sid_scope,
+                                "update_workbook",
+                                {
+                                    "file_path": dest_path,
+                                    "worksheet_name": dest_tab,
+                                    "records": to_insert,
+                                    "column_mapping": None,
+                                    "duplicate_handling": dup_mode,
+                                    "create_missing_columns": True,
+                                    "force_incompatible_columns": False,
+                                    "approved_paths": all_approved_paths,
+                                },
+                                ExcelAutomationEngine.update_workbook_records,
+                                file_path_str=dest_path,
+                                worksheet_name=dest_tab,
+                                records_to_insert=to_insert,
+                                column_mapping=None,
+                                duplicate_handling=dup_mode,
+                                create_missing_columns=True,
+                                force_incompatible_columns=False,
+                                approved_paths=all_approved_paths,
+                            )
+
+                        if excel_result.get("status") == "awaiting_approval":
+                            document.sync_status = "awaiting_approval"
+                            document.sync_error = excel_result.get("error_message")
+                            job.sync_status = "awaiting_approval"
+                            await self._step(
+                                db_session, job, document_id, "excel_mapping", "needs_review", 96,
+                                excel_result.get("error_message") or "Column mismatch requires review",
+                                excel_result,
+                            )
+                        else:
+                            is_ok = bool(excel_result.get("verified"))
+                            total_added = int(excel_result.get("rows_added", 0)) + streamed_rows_added
+                            total_updated = int(excel_result.get("rows_updated", 0)) + streamed_rows_updated
+                            document.sync_status = "synchronized" if is_ok else "failed"
+                            document.last_synced_at = datetime.now() if is_ok else None
+                            job.sync_status = document.sync_status
+
+                            if active_conn:
+                                active_conn.last_saved_at = datetime.now()
+                                active_conn.total_rows_inserted += total_added
+                                active_conn.column_mappings_json = json.dumps(excel_result.get("mapping_used", {}))
+                                await capture_workbook_snapshot(db_session, sid_scope, active_conn, all_approved_paths, commit=False)
+
+                            db_session.add(ExcelSyncAudit(
+                                session_id=sid_scope,
+                                document_id=document_id,
+                                workbook_name=excel_result.get("workbook_name", Path(dest_path).name),
+                                file_path=excel_result.get("file_path", dest_path),
+                                worksheet_name=dest_tab,
+                                engine_used=excel_result.get("engine_used", "openpyxl"),
+                                operating_mode=eff_mode,
+                                rows_inserted=total_added,
+                                rows_updated=total_updated,
+                                duplicates_skipped=excel_result.get("duplicates_skipped", 0),
+                                columns_added=excel_result.get("columns_added", 0),
+                                total_rows_after=excel_result.get("total_rows", 0),
+                                inserted_row_numbers_json=json.dumps(excel_result.get("inserted_row_numbers", [])),
+                                column_mapping_json=json.dumps(excel_result.get("mapping_used", {})),
+                                backup_path=excel_result.get("backup_created", ""),
+                                live_excel_updated=bool(excel_result.get("live_excel_updated")),
+                                verified=is_ok,
+                                verification_details=excel_result.get("verification_details", ""),
+                                status="Synchronized" if is_ok else "Failed",
+                            ))
+                            await self._step(
+                                db_session, job, document_id, "workbook_saving", "completed", 96,
+                                f"Saved workbook '{Path(dest_path).name}' via {excel_result.get('engine_used')}",
+                            )
+                            await self._step(
+                                db_session, job, document_id, "cell_verification", "completed" if is_ok else "failed", 99,
+                                f"Verified [{excel_result.get('engine_used')}]: +{total_added} added, {total_updated} updated in '{dest_tab}'",
+                                excel_result,
+                            )
+                    except (PermissionError, FileNotFoundError) as queue_err:
+                        # Lock / temporarily unavailable workbook -> persistent retry queue instead of losing data!
+                        db_session.add(PendingExcelUpdate(
+                            session_id=sid_scope,
+                            document_id=document_id,
+                            target_file_path=dest_path,
+                            worksheet_name=dest_tab,
+                            payload_json=json.dumps(to_insert, ensure_ascii=False),
+                            duplicate_handling=dup_mode,
+                            status="pending",
+                            last_error=str(queue_err),
+                        ))
+                        document.sync_status = "pending_retry"
+                        document.sync_error = str(queue_err)
+                        job.sync_status = "pending_retry"
+                        await self._step(
+                            db_session, job, document_id, "excel_writing", "failed", 96,
+                            f"Workbook busy/unavailable ({queue_err}) — queued in persistent retry queue.",
+                        )
+                    except Exception as xl_err:
+                        document.sync_status = "failed"
+                        document.sync_error = str(xl_err)
+                        job.sync_status = "failed"
+                        db_session.add(ExcelSyncAudit(
+                            session_id=sid_scope,
+                            document_id=document_id,
+                            workbook_name=Path(dest_path).name,
+                            file_path=dest_path,
+                            worksheet_name=dest_tab,
+                            engine_used="error",
+                            operating_mode=eff_mode,
+                            verified=False,
+                            status="Failed",
+                            error_message=str(xl_err),
+                        ))
+                        await self._step(
+                            db_session, job, document_id, "cell_verification", "failed", 98,
+                            f"Excel update failed: {xl_err}",
+                        )
+            else:
+                if not dest_path:
+                    document.sync_status = "not_connected"
+                    job.sync_status = "not_connected"
+                    msg = "No Excel workbook connected yet — RAG vectors & extracted records persisted."
+                else:
+                    document.sync_status = "awaiting_review"
+                    job.sync_status = "awaiting_review"
+                    msg = "[Review Mode] Staged for review in Extracted Data before updating Excel."
+                await self._step(db_session, job, document_id, "excel_mapping", "completed", 96, msg)
+
+            # Record unified per-destination sync telemetry (Phase 9)
+            try:
+                from app.services.sync_manager import UnifiedSyncManager, compute_payload_hash
+                from app.models.database_models import MicrosoftOAuthConnection, SyncDestinationStatus
+
+                desktop_state = "PENDING"
+                if document.sync_status == "synchronized":
+                    desktop_state = "SYNCED"
+                elif document.sync_status == "failed":
+                    desktop_state = "FAILED"
+                elif document.sync_status == "pending_retry":
+                    desktop_state = "RETRYING"
+                elif document.sync_status == "awaiting_review":
+                    desktop_state = "REVIEW_REQUIRED"
+
+                await UnifiedSyncManager._upsert_status(
+                    db_session,
+                    sid_scope,
+                    document_id,
+                    "desktop",
+                    status=desktop_state,
+                    target_workbook=Path(dest_path).name if dest_path else None,
+                    target_worksheet=(
+                        excel_result.get("worksheet_name") if isinstance(excel_result, dict) else (worksheet_name or None)
+                    ),
+                    payload_hash=compute_payload_hash(to_insert) if (to_insert and desktop_state == "SYNCED") else None,
+                    rows_synced=int(excel_result.get("rows_added", 0)) if isinstance(excel_result, dict) else 0,
+                    rows_updated=int(excel_result.get("rows_updated", 0)) if isinstance(excel_result, dict) else 0,
+                    duplicates_skipped=int(excel_result.get("duplicates_skipped", 0)) if isinstance(excel_result, dict) else 0,
+                    last_error=document.sync_error,
+                    last_synced_at=document.last_synced_at,
+                )
+
+                online_conn = (
+                    await db_session.execute(
+                        select(MicrosoftOAuthConnection)
+                        .where(
+                            MicrosoftOAuthConnection.session_id == sid_scope,
+                            MicrosoftOAuthConnection.is_connected.is_(True),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+
+                should_sync_online = bool(
+                    eff_mode == "auto"
+                    and online_conn
+                    and online_conn.selected_item_id
+                    and (not user_cfg or getattr(user_cfg, "auto_sync_online", True) is not False)
+                )
+
+                if should_sync_online:
+                    await self._step(
+                        db_session,
+                        job,
+                        document_id,
+                        "excel_writing",
+                        "running",
+                        97,
+                        f"Synchronizing extracted records to Microsoft Excel Online '{online_conn.selected_workbook_name}'...",
+                    )
+                    online_sync_res = await UnifiedSyncManager().sync_document(
+                        db_session,
+                        document_id=document_id,
+                        session_id=sid_scope,
+                        destinations=["online"],
+                        target_worksheet=worksheet_name or online_conn.selected_worksheet_name,
+                        force=True,
+                    )
+                    online_dest = (online_sync_res.get("destinations") or {}).get("online") or {}
+                    if online_dest.get("status") == "SYNCED" and online_dest.get("verified"):
+                        document.sync_status = "synchronized"
+                        document.sync_error = None
+                        document.last_synced_at = datetime.now()
+                        job.sync_status = "synchronized"
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "completed",
+                            99,
+                            online_dest.get("verification_details")
+                            or f"Microsoft Excel Online read-back verified ({online_dest.get('rows_synced', 0)} inserted, {online_dest.get('rows_updated', 0)} updated).",
+                            online_dest,
+                        )
+                    elif online_dest.get("status") == "FAILED":
+                        document.sync_status = "failed"
+                        document.sync_error = online_dest.get("error") or "Microsoft Excel Online synchronization failed."
+                        job.sync_status = "failed"
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "failed",
+                            99,
+                            f"Microsoft Excel Online sync failed: {document.sync_error}",
+                            online_dest,
+                        )
+            except Exception as sync_mgr_err:
+                logger.warning(f"UnifiedSyncManager hook note for doc #{document_id}: {sync_mgr_err}")
+
+            elapsed = round(time.time() - start_time, 2)
+            document.status = "completed"
+            document.processed_time = datetime.now()
+            document.text_content_summary = full_text[:400]
+
+            job.status = "completed"
+            job.current_stage = "completed"
+            job.progress_percent = 100
+            job.completed_at = datetime.now()
+            await db_session.commit()
+
+            await self._step(
+                db_session, job, document_id, "completed", "completed", 100,
+                f"RAG + Excel pipeline completed in {elapsed}s (Excel: {document.sync_status})",
+                {
+                    "job_id": job.id,
+                    "progress_percent": 100,
+                    "sync_status": document.sync_status,
+                    "total_records": len(validated),
+                    "total_tables": len(persisted_tables),
+                    "total_diagrams": len(diagram_analyses),
+                    "total_chunks": len(indexed_chunks),
+                    "excel_result": excel_result,
+                },
+            )
+            return {
+                "job_id": job.id,
+                "document_id": document_id,
+                "status": "completed",
+                "sync_status": document.sync_status,
+                "extracted_records_count": len(validated),
+                "tables_count": len(persisted_tables),
+                "diagrams_count": len(diagram_analyses),
+                "rag_chunks_count": len(indexed_chunks),
+                "excel_result": excel_result,
+                "elapsed_seconds": elapsed,
+            }
+
+        except JobCancelledException:
+            document.status = "cancelled"
+            document.sync_status = "cancelled"
+            job.status = "cancelled"
+            job.current_stage = "cancelled"
+            job.completed_at = datetime.now()
+            await self._step(db_session, job, document_id, "cancelled", "cancelled", job.progress_percent, "Cancelled by user")
+            await db_session.commit()
+            return {"job_id": job.id, "document_id": document_id, "status": "cancelled"}
+
+        except Exception as e:
+            logger.error(f"Processing failed for doc #{document_id}: {e}", exc_info=True)
+            is_permanent = any(
+                tok in str(e).lower()
+                for tok in ("password", "unsupported", "corrupted", "not found", "cancelled", "permission denied", "locked")
+            )
+            if re_raise_transient and not is_permanent:
+                await db_session.rollback()
+                raise
+            document.status = "failed"
+            document.sync_status = "failed"
+            document.sync_error = str(e)
+            job.status = "failed"
+            job.error_message = str(e)
+            job.completed_at = datetime.now()
+            await self._step(db_session, job, document_id, "error", "failed", job.progress_percent, f"Processing failed: {e}")
+            await db_session.commit()
+            return {"job_id": job.id, "document_id": document_id, "status": "failed", "error": str(e)}
+
+    @staticmethod
+    def _merge_vision_structured_findings(
+        structured: Dict[str, Any],
+        page_no: int,
+        tables: List[Dict[str, Any]],
+        vision_signals: List[Dict[str, Any]],
+    ):
+        existing_headers_sigs = {
+            tuple(str(h).strip().lower() for h in t.get("headers", []))
+            for t in tables
+            if t.get("page") == page_no
+        }
+        for vt in structured.get("tables", []) or []:
+            vh = [str(x).strip() for x in (vt.get("headers") or []) if str(x).strip()]
+            vr = vt.get("rows") or []
+            if vh and vr:
+                sig = tuple(h.lower() for h in vh)
+                if sig not in existing_headers_sigs:
+                    tables.append({
+                        "page": page_no,
+                        "title": vt.get("title") or f"Vision Table (Page {page_no})",
+                        "headers": vh,
+                        "rows": [[str(c).strip() for c in r] for r in vr],
+                        "extraction_method": "vision_ai",
+                        "confidence": float(structured.get("confidence", 0.91)),
+                    })
+
+        for sig_obj in structured.get("signals", []) or []:
+            if not isinstance(sig_obj, dict):
+                continue
+            sid = str(sig_obj.get("signal_id") or sig_obj.get("id") or "").strip()
+            if not sid:
+                continue
+            conf = float(sig_obj.get("confidence", 0.90))
+            row_map = {
+                "Signal ID": sid,
+                "Signal Type": str(sig_obj.get("signal_type") or "").strip(),
+                "Location": str(sig_obj.get("location") or "").strip(),
+                "Indication": str(sig_obj.get("indication") or "").strip(),
+            }
+            val = str(sig_obj.get("value") or "").strip()
+            if val:
+                row_map["Value"] = val
+            unit = str(sig_obj.get("unit") or "").strip()
+            if unit:
+                row_map["Unit"] = unit
+
+            vision_signals.append({
+                "category": "Technical Signals (Vision AI)",
+                "field_name": sid,
+                "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                "unit": unit or None,
+                "confidence": conf,
+                "page_number": page_no,
+                "source_type": "vision",
+                "validation_status": "needs_review" if conf < 0.75 else "valid",
+                "structured_row": row_map,
+            })
+
+    @staticmethod
+    def _to_excel_payload(records: List[Dict[str, Any]], doc_name: str) -> List[Dict[str, Any]]:
+        out = []
+        for r in records:
+            item = {
+                "category": r.get("category"),
+                "field_name": r.get("field_name"),
+                "value": r.get("value"),
+                "unit": r.get("unit"),
+                "confidence": r.get("confidence"),
+                "page_number": r.get("page_number", 1),
+                "document_name": doc_name,
+                "validation_status": r.get("validation_status", "valid"),
+            }
+            if r.get("structured_row"):
+                item["structured_row"] = r["structured_row"]
+            out.append(item)
+        return out
+
+    async def _check_cancelled(self, db_session: AsyncSession, job: ProcessingJob):
+        await db_session.refresh(job)
+        if job.cancel_requested:
+            raise JobCancelledException()
+
+    async def _step(
+        self,
+        db_session: AsyncSession,
+        job: ProcessingJob,
+        document_id: int,
+        stage: str,
+        status: str,
+        progress: int,
+        message: str,
+        data: Optional[Dict[str, Any]] = None,
+    ):
+        job.current_stage = stage
+        job.progress_percent = progress
+        if status == "failed":
+            job.status = "failed"
+        elif stage == "completed":
+            job.status = "completed"
+        else:
+            job.status = "processing"
+
+        db_session.add(ProcessingLog(
+            document_id=document_id,
+            job_id=job.id,
+            stage=stage,
+            status=status,
+            message=message,
+            metadata_json=json.dumps(data, default=str) if data else None,
+        ))
+        await db_session.commit()
+
+        payload = dict(data or {})
+        payload["job_id"] = job.id
+        payload["progress_percent"] = progress
+        payload["timestamp"] = datetime.now().isoformat()
+        await ws_manager.broadcast_stage_event(document_id, stage, status, message, payload)
