@@ -8,11 +8,13 @@ import {
   getDashboardSummary, autoConnectExcel, openWorkbookInDesktop,
   downloadActiveExcel, formatApiError
 } from '../services/api';
+import VisualQueueDisplay from '../components/VisualQueueDisplay';
 
 export default function DashboardPage() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
+  const [queueRefreshKey, setQueueRefreshKey] = useState(0);
   const [error, setError] = useState(null);
   const autoTriedRef = useRef(false);
 
@@ -79,7 +81,7 @@ export default function DashboardPage() {
           <p className="page-desc">Document extraction progress and real Microsoft Excel workbook synchronization status.</p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <button className="btn btn-secondary" onClick={loadDashboard} disabled={loading}>
+          <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadDashboard(); }} disabled={loading}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
           <Link to="/upload" className="btn btn-primary">
@@ -255,6 +257,13 @@ export default function DashboardPage() {
           <div className="kpi-sub">{data?.rag_retrievals_count ?? 0} hybrid retrievals</div>
         </div>
       </div>
+
+      {/* Live Background Task Queue */}
+      <VisualQueueDisplay
+        compact
+        title="Live Document & Signal Queue"
+        refreshKey={queueRefreshKey}
+      />
 
       {/* Recent Processing Activity */}
       <div className="card">

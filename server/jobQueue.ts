@@ -208,6 +208,21 @@ export class BackgroundJobWorker {
     }
     this.store.state.jobs.unshift(job);
     this.store.saveNow();
+    this.broadcast({
+      document_id: job.document_id,
+      job_id: job.id,
+      stage: 'uploaded',
+      canonical_stage: 'UPLOADED',
+      status: 'running',
+      message: 'Document persisted to storage and queued for background RAG + Excel pipeline.',
+      timestamp: nowIso,
+      data: {
+        progress_percent: job.progress_percent,
+        sync_status: job.sync_status,
+        canonical_stage: 'UPLOADED',
+        job_status: 'queued',
+      },
+    });
     this.drainQueue();
     return job;
   }

@@ -11,6 +11,7 @@ import {
   downloadDocumentExcel, downloadDocumentCsv, triggerUnifiedSync, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
+import VisualQueueDisplay from '../components/VisualQueueDisplay';
 
 export default function UploadExtractPage() {
   const [queuedFiles, setQueuedFiles] = useState([]);
@@ -26,6 +27,7 @@ export default function UploadExtractPage() {
   const [showPwdPrompt, setShowPwdPrompt] = useState(false);
   const [activeDocId, setActiveDocId] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
+  const [queueRefreshKey, setQueueRefreshKey] = useState(0);
   const [error, setError] = useState(null);
   const [successNote, setSuccessNote] = useState(null);
   const fileInputRef = useRef(null);
@@ -259,6 +261,7 @@ export default function UploadExtractPage() {
       setPdfPassword('');
       setShowPwdPrompt(false);
       if (uploaded.length > 0) setActiveDocId(uploaded[0].id);
+      setQueueRefreshKey((k) => k + 1);
       await loadWorkspace();
     } catch (err) {
       const msg = formatApiError(err);
@@ -280,6 +283,7 @@ export default function UploadExtractPage() {
         worksheetName: dash?.worksheet_name || null,
       });
       setActiveDocId(docId);
+      setQueueRefreshKey((k) => k + 1);
       await loadWorkspace();
     } catch (err) {
       setError(formatApiError(err));
@@ -292,6 +296,7 @@ export default function UploadExtractPage() {
       setActiveDocId(null);
       setLiveStatus(null);
     }
+    setQueueRefreshKey((k) => k + 1);
     await loadWorkspace();
   };
 
@@ -302,7 +307,7 @@ export default function UploadExtractPage() {
           <h2 className="page-title">Upload Documents</h2>
           <p className="page-desc">Upload PDFs or images to run OCR, table & signal extraction, and update your Microsoft Excel workbook.</p>
         </div>
-        <button className="btn btn-secondary" onClick={loadWorkspace}>
+        <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadWorkspace(); }}>
           <RefreshCw size={15} /> Refresh
         </button>
       </div>
@@ -492,6 +497,15 @@ export default function UploadExtractPage() {
           </div>
         )}
       </div>
+
+      {/* Live Visual Queue of Uploaded Documents & Signal Tasks */}
+      <VisualQueueDisplay
+        selectedDocId={activeDocId ? String(activeDocId) : ''}
+        onSelectDoc={(id) => setActiveDocId(Number(id))}
+        compact
+        title="Active Upload & Extraction Queue"
+        refreshKey={queueRefreshKey}
+      />
 
       {/* Live WebSocket Pipeline Progress */}
       {liveStatus && (

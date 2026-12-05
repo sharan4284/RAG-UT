@@ -649,7 +649,47 @@ export function createAppServer(customDataDir?: string) {
   app.get('/api/jobs', (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const limit = Math.min(100, Number(req.query.limit || 30));
-    res.json(store.state.jobs.filter((j) => j.session_id === sessionId).slice(0, limit));
+    const docsById = new Map(
+      store.state.documents.filter((d) => d.session_id === sessionId).map((d) => [d.id, d])
+    );
+    const signalsByDoc = new Map<number, typeof store.state.signals>();
+    for (const sig of store.state.signals) {
+      if (sig.session_id !== sessionId) continue;
+      const list = signalsByDoc.get(sig.document_id);
+      if (list) list.push(sig);
+      else signalsByDoc.set(sig.document_id, [sig]);
+    }
+    const jobs = store.state.jobs
+      .filter((j) => j.session_id === sessionId)
+      .slice(0, limit)
+      .map((j) => {
+        const doc = docsById.get(j.document_id);
+        const docSignals = signalsByDoc.get(j.document_id) || [];
+        return {
+          ...j,
+          filename: doc?.filename || `Document #${j.document_id}`,
+          file_type: doc?.file_type || '',
+          file_size: doc?.file_size || 0,
+          page_count: doc?.page_count || 1,
+          domain: doc?.domain || 'general_technical',
+          records_extracted: doc?.records_extracted || 0,
+          tables_detected: doc?.tables_detected || 0,
+          signals_detected: doc?.signals_detected || docSignals.length,
+          processing_time_ms: doc?.processing_time_ms || 0,
+          destination_workbook: doc?.destination_workbook || '',
+          destination_worksheet: doc?.destination_worksheet || '',
+          signals: docSignals.map((s) => ({
+            id: s.id,
+            signal_id: s.signal_id,
+            signal_type: s.signal_type,
+            visible_light_color: s.visible_light_color,
+            illumination_status: s.illumination_status,
+            verification_status: s.verification_status,
+            confidence_score: s.confidence_score,
+          })),
+        };
+      });
+    res.json(jobs);
   });
 
   app.post('/api/jobs/:jobId/cancel', (req, res) => {
@@ -661,7 +701,26 @@ export function createAppServer(customDataDir?: string) {
     }
     job.status = 'cancelled';
     job.completed_at = new Date().toISOString();
+    const doc = store.state.documents.find((d) => d.id === job.document_id && d.session_id === sessionId);
+    if (doc && (doc.status === 'queued' || doc.status === 'processing')) {
+      doc.status = 'cancelled' as any;
+      doc.sync_status = 'cancelled' as any;
+    }
     store.saveNow();
+    broadcastEvent({
+      document_id: job.document_id,
+      job_id: job.id,
+      stage: 'cancelled',
+      canonical_stage: 'CANCELLED',
+      status: 'failed',
+      message: 'Background processing task cancelled by user.',
+      timestamp: job.completed_at,
+      data: {
+        progress_percent: job.progress_percent,
+        sync_status: doc?.sync_status || job.sync_status,
+        canonical_stage: 'CANCELLED',
+      },
+    });
     res.json({ status: 'cancelled', job_id: job.id });
   });
 

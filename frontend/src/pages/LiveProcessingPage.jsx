@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Activity, CheckCircle2, AlertCircle, Clock, XCircle, RefreshCw, Play, AlertTriangle
 } from 'lucide-react';
@@ -7,6 +7,7 @@ import {
   listDocuments, listJobs, getProcessingStatus, getDocumentDetails, cancelJob,
   processDocument, getDetailedHealth, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
 } from '../services/api';
+import VisualQueueDisplay from '../components/VisualQueueDisplay';
 
 const CANONICAL_STAGES = [
   { label: 'UPLOADED', substages: ['uploaded'] },
@@ -26,18 +27,34 @@ const PIPELINE_STAGES = [
 ];
 
 export default function LiveProcessingPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialDocParam = searchParams.get('doc') || '';
   const [documents, setDocuments] = useState([]);
   const [jobs, setJobs] = useState([]);
-  const [selectedId, setSelectedId] = useState('');
+  const [selectedId, setSelectedId] = useState(initialDocParam);
   const [docDetail, setDocDetail] = useState(null);
   const [statusData, setStatusData] = useState(null);
   const [workerInfo, setWorkerInfo] = useState(null);
   const [liveFeed, setLiveFeed] = useState([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [queueRefreshKey, setQueueRefreshKey] = useState(0);
   const [error, setError] = useState(null);
   const docWsRef = useRef(null);
   const globalWsRef = useRef(null);
+
+  const selectDocument = (id) => {
+    const nextId = id ? String(id) : '';
+    setSelectedId(nextId);
+    setSearchParams(nextId ? { doc: nextId } : {});
+  };
+
+  useEffect(() => {
+    const docParam = searchParams.get('doc') || '';
+    if (docParam && docParam !== selectedId) {
+      setSelectedId(docParam);
+    }
+  }, [searchParams, selectedId]);
 
   const loadBase = async () => {
     try {
@@ -50,7 +67,7 @@ export default function LiveProcessingPage() {
       setDocuments(docs);
       setJobs(jobList);
       if (healthDet?.worker_telemetry) setWorkerInfo(healthDet.worker_telemetry);
-      if (!selectedId && docs.length > 0) {
+      if (!selectedId && !initialDocParam && docs.length > 0) {
         setSelectedId(String(docs[0].id));
       }
     } catch (err) {
@@ -139,6 +156,7 @@ export default function LiveProcessingPage() {
     try {
       setBusy(true);
       await processDocument(selectedId);
+      setQueueRefreshKey((k) => k + 1);
       await loadDocStatus(selectedId);
       await loadBase();
     } catch (err) {
@@ -152,6 +170,7 @@ export default function LiveProcessingPage() {
     try {
       setBusy(true);
       await cancelJob(jobId);
+      setQueueRefreshKey((k) => k + 1);
       await loadBase();
       if (selectedId) await loadDocStatus(selectedId);
     } catch (err) {
@@ -185,13 +204,13 @@ export default function LiveProcessingPage() {
               Worker: {workerInfo.status} ({workerInfo.queue_backend}) · {workerInfo.memory_mb ?? '—'} MB
             </span>
           )}
-          <select id="live-processing-doc-select" name="processing_document_id" aria-label="Select Document to Monitor" className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+          <select id="live-processing-doc-select" name="processing_document_id" aria-label="Select Document to Monitor" className="input" style={{ width: 250 }} value={selectedId} onChange={(e) => selectDocument(e.target.value)}>
             <option value="">-- Select Document --</option>
             {documents.map((d) => (
               <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>
             ))}
           </select>
-          <button className="btn btn-secondary" onClick={() => { loadBase(); if (selectedId) loadDocStatus(selectedId); }}>
+          <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadBase(); if (selectedId) loadDocStatus(selectedId); }}>
             <RefreshCw size={14} /> Refresh
           </button>
           {selectedId && (
@@ -203,6 +222,13 @@ export default function LiveProcessingPage() {
       </div>
 
       {error && <div className="alerts alert-danger">{error}</div>}
+
+      <VisualQueueDisplay
+        selectedDocId={selectedId}
+        onSelectDoc={selectDocument}
+        title="Background Processing Queue (Documents & Signals)"
+        refreshKey={queueRefreshKey}
+      />
 
       {docDetail?.failed_pages && docDetail.failed_pages.length > 0 && (
         <div className="alerts alert-warning">
@@ -344,50 +370,23 @@ export default function LiveProcessingPage() {
         </div>
       </div>
 
-      <div className="two-col">
-        <div className="card">
-          <div className="card-title">Recent Background Worker Jobs ({jobs.length})</div>
-          {jobs.length === 0 ? (
-            <div className="empty-state">No jobs queued yet.</div>
-          ) : (
-            <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
-              <table className="data-table">
-                <thead>
-                  <tr><th>Doc</th><th>Stage</th><th>Progress</th><th>Sync</th></tr>
-                </thead>
-                <tbody>
-                  {jobs.map((j) => (
-                    <tr key={j.id} onClick={() => setSelectedId(String(j.document_id))} style={{ cursor: 'pointer' }}>
-                      <td><strong>#{j.document_id}</strong></td>
-                      <td>{j.current_stage}</td>
-                      <td>{j.progress_percent}%</td>
-                      <td><span className={`badge badge-${j.sync_status}`}>{j.sync_status}</span></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-
-        <div className="card">
-          <div className="card-title">Global Live WebSocket Event Stream</div>
-          {liveFeed.length === 0 ? (
-            <div className="empty-state">Upload or reprocess a document to watch live WebSocket events appear here.</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
-              {liveFeed.map((ev, i) => (
-                <div key={i} style={{ padding: '7px 10px', borderRadius: 6, background: 'var(--bg-subtle)', fontSize: '0.78rem', border: '1px solid var(--glass-border)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                    <span>Doc #{ev.document_id} · {ev.stage} ({ev.status})</span>
-                    <span style={{ color: 'var(--text-muted)' }}>{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : ''}</span>
-                  </div>
-                  <div style={{ color: 'var(--text-secondary)' }}>{ev.message}</div>
+      <div className="card">
+        <div className="card-title">Global Live WebSocket Event Stream</div>
+        {liveFeed.length === 0 ? (
+          <div className="empty-state">Upload or reprocess a document to watch live WebSocket events appear here.</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
+            {liveFeed.map((ev, i) => (
+              <div key={i} style={{ padding: '7px 10px', borderRadius: 6, background: 'var(--bg-subtle)', fontSize: '0.78rem', border: '1px solid var(--glass-border)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                  <span>Doc #{ev.document_id} · {ev.stage} ({ev.status})</span>
+                  <span style={{ color: 'var(--text-muted)' }}>{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : ''}</span>
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+                <div style={{ color: 'var(--text-secondary)' }}>{ev.message}</div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
