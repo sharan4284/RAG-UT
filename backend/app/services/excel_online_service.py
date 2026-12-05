@@ -568,6 +568,7 @@ class ExcelOnlineService:
                 if preferred.get("drive_id"):
                     conn.selected_drive_id = preferred.get("drive_id")
                 conn.selected_workbook_name = preferred.get("name") or "ExcelFlow_Online_Output.xlsx"
+                conn.selected_workbook_url = preferred.get("web_url") or conn.selected_workbook_url
                 conn.selected_worksheet_name = conn.selected_worksheet_name or "Extracted_Data"
                 await db.commit()
                 return
@@ -853,6 +854,7 @@ class ExcelOnlineService:
         conn.selected_item_id = item.get("id")
         conn.selected_drive_id = (item.get("parentReference") or {}).get("driveId") or conn.selected_drive_id
         conn.selected_workbook_name = item.get("name") or safe_name
+        conn.selected_workbook_url = item.get("webUrl") or conn.selected_workbook_url
         conn.selected_worksheet_name = ws.title
         await db.commit()
         return {

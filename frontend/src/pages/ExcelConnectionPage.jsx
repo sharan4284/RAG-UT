@@ -514,6 +514,16 @@ export default function ExcelConnectionPage() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <a
+            href="https://excel.cloud.microsoft/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary"
+            style={{ textDecoration: 'none' }}
+            title="Open Microsoft Excel Online in a new browser tab"
+          >
+            <ExternalLink size={14} /> Open Excel Online
+          </a>
           <button className="btn btn-secondary" onClick={handleSmartConnect} disabled={busy}>
             <CheckCircle2 size={14} /> Connect Local Backup
           </button>

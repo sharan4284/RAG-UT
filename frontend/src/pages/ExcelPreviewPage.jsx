@@ -199,6 +199,20 @@ export default function ExcelPreviewPage() {
           >
             <Cloud size={14} /> Microsoft Excel Online
           </button>
+          <a
+            href={dash?.excel_online?.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-secondary btn-sm"
+            style={{ textDecoration: 'none' }}
+          >
+            <ExternalLink size={14} /> Open in Excel Online
+          </a>
+          {!onlineReady && (
+            <Link to="/excel" className="btn btn-primary btn-sm" style={{ textDecoration: 'none' }}>
+              Connect &amp; Sync Excel Online
+            </Link>
+          )}
           <button
             className={`btn btn-sm ${sourceMode !== 'online' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => handleSwitchMode('local')}

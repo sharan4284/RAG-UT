@@ -482,6 +482,20 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <StatusBadge status={diagnostics?.overall_status || (onlineStatus?.connected ? 'CONNECTED' : (onlineStatus?.status || 'CONFIGURED'))} />
+            <a
+              href={onlineStatus?.connection?.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-secondary btn-sm"
+              style={{ textDecoration: 'none' }}
+              title={
+                onlineStatus?.connection?.selected_workbook_url
+                  ? 'Open the selected OneDrive workbook directly in Microsoft Excel Online'
+                  : 'Open Microsoft Excel Online in your browser'
+              }
+            >
+              <ExternalLink size={13} /> Open Excel Online
+            </a>
             {onlineStatus?.connected ? (
               <>
                 <button className="btn btn-secondary btn-sm" onClick={handleProbeGraph} disabled={busy || probing}>
@@ -710,17 +724,15 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
               <span><strong>Workbook:</strong> {conn.selected_workbook_name || 'None selected'}</span>
               <span><strong>Worksheet:</strong> {conn.selected_worksheet_name || 'Extracted_Data'}</span>
               <span><strong>Last Verified Sync:</strong> {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : 'Never'}</span>
-              {conn.selected_workbook_url && (
-                <a
-                  href={conn.selected_workbook_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-secondary btn-sm"
-                  style={{ marginLeft: 'auto', textDecoration: 'none' }}
-                >
-                  <ExternalLink size={12} /> Open in Excel Online
-                </a>
-              )}
+              <a
+                href={conn.selected_workbook_url || 'https://excel.cloud.microsoft/'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary btn-sm"
+                style={{ marginLeft: 'auto', textDecoration: 'none' }}
+              >
+                <ExternalLink size={12} /> Open in Excel Online
+              </a>
             </div>
 
             {discoveredHeaders && (

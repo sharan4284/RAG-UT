@@ -536,6 +536,7 @@ class MicrosoftOAuthConnection(Base):
     selected_item_id: Optional[str] = Column(String(256), nullable=True)
     selected_drive_id: Optional[str] = Column(String(256), nullable=True)
     selected_workbook_name: Optional[str] = Column(String(256), nullable=True)
+    selected_workbook_url: Optional[str] = Column(String(1024), nullable=True)
     selected_worksheet_name: Optional[str] = Column(String(128), nullable=True)
     workbook_session_id: Optional[str] = Column(String(512), nullable=True)
     is_connected: bool = Column(Boolean, nullable=False, default=True)

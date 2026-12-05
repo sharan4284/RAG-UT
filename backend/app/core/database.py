@@ -163,6 +163,9 @@ _ADDITIVE_MIGRATIONS: Dict[str, List[Tuple[str, str, str]]] = {
     "excel_workbook_connections": [
         ("last_snapshot_json", "TEXT", "TEXT"),
     ],
+    "microsoft_oauth_connections": [
+        ("selected_workbook_url", "VARCHAR(1024)", "VARCHAR(1024)"),
+    ],
     "extracted_data": [
         ("structured_json", "TEXT", "TEXT"),
         ("validation_status", "VARCHAR(32) DEFAULT 'valid'", "VARCHAR(32) DEFAULT 'valid'"),

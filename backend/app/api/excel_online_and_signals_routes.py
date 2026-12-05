@@ -64,6 +64,8 @@ class OnlineSelectWorkbookRequest(BaseModel):
     item_id: str
     drive_id: Optional[str] = None
     workbook_name: str
+    web_url: Optional[str] = None
+    workbook_url: Optional[str] = None
     worksheet_name: str = "Extracted_Data"
 
 
@@ -339,6 +341,7 @@ async def get_excel_online_status(
             "selected_item_id": conn.selected_item_id,
             "selected_drive_id": conn.selected_drive_id,
             "selected_workbook_name": conn.selected_workbook_name,
+            "selected_workbook_url": conn.selected_workbook_url,
             "selected_worksheet_name": conn.selected_worksheet_name,
             "last_synced_at": conn.last_synced_at.isoformat() if conn.last_synced_at else None,
             "last_error": conn.last_error,
@@ -566,6 +569,7 @@ async def poll_excel_online_device_code(
                 "selected_item_id": conn.selected_item_id,
                 "selected_drive_id": conn.selected_drive_id,
                 "selected_workbook_name": conn.selected_workbook_name,
+                "selected_workbook_url": conn.selected_workbook_url,
                 "selected_worksheet_name": conn.selected_worksheet_name,
                 "last_synced_at": conn.last_synced_at.isoformat() if conn.last_synced_at else None,
                 "last_error": conn.last_error,
@@ -589,6 +593,7 @@ async def poll_excel_online_device_code(
                         "selected_item_id": existing_conn.selected_item_id,
                         "selected_drive_id": existing_conn.selected_drive_id,
                         "selected_workbook_name": existing_conn.selected_workbook_name,
+                        "selected_workbook_url": existing_conn.selected_workbook_url,
                         "selected_worksheet_name": existing_conn.selected_worksheet_name,
                         "last_synced_at": existing_conn.last_synced_at.isoformat() if existing_conn.last_synced_at else None,
                         "last_error": existing_conn.last_error,
@@ -821,6 +826,7 @@ async def exchange_excel_online_callback_code(
                 "selected_item_id": conn.selected_item_id,
                 "selected_drive_id": conn.selected_drive_id,
                 "selected_workbook_name": conn.selected_workbook_name,
+                "selected_workbook_url": conn.selected_workbook_url,
                 "selected_worksheet_name": conn.selected_worksheet_name,
                 "last_synced_at": conn.last_synced_at.isoformat() if conn.last_synced_at else None,
                 "last_error": conn.last_error,
@@ -916,10 +922,16 @@ async def select_online_workbook(
     fmt_check = validate_workbook_format_compatibility(payload.workbook_name or "Workbook.xlsx")
     if not fmt_check["compatible"]:
         raise HTTPException(status_code=400, detail=fmt_check["reason"])
+    prev_item_id = conn.selected_item_id
     conn.selected_item_id = payload.item_id
     if payload.drive_id:
         conn.selected_drive_id = payload.drive_id
     conn.selected_workbook_name = payload.workbook_name
+    incoming_url = (payload.web_url or payload.workbook_url or "").strip()
+    if incoming_url:
+        conn.selected_workbook_url = incoming_url
+    elif prev_item_id != payload.item_id:
+        conn.selected_workbook_url = None
     conn.selected_worksheet_name = payload.worksheet_name or "Extracted_Data"
     conn.last_error = None
     await _enable_auto_sync_online(db, sid)
@@ -928,6 +940,7 @@ async def select_online_workbook(
         "status": "selected",
         "selected_item_id": conn.selected_item_id,
         "selected_workbook_name": conn.selected_workbook_name,
+        "selected_workbook_url": conn.selected_workbook_url,
         "selected_worksheet_name": conn.selected_worksheet_name,
     }
 
@@ -955,6 +968,7 @@ async def preview_online_workbook(
         data_rows = raw_values[1 : 1 + limit] if len(raw_values) > 1 else []
         return {
             "workbook_name": conn.selected_workbook_name,
+            "workbook_url": conn.selected_workbook_url,
             "item_id": conn.selected_item_id,
             "drive_id": conn.selected_drive_id or "",
             "sheet_names": sheet_names,

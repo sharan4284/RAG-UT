@@ -435,6 +435,8 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
             "workbook_selected": online_wb_selected,
             "workbook_name": online_conn.selected_workbook_name if online_conn else None,
             "selected_workbook_name": online_conn.selected_workbook_name if online_conn else None,
+            "workbook_url": online_conn.selected_workbook_url if online_conn else None,
+            "selected_workbook_url": online_conn.selected_workbook_url if online_conn else None,
             "worksheet_name": online_conn.selected_worksheet_name if online_conn else None,
             "selected_worksheet_name": online_conn.selected_worksheet_name if online_conn else None,
             "last_synced_at": online_conn.last_synced_at.isoformat() if (online_conn and online_conn.last_synced_at) else None,
