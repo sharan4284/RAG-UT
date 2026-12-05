@@ -293,8 +293,9 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
       const extracted = extractStructuredRecords({
         documentId: 777002,
         sessionId,
+        filename: 'Cost_Check.csv',
         domain: 'cost_sheet',
-        pagesText: [{ page: 1, text: 'Cost Sheet' }],
+        pages: [{ page: 1, text: 'Cost Sheet', word_count: 2, ocr_engine: 'csv_parser' }],
         tables: [
           {
             id: 1,
@@ -311,16 +312,16 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             confidence: 0.99,
           },
         ],
-        diagrams: [],
-        signalAnalyses: [],
+        signals: [],
+        nextRecordId: () => store.nextId('record'),
       });
-      const flagged = extracted.records.filter((r) => r.validation_status === 'needs_review');
-      assert.ok(flagged.some((f) => /Quantity × Unit Rate/i.test(f.validation_note)));
-      assert.ok(flagged.some((f) => /Amount \+ Tax/i.test(f.validation_note)));
+      const flagged = extracted.filter((r) => r.validation_status === 'needs_review');
+      assert.ok(flagged.some((f) => /Arithmetic check failed/i.test(f.validation_note)));
+      assert.ok(flagged.some((f) => /Total check failed/i.test(f.validation_note)));
       assert.ok(flagged.some((f) => f.source_origin === 'uncertain'));
 
       // Leading zero text check
-      const typed = parseTypedExcelValue('007', 'Item No');
+      const typed = parseTypedExcelValue('Item No', '007');
       assert.equal(typed.value, '007');
       assert.equal(typed.numFmt, '@');
     });
@@ -478,7 +479,10 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
       assert.equal(sheet.getRow(2).getCell(2).numFmt, '0.00%');
       assert.equal(sheet.getRow(2).getCell(3).value, 1250.5);
 
-      const dedupName = buildUniqueWorksheetName(['BOQ_Estimate_2026', 'BOQ_Estimate_2026_002'], 'BOQ_Estimate_2026');
+      const dedupName = buildUniqueWorksheetName({
+        existingSheets: ['BOQ_Estimate_2026', 'BOQ_Estimate_2026_002'],
+        preferredName: 'BOQ_Estimate_2026',
+      });
       assert.equal(dedupName, 'BOQ_Estimate_2026_003');
     });
 
@@ -535,6 +539,15 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
         req.on('end', () => {
           const url = req.url || '';
           res.setHeader('Content-Type', 'application/json');
+          if (req.method === 'POST' && url.endsWith('/workbook/createSession')) {
+            res.end(JSON.stringify({ id: 'mock_wb_session_1' }));
+            return;
+          }
+          if (req.method === 'POST' && url.endsWith('/workbook/closeSession')) {
+            res.statusCode = 204;
+            res.end();
+            return;
+          }
           if (req.method === 'GET' && url.endsWith('/workbook/worksheets')) {
             res.end(JSON.stringify({ value: sheetsState.map((s, i) => ({ id: `ws_${i}`, name: s.name })) }));
             return;
@@ -546,15 +559,25 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             res.end(JSON.stringify({ id: `ws_${sheetsState.length}`, name: parsed.name }));
             return;
           }
-          if (url.includes('/usedRange')) {
-            const m = /worksheets\/([^/]+)\/usedRange/.exec(url);
-            const wsName = decodeURIComponent(m?.[1] || 'Sheet1').replace(/'/g, '');
-            const found = sheetsState.find((s) => s.name === wsName);
-            res.end(JSON.stringify({ values: found?.rows || [] }));
+          if (req.method === 'GET' && url.includes('/tables')) {
+            res.end(JSON.stringify({ value: [] }));
             return;
           }
-          if (req.method === 'PATCH' && url.includes('/range(')) {
-            const m = /worksheets\/([^/]+)\/range/.exec(url);
+          if (req.method === 'POST' && url.includes('/tables/add')) {
+            res.statusCode = 201;
+            res.end(JSON.stringify({ id: 'tbl_1', name: 'Table1' }));
+            return;
+          }
+          if (url.includes('/usedRange')) {
+            const m = /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/usedRange/.exec(url) || /worksheets\/([^/]+)\/usedRange/.exec(url);
+            const wsName = decodeURIComponent(m?.[1] || 'Sheet1').replace(/'/g, '');
+            const found = sheetsState.find((s) => s.name === wsName);
+            const vals = found?.rows || [];
+            res.end(JSON.stringify({ values: vals, formulas: vals.map((r) => r.map(() => '')) }));
+            return;
+          }
+          if (req.method === 'PATCH' && url.includes('/range(') && !url.includes('/format/')) {
+            const m = /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/range/.exec(url) || /worksheets\/([^/]+)\/range/.exec(url);
             const wsName = decodeURIComponent(m?.[1] || 'Sheet1').replace(/'/g, '');
             const found = sheetsState.find((s) => s.name === wsName);
             const parsed = JSON.parse(body || '{}');
@@ -564,6 +587,26 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
             res.end(JSON.stringify({ values: parsed.values }));
             return;
           }
+          if (req.method === 'GET' && url.includes('/range(')) {
+            const m = /worksheets\((?:'|%27)([^)'%]+)(?:'|%27)\)\/range\(address='([^']+)'\)/.exec(url);
+            const wsName = decodeURIComponent(m?.[1] || 'Sheet1').replace(/'/g, '');
+            const addr = decodeURIComponent(m?.[2] || 'A1');
+            const found = sheetsState.find((s) => s.name === wsName);
+            const rowRangeMatch = /^[A-Z]+(\d+):[A-Z]+(\d+)$/i.exec(addr);
+            if (found && rowRangeMatch) {
+              const startRow = Math.max(1, Number(rowRangeMatch[1]));
+              const endRow = Math.max(startRow, Number(rowRangeMatch[2]));
+              const slice = found.rows.slice(startRow - 1, endRow);
+              res.end(JSON.stringify({ values: slice }));
+              return;
+            }
+            res.end(JSON.stringify({ values: found?.rows || [] }));
+            return;
+          }
+          if (url.includes('/format/') || url.includes('/freezePanes/')) {
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
           res.statusCode = 404;
           res.end(JSON.stringify({ error: { message: `Unhandled mock Graph endpoint: ${req.method} ${url}` } }));
         });
@@ -571,16 +614,20 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
 
       await new Promise<void>((resolve) => mockGraph.listen(0, '127.0.0.1', () => resolve()));
       const gAddr = mockGraph.address() as { port: number };
-      const prevGraphBase = process.env.MICROSOFT_GRAPH_BASE_URL;
-      process.env.MICROSOFT_GRAPH_BASE_URL = `http://127.0.0.1:${gAddr.port}/v1.0`;
+      const localGraphFetch: typeof fetch = (input, init) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const rewritten = rawUrl.replace('https://graph.microsoft.com/v1.0', `http://127.0.0.1:${gAddr.port}/v1.0`);
+        return fetch(rewritten, init);
+      };
+      const localGraphClient = new MicrosoftGraphExcelClient(store, localGraphFetch);
 
       try {
         store.state.onlineConnections[sessionId] = {
           session_id: sessionId,
           microsoft_user_email: 'engineer@railops.example',
           microsoft_user_name: 'Rail Ops',
-          access_token: 'mock_graph_token',
-          refresh_token: '',
+          access_token_enc: store.encryptSecret('mock_graph_token'),
+          refresh_token_enc: '',
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           drive_type: 'OneDriveBusiness',
           selected_drive_id: 'drv_1',
@@ -592,7 +639,7 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
           last_error: '',
           updated_at: new Date().toISOString(),
         };
-        const syncRes = await graphClient.syncRowsToOnlineWorkbook({
+        const syncRes = await localGraphClient.syncRowsToOnlineWorkbook({
           sessionId,
           sourceHeaders: ['Signal ID', 'Signal Aspect', 'Signal Status'],
           rows: [{ 'Signal ID': 'S101', 'Signal Aspect': 'Red', 'Signal Status': 'Stop' }],
@@ -602,8 +649,6 @@ test('24-Test Autonomous RAG Excel Workforce Benchmark Suite', async (t) => {
         assert.equal(syncRes.verified, true);
         assert.equal(syncRes.worksheet_name, 'Signal_Online_001');
       } finally {
-        if (prevGraphBase === undefined) delete process.env.MICROSOFT_GRAPH_BASE_URL;
-        else process.env.MICROSOFT_GRAPH_BASE_URL = prevGraphBase;
         await new Promise<void>((resolve) => mockGraph.close(() => resolve()));
       }
     });

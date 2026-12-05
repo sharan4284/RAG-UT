@@ -159,7 +159,7 @@ export function buildUniqueWorksheetName(params: {
   return cleanExcelSheet(`Upload_${Date.now()}`);
 }
 
-function parseTypedExcelValue(
+export function parseTypedExcelValue(
   headerName: string,
   rawStr: string
 ): { value: ExcelJS.CellValue; numFmt?: string; isNumeric: boolean } {
