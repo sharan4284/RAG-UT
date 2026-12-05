@@ -27,6 +27,7 @@ export default function AuthModal({ open, onClose, onSuccess }) {
       } else {
         res = await loginUser({
           username_or_email: username.trim(),
+          username: username.trim(),
           password,
         });
       }
@@ -56,6 +57,9 @@ export default function AuthModal({ open, onClose, onSuccess }) {
     >
       <div
         className="card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === 'login' ? 'Sign In to ExcelFlow' : 'Create Isolated User Account'}
         style={{ width: '100%', maxWidth: 420, boxShadow: '0 24px 60px rgba(15, 23, 42, 0.22)' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -64,7 +68,7 @@ export default function AuthModal({ open, onClose, onSuccess }) {
             <ShieldCheck size={18} color="var(--primary)" />
             {mode === 'login' ? 'Sign In to ExcelFlow' : 'Create Isolated User Account'}
           </div>
-          <button className="btn btn-secondary btn-sm" onClick={onClose}><X size={14} /></button>
+          <button className="btn btn-secondary btn-sm" aria-label="Close Auth Modal" onClick={onClose}><X size={14} /></button>
         </div>
 
         <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 14 }}>
@@ -84,8 +88,10 @@ export default function AuthModal({ open, onClose, onSuccess }) {
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
-            <label className="field-label">{mode === 'login' ? 'Username or Email' : 'Username'}</label>
+            <label htmlFor="auth-username-input" className="field-label">{mode === 'login' ? 'Username or Email' : 'Username'}</label>
             <input
+              id="auth-username-input"
+              aria-label={mode === 'login' ? 'Username or Email' : 'Username'}
               className="input"
               required
               value={username}
@@ -96,8 +102,10 @@ export default function AuthModal({ open, onClose, onSuccess }) {
 
           {mode === 'register' && (
             <div>
-              <label className="field-label">Email Address</label>
+              <label htmlFor="auth-email-input" className="field-label">Email Address</label>
               <input
+                id="auth-email-input"
+                aria-label="Email Address"
                 className="input"
                 type="email"
                 required
@@ -109,8 +117,10 @@ export default function AuthModal({ open, onClose, onSuccess }) {
           )}
 
           <div>
-            <label className="field-label">Password</label>
+            <label htmlFor="auth-password-input" className="field-label">Password</label>
             <input
+              id="auth-password-input"
+              aria-label="Password"
               className="input"
               type="password"
               required

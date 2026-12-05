@@ -24,7 +24,6 @@ export default function DashboardPage() {
       if (
         !d.workbook_connected &&
         !d.excel_disconnected &&
-        (d.detected_open_workbook || d.excel_installed || d.agent_online) &&
         !autoTriedRef.current
       ) {
         autoTriedRef.current = true;
@@ -91,16 +90,36 @@ export default function DashboardPage() {
 
       {error && <div className="alerts alert-danger">{error}</div>}
 
-      {/* Microsoft Excel Connection Card */}
+      {/* Microsoft Excel Online (Graph API) Connection Card */}
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
           <div style={{ minWidth: 0, flex: '1 1 260px', maxWidth: '100%' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <FileSpreadsheet size={18} color="var(--primary)" />
-              <span style={{ fontWeight: 600, fontSize: '0.98rem' }}>Microsoft Excel Connection</span>
-              <span className={`badge ${data?.workbook_connected ? 'badge-success' : 'badge-neutral'}`}>
-                {data?.workbook_connected ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
-                {data?.workbook_connected ? (data.workbook_live_open ? 'Connected (Live in Excel)' : 'Connected (Saved File)') : 'Not Connected'}
+              <span style={{ fontWeight: 600, fontSize: '0.98rem' }}>Microsoft Excel Online (Graph API)</span>
+              <span
+                className={`badge ${
+                  data?.excel_online?.connected && data?.excel_online?.workbook_selected
+                    ? 'badge-success'
+                    : data?.excel_online?.connected
+                      ? 'badge-warning'
+                      : data?.excel_online?.configured
+                        ? 'badge-neutral'
+                        : 'badge-warning'
+                }`}
+              >
+                {data?.excel_online?.connected && data?.excel_online?.workbook_selected ? (
+                  <CheckCircle2 size={12} />
+                ) : (
+                  <AlertCircle size={12} />
+                )}
+                {data?.excel_online?.connected && data?.excel_online?.workbook_selected
+                  ? 'Connected (Live Microsoft Graph)'
+                  : data?.excel_online?.connected
+                    ? 'Signed In · Select Workbook'
+                    : data?.excel_online?.configured
+                      ? 'Not Connected'
+                      : 'OAuth Setup Required'}
               </span>
               {data?.operating_mode && (
                 <span className="badge badge-neutral">
@@ -109,43 +128,62 @@ export default function DashboardPage() {
               )}
             </div>
             <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: '8px 24px', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-              <span>Workbook: <strong style={{ color: 'var(--text-primary)' }}>{data?.workbook_name || 'None selected'}</strong></span>
-              <span>Worksheet: <strong style={{ color: 'var(--text-primary)' }}>{data?.worksheet_name || '—'}</strong></span>
-              <span>Last Saved: <strong style={{ color: 'var(--text-primary)' }}>{data?.last_saved_at ? new Date(data.last_saved_at).toLocaleString() : 'Never saved yet'}</strong></span>
+              <span>
+                Microsoft Account:{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {data?.excel_online?.account_email || 'Not signed in'}
+                </strong>
+              </span>
+              <span>
+                OneDrive Workbook:{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {data?.excel_online?.workbook_name || 'None selected'}
+                </strong>
+              </span>
+              <span>
+                Worksheet:{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {data?.excel_online?.worksheet_name || '—'}
+                </strong>
+              </span>
+              <span>
+                Last Verified Sync:{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {data?.excel_online?.last_synced_at
+                    ? new Date(data.excel_online.last_synced_at).toLocaleString()
+                    : 'Never synced yet'}
+                </strong>
+              </span>
             </div>
-            {data?.workbook_path && (
-              <div style={{ marginTop: 4, fontSize: '0.76rem', color: 'var(--text-muted)', fontFamily: 'monospace', overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
-                {data.workbook_path}
+            {data?.excel_online?.last_error && (
+              <div style={{ marginTop: 6, fontSize: '0.78rem', color: 'var(--danger)' }}>
+                Last Graph Error: {data.excel_online.last_error}
+              </div>
+            )}
+            {data?.workbook_connected && (
+              <div style={{ marginTop: 6, fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                Optional Local Backup (.xlsx): <strong>{data.workbook_name}</strong> ({data.worksheet_name}) — backup only, not a substitute for Microsoft Excel Online sync.
               </div>
             )}
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {data?.workbook_connected ? (
-              <>
-                <button className="btn btn-primary btn-sm" onClick={handleOpenExcel}>
-                  Open Workbook in Excel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() =>
-                    downloadActiveExcel(data.workbook_path, data.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((err) =>
-                      setError(formatApiError(err))
-                    )
-                  }
-                >
-                  <Download size={14} /> Download Excel
-                </button>
-              </>
-            ) : (
-              <button className="btn btn-primary btn-sm" onClick={handleAutoConnectAndLaunch} disabled={connecting}>
-                <Play size={14} /> {connecting ? 'Connecting Excel...' : 'Auto-Connect & Open Excel'}
+            <Link to="/excel" className="btn btn-primary btn-sm">
+              {data?.excel_online?.connected ? 'Manage Excel Online' : 'Connect Microsoft Excel'} <ArrowRight size={14} />
+            </Link>
+            {data?.workbook_connected && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() =>
+                  downloadActiveExcel(data.workbook_path, data.workbook_name || 'ExcelFlow_Workbook.xlsx').catch((err) =>
+                    setError(formatApiError(err))
+                  )
+                }
+              >
+                <Download size={14} /> Backup XLSX
               </button>
             )}
-            <Link to="/excel" className="btn btn-secondary btn-sm">
-              Manage Workbook <ArrowRight size={14} />
-            </Link>
           </div>
         </div>
         {data?.pending_updates_count > 0 && (
@@ -160,33 +198,35 @@ export default function DashboardPage() {
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
           <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
-            <BookOpen size={17} color="var(--primary)" /> How to Use ExcelFlow & Automated Sync
+            <BookOpen size={17} color="var(--primary)" /> Real-Time Microsoft Excel Automation Workflow
           </div>
-          <span className={`badge ${data?.agent_online || data?.excel_installed ? 'badge-success' : 'badge-neutral'}`}>
+          <span className={`badge ${data?.excel_online?.connected && data?.excel_online?.workbook_selected ? 'badge-success' : 'badge-warning'}`}>
             <Laptop size={12} />{' '}
-            {data?.excel_installed
-              ? 'Microsoft Excel Desktop Ready (Auto COM)'
-              : 'Cloud Server Mode — Excel (.xlsx) Export Ready'}
+            {data?.excel_online?.connected && data?.excel_online?.workbook_selected
+              ? 'Microsoft Graph Live Auto-Sync Active'
+              : data?.excel_online?.configured
+                ? 'Connect Microsoft Account to Enable Live Sync'
+                : 'Configure Entra ID OAuth to Enable Live Sync'}
           </span>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
           <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>1. Connect Microsoft Excel</div>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>1. Connect Microsoft Account</div>
             <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              Open any workbook in Excel Desktop (ExcelFlow auto-connects it) or click <strong>Auto-Connect & Open Excel</strong> above to create and launch <code>ExcelFlow_Auto_Output.xlsx</code>.
+              Open <strong>Excel Automation</strong>, sign in via OAuth 2.0 + PKCE, and select or create your real OneDrive / SharePoint <code>.xlsx</code> workbook and worksheet.
             </p>
           </div>
           <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>2. Upload PDF or Image</div>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>2. Upload PDF, Image, or Signal</div>
             <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              Drop PDFs (digital, scanned, or password-protected) or JPG/PNG/TIFF files on <strong>Upload & Extract</strong> and click <strong>EXTRACT AND UPDATE EXCEL</strong>.
+              Upload digital/scanned PDFs, tables, or railway signal images. Local RAG and HSV CV extract, validate, and map rows without external AI APIs.
             </p>
           </div>
           <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--glass-border)' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>3. Automatic Excel & RAG Sync</div>
+            <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 4 }}>3. Automatic Graph Sync & Read-Back</div>
             <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', margin: 0 }}>
-              ExcelFlow indexes chunks into ChromaDB, maps columns automatically, inserts & saves rows in Microsoft Excel, verifies cells, and lets you <strong>Download</strong> or pull manual Excel edits anytime.
+              Validated rows automatically write via Microsoft Graph persistent workbook sessions, preserve existing formulas, prevent duplicates, and pass cell-by-cell read-back verification.
             </p>
           </div>
         </div>

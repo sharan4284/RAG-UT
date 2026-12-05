@@ -58,29 +58,21 @@ export function getApiBase() {
 
 export const API_ORIGIN = getEffectiveApiOrigin();
 
-const TOKEN_STORAGE_KEY = 'excelflow_access_token';
-const REFRESH_STORAGE_KEY = 'excelflow_refresh_token';
+let memoryAccessToken = '';
+let memoryRefreshToken = '';
 
 export function getStoredToken() {
-  try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
+  return memoryAccessToken;
 }
 
 export function setAuthTokens(accessToken, refreshToken) {
-  try {
-    if (accessToken) window.localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
-    if (refreshToken) window.localStorage.setItem(REFRESH_STORAGE_KEY, refreshToken);
-  } catch {}
+  if (accessToken) memoryAccessToken = String(accessToken);
+  if (refreshToken) memoryRefreshToken = String(refreshToken);
 }
 
 export function clearAuthTokens() {
-  try {
-    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-    window.localStorage.removeItem(REFRESH_STORAGE_KEY);
-  } catch {}
+  memoryAccessToken = '';
+  memoryRefreshToken = '';
 }
 
 const WORKSPACE_SID_KEY = 'excelflow_ws_sid';
@@ -130,13 +122,7 @@ api.interceptors.response.use(
   },
   async (err) => {
     const orig = err.config;
-    const ref = (() => {
-      try {
-        return window.localStorage.getItem(REFRESH_STORAGE_KEY) || '';
-      } catch {
-        return '';
-      }
-    })();
+    const ref = memoryRefreshToken;
     if (err.response?.status === 401 && ref && orig && !orig._retried && !String(orig.url || '').includes('/auth/')) {
       orig._retried = true;
       try {
@@ -418,8 +404,44 @@ export const verifyRailwaySignal = async (signalRecordId, payload) =>
   (await api.put(`/signals/${signalRecordId}/verify`, payload)).data;
 
 // ── Microsoft Graph Excel Online & Dual-Destination Unified Sync ───────────
-export const getExcelOnlineStatus = async () => (await api.get('/excel/online/status')).data;
-export const getExcelOnlineAuthUrl = async () => (await api.get('/excel/online/auth-url')).data;
+function getBrowserOriginParam() {
+  try {
+    return typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+export const getExcelOnlineStatus = async () => {
+  const origin = getBrowserOriginParam();
+  return (await api.get('/excel/online/status', { params: origin ? { client_origin: origin } : {} })).data;
+};
+export const getExcelOnlineDiagnostics = async (probe = false) => {
+  const origin = getBrowserOriginParam();
+  return (
+    await api.get('/excel/online/diagnostics', {
+      params: {
+        ...(probe ? { probe: 'true' } : {}),
+        ...(origin ? { client_origin: origin } : {}),
+      },
+    })
+  ).data;
+};
+export const previewExcelOnlineWorkbook = async (worksheetName = null, limit = 500) =>
+  (await api.get('/excel/online/preview', {
+    params: {
+      ...(worksheetName ? { worksheet_name: worksheetName } : {}),
+      limit,
+    },
+  })).data;
+export const getExcelOnlineAuthUrl = async () => {
+  const origin = getBrowserOriginParam();
+  return (await api.get('/excel/online/auth-url', { params: origin ? { client_origin: origin } : {} })).data;
+};
+export const startExcelOnlineDeviceCode = async () =>
+  (await api.post('/excel/online/device-code')).data;
+export const pollExcelOnlineDeviceCode = async (deviceCode) =>
+  (await api.post('/excel/online/device-code/poll', { device_code: deviceCode })).data;
 export const disconnectExcelOnline = async () => (await api.post('/excel/online/disconnect')).data;
 export const listOnlineWorkbooks = async () => (await api.get('/excel/online/workbooks')).data;
 export const createOnlineWorkbook = async (payload) =>

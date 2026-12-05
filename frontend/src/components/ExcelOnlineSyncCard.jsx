@@ -1,27 +1,36 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Cloud, FileSpreadsheet, RefreshCw, Play, CheckCircle2, AlertCircle,
-  Plus, ExternalLink, Unplug, RotateCcw
+  Plus, ExternalLink, Unplug, RotateCcw, Copy, ShieldCheck, Table2, Activity
 } from 'lucide-react';
 import {
-  getExcelOnlineStatus, getExcelOnlineAuthUrl, disconnectExcelOnline,
+  getExcelOnlineStatus, getExcelOnlineDiagnostics, previewExcelOnlineWorkbook,
+  getExcelOnlineAuthUrl, startExcelOnlineDeviceCode, pollExcelOnlineDeviceCode,
+  disconnectExcelOnline,
   listOnlineWorkbooks, createOnlineWorkbook, selectOnlineWorkbook,
-  listOnlineWorksheets, discoverOnlineWorksheetHeaders, createOnlineWorksheet, getUnifiedSyncStatus,
-  triggerUnifiedSync, retryUnifiedSync, listDocuments, updateUserSettings,
-  formatApiError
+  listOnlineWorksheets, discoverOnlineWorksheetHeaders, createOnlineWorksheet,
+  getUnifiedSyncStatus, triggerUnifiedSync, retryUnifiedSync, listDocuments,
+  updateUserSettings, formatApiError
 } from '../services/api';
 
 function StatusBadge({ status }) {
   const s = String(status || 'PENDING').toUpperCase();
   let cls = 'badge-neutral';
-  if (s === 'SYNCED' || s === 'CONNECTED' || s === 'CONFIGURED') cls = 'badge-success';
-  else if (s === 'FAILED') cls = 'badge-danger';
-  else if (s === 'RETRYING' || s === 'REVIEW_REQUIRED' || s === 'SYNCING' || s === 'NOT_CONFIGURED') cls = 'badge-warning';
+  if (s === 'SYNCED' || s === 'CONNECTED' || s === 'CONFIGURED' || s === 'READY' || s === 'PASS' || s === 'VERIFIED') cls = 'badge-success';
+  else if (s === 'FAILED' || s === 'FAIL' || s === 'AUTH_ERROR') cls = 'badge-danger';
+  else if (
+    s === 'RETRYING' || s === 'REVIEW_REQUIRED' || s === 'SYNCING' ||
+    s === 'NOT_CONFIGURED' || s === 'WORKBOOK_NOT_SELECTED' || s === 'ACCOUNT_NOT_CONNECTED' || s === 'WARN'
+  ) {
+    cls = 'badge-warning';
+  }
   return <span className={`badge ${cls}`}>{s.replace(/_/g, ' ')}</span>;
 }
 
 export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlobalBanner }) {
   const [onlineStatus, setOnlineStatus] = useState(null);
+  const [diagnostics, setDiagnostics] = useState(null);
+  const [livePreview, setLivePreview] = useState(null);
   const [workbooks, setWorkbooks] = useState([]);
   const [worksheets, setWorksheets] = useState([]);
   const [discoveredHeaders, setDiscoveredHeaders] = useState(null);
@@ -30,21 +39,25 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
   const [selectedDocId, setSelectedDocId] = useState('');
   const [newWbName, setNewWbName] = useState('ExcelFlow_Online_Output.xlsx');
   const [newSheetName, setNewSheetName] = useState('Extracted_Data');
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [deviceFlow, setDeviceFlow] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [probing, setProbing] = useState(false);
 
-  const loadOnlineAndSync = async () => {
+  const loadOnlineAndSync = useCallback(async (probeLive = false) => {
     try {
-      const [st, syncRes, docs] = await Promise.all([
+      const [st, diag, syncRes, docs] = await Promise.all([
         getExcelOnlineStatus().catch(() => null),
+        getExcelOnlineDiagnostics(probeLive).catch(() => null),
         getUnifiedSyncStatus().catch(() => ({ statuses: [] })),
         listDocuments().catch(() => []),
       ]);
       setOnlineStatus(st);
+      setDiagnostics(diag);
       setSyncStatuses(syncRes?.statuses || []);
       setDocuments(docs || []);
-      if (!selectedDocId && docs?.length > 0) {
-        setSelectedDocId(String(docs[0].id));
-      }
+      setSelectedDocId((prev) => prev || (docs?.length > 0 ? String(docs[0].id) : ''));
+
       if (st?.connected) {
         const wbs = await listOnlineWorkbooks().catch(() => ({ workbooks: [] }));
         setWorkbooks(wbs.workbooks || []);
@@ -53,22 +66,33 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
           setWorksheets(wss.worksheets || []);
           const sheetName = st.connection.selected_worksheet_name || wss.worksheets?.[0]?.name;
           if (sheetName) {
-            const hdrs = await discoverOnlineWorksheetHeaders(sheetName, st.connection.selected_item_id).catch(() => null);
+            const [hdrs, prev] = await Promise.all([
+              discoverOnlineWorksheetHeaders(sheetName, st.connection.selected_item_id).catch(() => null),
+              previewExcelOnlineWorkbook(sheetName, 25).catch(() => null),
+            ]);
             setDiscoveredHeaders(hdrs);
+            setLivePreview(prev);
+          } else {
+            setLivePreview(null);
           }
+        } else {
+          setWorksheets([]);
+          setDiscoveredHeaders(null);
+          setLivePreview(null);
         }
       } else {
         setWorkbooks([]);
         setWorksheets([]);
         setDiscoveredHeaders(null);
+        setLivePreview(null);
       }
     } catch (err) {
       if (onGlobalBanner) onGlobalBanner({ type: 'danger', text: formatApiError(err) });
     }
-  };
+  }, [onGlobalBanner]);
 
   useEffect(() => {
-    loadOnlineAndSync();
+    loadOnlineAndSync(false);
     const params = new URLSearchParams(window.location.search);
     if (params.get('online_connected') === '1' && onGlobalBanner) {
       onGlobalBanner({ type: 'success', text: 'Microsoft Excel Online account connected securely.' });
@@ -77,26 +101,97 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
     }
 
     const handleOAuthMessage = (event) => {
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        onGlobalBanner?.({ type: 'success', text: 'Microsoft Excel Online account connected securely via OAuth 2.0.' });
-        loadOnlineAndSync();
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        onGlobalBanner?.({ type: 'danger', text: `Microsoft OAuth failed: ${event.data.message || 'Authorization declined.'}` });
+      if (!event?.data || typeof event.data !== 'object') return;
+      if (event.origin && event.origin !== window.location.origin && !/\.run\.app$|\.onrender\.com$|localhost/i.test(event.origin)) {
+        return;
+      }
+      if (event.data.type === 'OAUTH_AUTH_SUCCESS') {
+        setDeviceFlow(null);
+        onGlobalBanner?.({ type: 'success', text: 'Microsoft Excel Online account connected securely via OAuth 2.0 + PKCE.' });
+        loadOnlineAndSync(true);
+      } else if (event.data.type === 'OAUTH_AUTH_ERROR') {
+        const errText = event.data.message || event.data.error || 'Authorization declined.';
+        const rem = event.data.remediation ? ` — Remediation: ${event.data.remediation}` : '';
+        onGlobalBanner?.({ type: 'danger', text: `Microsoft OAuth failed: ${errText}${rem}` });
+        loadOnlineAndSync(false);
       }
     };
     window.addEventListener('message', handleOAuthMessage);
     return () => window.removeEventListener('message', handleOAuthMessage);
-  }, []);
+  }, [loadOnlineAndSync, onGlobalBanner]);
+
+  useEffect(() => {
+    if (!deviceFlow?.device_code) return undefined;
+    let active = true;
+    const intervalMs = Math.max(3000, Number(deviceFlow.interval || 5) * 1000);
+    const timer = setInterval(async () => {
+      if (!active) return;
+      try {
+        const res = await pollExcelOnlineDeviceCode(deviceFlow.device_code);
+        if (!active) return;
+        if (res?.status === 'completed') {
+          setDeviceFlow(null);
+          const acct = res.connection?.microsoft_user_email || res.connection?.microsoft_user_name || 'Microsoft Account';
+          const wb = res.connection?.selected_workbook_name ? ` (Workbook: ${res.connection.selected_workbook_name})` : '';
+          onGlobalBanner?.({
+            type: 'success',
+            text: `Connected Microsoft Excel Online as ${acct}${wb}. Real-time Microsoft Graph synchronization is active.`,
+          });
+          await loadOnlineAndSync(true);
+        }
+      } catch (err) {
+        if (!active) return;
+        setDeviceFlow(null);
+        onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
+      }
+    }, intervalMs);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [deviceFlow, loadOnlineAndSync, onGlobalBanner]);
+
+  const handleCopyRedirectUri = async (customUri = null) => {
+    const uri = (typeof customUri === 'string' && customUri) || diagnostics?.redirect_uri || onlineStatus?.redirect_uri;
+    if (!uri) return;
+    try {
+      await navigator.clipboard.writeText(uri);
+      setCopiedUri(uri);
+      setTimeout(() => setCopiedUri(false), 2000);
+    } catch {
+      onGlobalBanner?.({ type: 'info', text: `Copied: ${uri}` });
+    }
+  };
+
+  const handleProbeGraph = async () => {
+    try {
+      setProbing(true);
+      await loadOnlineAndSync(true);
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const handleConnectOAuth = async () => {
     try {
       setBusy(true);
-      const res = await getExcelOnlineAuthUrl();
-      if (res?.authorize_url) {
-        const popup = window.open(res.authorize_url, 'ms_excel_oauth', 'width=620,height=720');
-        if (!popup) {
-          onGlobalBanner?.({ type: 'warning', text: 'Allow popups for this site to complete Microsoft OAuth sign-in.' });
+      if (onlineStatus?.auth_flow === 'authorization_code_pkce') {
+        const res = await getExcelOnlineAuthUrl();
+        if (res?.authorize_url) {
+          const popup = window.open(res.authorize_url, 'ms_excel_oauth', 'width=620,height=740');
+          if (!popup) {
+            onGlobalBanner?.({ type: 'warning', text: 'Allow popups for this site to complete Microsoft OAuth sign-in.' });
+          }
+          return;
         }
+      }
+      const dc = await startExcelOnlineDeviceCode();
+      setDeviceFlow(dc);
+      if (dc?.user_code) {
+        try {
+          await navigator.clipboard.writeText(dc.user_code);
+          setCopiedUri(dc.user_code);
+        } catch {}
       }
     } catch (err) {
       onGlobalBanner?.({ type: 'warning', text: formatApiError(err) });
@@ -109,8 +204,8 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
     try {
       setBusy(true);
       await disconnectExcelOnline();
-      onGlobalBanner?.({ type: 'info', text: 'Disconnected Microsoft Excel Online account and cleared tokens.' });
-      await loadOnlineAndSync();
+      onGlobalBanner?.({ type: 'info', text: 'Disconnected Microsoft Excel Online account and wiped encrypted OAuth tokens.' });
+      await loadOnlineAndSync(false);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -126,8 +221,8 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         filename: newWbName.trim() || 'ExcelFlow_Online_Output.xlsx',
         worksheet_name: newSheetName.trim() || 'Extracted_Data',
       });
-      onGlobalBanner?.({ type: 'success', text: `Created OneDrive workbook "${res.workbook?.name}".` });
-      await loadOnlineAndSync();
+      onGlobalBanner?.({ type: 'success', text: `Created real OneDrive workbook "${res.workbook?.name}" and enabled auto-sync.` });
+      await loadOnlineAndSync(true);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -142,10 +237,11 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         item_id: wb.item_id,
         drive_id: wb.drive_id,
         workbook_name: wb.name,
+        web_url: wb.web_url || '',
         worksheet_name: onlineStatus?.connection?.selected_worksheet_name || 'Extracted_Data',
       });
-      onGlobalBanner?.({ type: 'success', text: `Selected Excel Online workbook "${wb.name}".` });
-      await loadOnlineAndSync();
+      onGlobalBanner?.({ type: 'success', text: `Selected OneDrive workbook "${wb.name}" for automatic Microsoft Graph sync.` });
+      await loadOnlineAndSync(true);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -162,9 +258,10 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         item_id: conn.selected_item_id,
         drive_id: conn.selected_drive_id,
         workbook_name: conn.selected_workbook_name,
+        web_url: conn.selected_workbook_url || '',
         worksheet_name: sheetName,
       });
-      await loadOnlineAndSync();
+      await loadOnlineAndSync(false);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -180,7 +277,8 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         item_id: onlineStatus?.connection?.selected_item_id,
         worksheet_name: newSheetName.trim(),
       });
-      await loadOnlineAndSync();
+      onGlobalBanner?.({ type: 'success', text: `Created worksheet "${newSheetName.trim()}" inside Microsoft Excel Online.` });
+      await loadOnlineAndSync(false);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -207,11 +305,14 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
         force: true,
       });
       const summary = Object.entries(res?.destinations || {})
-        .map(([k, v]) => `${k.toUpperCase()}: ${v.status}${v.rows_synced ? ` (+${v.rows_synced})` : ''}${v.error ? ` (${v.error})` : ''}`)
+        .map(([k, v]) => {
+          const verifiedLabel = v.verified ? 'verified' : 'unverified';
+          return `${k.toUpperCase()}: ${v.status} (${v.rows_synced ?? 0} ins, ${v.rows_updated ?? 0} upd, ${v.duplicates_skipped ?? 0} skip, ${verifiedLabel})${v.error ? ` — ${v.error}` : ''}`;
+        })
         .join(' | ');
       const anyFailed = Object.values(res?.destinations || {}).some((v) => v.status === 'FAILED');
-      onGlobalBanner?.({ type: anyFailed ? 'warning' : 'success', text: `Sync complete — ${summary}` });
-      await loadOnlineAndSync();
+      onGlobalBanner?.({ type: anyFailed ? 'warning' : 'success', text: `Sync finished — ${summary}` });
+      await loadOnlineAndSync(false);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -223,7 +324,7 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
     try {
       setBusy(true);
       await retryUnifiedSync({ document_id: docId, destinations: [dest] });
-      await loadOnlineAndSync();
+      await loadOnlineAndSync(false);
     } catch (err) {
       onGlobalBanner?.({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -232,62 +333,178 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
   };
 
   const conn = onlineStatus?.connection;
+  const redirectUri = diagnostics?.redirect_uri || onlineStatus?.redirect_uri || '';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18, marginBottom: 18 }}>
-      {/* Microsoft Excel Online (Microsoft Graph OAuth) */}
-      <div className="card" style={{ background: 'rgba(255, 255, 255, 0.78)', backdropFilter: 'blur(12px)' }}>
+      {/* Microsoft Excel Online (Microsoft Graph OAuth 2.0 + PKCE) */}
+      <div className="card" style={{ background: 'rgba(255, 255, 255, 0.85)', backdropFilter: 'blur(12px)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Cloud size={19} color="var(--primary)" />
             <div>
-              <div className="card-title" style={{ marginBottom: 2 }}>Microsoft Excel Online (Microsoft Graph API)</div>
+              <div className="card-title" style={{ marginBottom: 2 }}>Microsoft Excel Online (Microsoft Graph API v1.0)</div>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                Real OneDrive / SharePoint OAuth 2.0 integration with persistent workbook sessions & encrypted tokens at rest.
+                Real OneDrive / SharePoint OAuth 2.0 + PKCE S256 integration, persistent workbook sessions, formula preservation & cell-by-cell read-back verification.
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <StatusBadge status={onlineStatus?.connected ? 'CONNECTED' : (onlineStatus?.status || 'NOT_CONFIGURED')} />
+            <StatusBadge status={diagnostics?.overall_status || (onlineStatus?.connected ? 'CONNECTED' : (onlineStatus?.status || 'CONFIGURED'))} />
             {onlineStatus?.connected ? (
-              <button className="btn btn-secondary btn-sm" onClick={handleDisconnectOAuth} disabled={busy}>
-                <Unplug size={13} /> Disconnect Account
-              </button>
+              <>
+                <button className="btn btn-secondary btn-sm" onClick={handleProbeGraph} disabled={busy || probing}>
+                  <Activity size={13} /> {probing ? 'Probing...' : 'Test Live Graph API'}
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={handleDisconnectOAuth} disabled={busy}>
+                  <Unplug size={13} /> Disconnect Account
+                </button>
+              </>
             ) : (
               <button
                 className="btn btn-primary btn-sm"
                 onClick={handleConnectOAuth}
-                disabled={busy || !onlineStatus?.configured}
-                title={onlineStatus?.configured ? 'Sign in with Microsoft' : onlineStatus?.message}
+                disabled={busy}
+                title="Sign in with your Microsoft account to authorize OneDrive/SharePoint Excel"
               >
                 <ExternalLink size={13} /> Connect Microsoft Account
               </button>
             )}
-            <button className="btn btn-secondary btn-sm" onClick={loadOnlineAndSync} disabled={busy}>
+            <button className="btn btn-secondary btn-sm" onClick={() => loadOnlineAndSync(false)} disabled={busy} aria-label="Refresh Microsoft Excel Online status">
               <RefreshCw size={13} />
             </button>
           </div>
         </div>
 
-        {!onlineStatus?.configured && (
-          <div className="alerts alert-warning" style={{ marginBottom: 10 }}>
-            {onlineStatus?.message || 'MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET are not configured on the backend server.'}
+        {/* Active Microsoft OAuth 2.0 Device Code Verification Prompt */}
+        {deviceFlow && !onlineStatus?.connected && (
+          <div
+            style={{
+              padding: '14px 16px',
+              borderRadius: 10,
+              background: '#EFF6FF',
+              border: '1px solid #BFDBFE',
+              marginBottom: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#1E3A8A' }}>
+                Authorize Your Microsoft Account (OAuth 2.0 Device Code Verification)
+              </div>
+              <span className="badge badge-warning">Waiting for Microsoft sign-in...</span>
+            </div>
+            <div style={{ fontSize: '0.82rem', color: '#1E40AF', lineHeight: 1.5 }}>
+              1. Copy your one-time Microsoft verification code below.<br />
+              2. Open <strong>{deviceFlow.verification_uri || 'https://microsoft.com/devicelogin'}</strong>, enter the code, and approve <code>User.Read</code> + <code>Files.ReadWrite</code>.<br />
+              3. Keep this page open — your OneDrive workbook will connect automatically within 5 seconds of approval.
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <code
+                style={{
+                  fontSize: '1.15rem',
+                  fontWeight: 800,
+                  letterSpacing: '0.12em',
+                  padding: '6px 14px',
+                  borderRadius: 8,
+                  background: '#FFFFFF',
+                  border: '1px solid #93C5FD',
+                  color: '#0F172A',
+                }}
+              >
+                {deviceFlow.user_code}
+              </code>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleCopyRedirectUri(deviceFlow.user_code)}
+              >
+                <Copy size={13} /> {copiedUri === deviceFlow.user_code ? 'Code Copied' : 'Copy Code'}
+              </button>
+              <a
+                href={deviceFlow.verification_uri || 'https://microsoft.com/devicelogin'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-primary btn-sm"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLink size={13} /> Open microsoft.com/devicelogin
+              </a>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setDeviceFlow(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Diagnostics & Entra ID Readiness Checklist */}
+        {diagnostics && (
+          <div style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border)', marginBottom: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '0.83rem' }}>
+                <ShieldCheck size={15} color="var(--primary)" />
+                Microsoft Graph Readiness Diagnostics
+              </div>
+              {redirectUri && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleCopyRedirectUri(redirectUri)}>
+                  <Copy size={12} /> {copiedUri === redirectUri ? 'Copied Callback URL' : 'Copy Entra ID Callback URL'}
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 8 }}>
+              {(diagnostics.checks || []).map((chk) => (
+                <div
+                  key={chk.id}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: '#fff',
+                    border: '1px solid var(--border)',
+                    fontSize: '0.78rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 3 }}>
+                    <strong style={{ color: 'var(--text-primary)' }}>{chk.label}</strong>
+                    <StatusBadge status={chk.status} />
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{chk.detail}</div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
         {onlineStatus?.connected && conn && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: '0.82rem', padding: '10px 12px', background: 'var(--bg-subtle)', borderRadius: 8, border: '1px solid var(--border)' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: '0.82rem', padding: '10px 12px', background: 'var(--bg-subtle)', borderRadius: 8, border: '1px solid var(--border)', alignItems: 'center' }}>
               <span><strong>Account:</strong> {conn.microsoft_user_name || 'Microsoft User'} ({conn.microsoft_user_email || '—'})</span>
-              <span><strong>Drive:</strong> {conn.drive_type || 'personal'}</span>
+              <span><strong>Drive:</strong> {conn.drive_type || 'onedrive'}</span>
               <span><strong>Workbook:</strong> {conn.selected_workbook_name || 'None selected'}</span>
               <span><strong>Worksheet:</strong> {conn.selected_worksheet_name || 'Extracted_Data'}</span>
-              <span><strong>Last Synced:</strong> {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : 'Never'}</span>
+              <span><strong>Last Verified Sync:</strong> {conn.last_synced_at ? new Date(conn.last_synced_at).toLocaleString() : 'Never'}</span>
+              {conn.selected_workbook_url && (
+                <a
+                  href={conn.selected_workbook_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{ marginLeft: 'auto', textDecoration: 'none' }}
+                >
+                  <ExternalLink size={12} /> Open in Excel Online
+                </a>
+              )}
             </div>
 
             {discoveredHeaders && (
               <div style={{ fontSize: '0.78rem', padding: '8px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                <strong>Discovered Headers ({discoveredHeaders.row_count} existing rows):</strong>
+                <strong>Live Worksheet Headers ({discoveredHeaders.row_count} existing rows):</strong>
                 {(discoveredHeaders.headers || []).length > 0 ? (
                   discoveredHeaders.headers.map((h) => (
                     <span key={h} className="badge badge-neutral" style={{ fontFamily: 'monospace', fontSize: '0.72rem' }}>{h}</span>
@@ -302,22 +519,30 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
 
             <div className="two-col" style={{ gap: 12 }}>
               <div>
-                <label className="field-label">Select Existing OneDrive Workbook ({workbooks.length})</label>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 170, overflowY: 'auto' }}>
+                <label className="field-label">Select Existing OneDrive / SharePoint Workbook ({workbooks.length})</label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 180, overflowY: 'auto' }}>
                   {workbooks.map((wb) => (
                     <button
-                      key={wb.item_id}
+                      key={`${wb.drive_id || 'me'}:${wb.item_id}`}
                       type="button"
                       className={`btn btn-sm ${conn.selected_item_id === wb.item_id ? 'btn-primary' : 'btn-secondary'}`}
                       style={{ justifyContent: 'space-between' }}
                       onClick={() => handleSelectOnlineWb(wb)}
                       disabled={busy}
                     >
-                      <span><FileSpreadsheet size={13} /> {wb.name}</span>
-                      <span style={{ fontSize: '0.72rem', opacity: 0.85 }}>{conn.selected_item_id === wb.item_id ? 'Active' : 'Select'}</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <FileSpreadsheet size={13} /> {wb.name}
+                      </span>
+                      <span style={{ fontSize: '0.72rem', opacity: 0.85 }}>
+                        {conn.selected_item_id === wb.item_id ? 'Active' : (wb.source === 'sharepoint_shared' ? 'Shared · Select' : 'Select')}
+                      </span>
                     </button>
                   ))}
-                  {workbooks.length === 0 && <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>No .xlsx workbooks found in OneDrive root.</span>}
+                  {workbooks.length === 0 && (
+                    <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                      No .xlsx workbooks found in OneDrive yet. Create one on the right.
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -346,30 +571,72 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
                 </form>
               </div>
             </div>
+
+            {/* Live Microsoft Graph Read-Back Preview */}
+            {livePreview && livePreview.headers?.length > 0 && (
+              <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: '#fff' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '0.84rem' }}>
+                    <Table2 size={15} color="var(--primary)" />
+                    Live Microsoft Graph Read-Back ({livePreview.workbook_name} · {livePreview.active_sheet})
+                  </div>
+                  <span className="badge badge-success">
+                    <CheckCircle2 size={11} /> {livePreview.total_rows} live row(s) in OneDrive
+                  </span>
+                </div>
+                <div className="table-wrap" style={{ maxHeight: 220, overflow: 'auto' }}>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 42 }}>#</th>
+                        {livePreview.headers.map((h, i) => (
+                          <th key={`${h}-${i}`}>{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(livePreview.rows || []).slice(0, 10).map((r, rIdx) => (
+                        <tr key={rIdx}>
+                          <td style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>{rIdx + 1}</td>
+                          {livePreview.headers.map((_, cIdx) => (
+                            <td key={cIdx}>{r[cIdx] ?? ''}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Unified Dual-Destination Sync Manager & Auto-Sync Controls */}
-      <div className="card" style={{ background: 'rgba(255, 255, 255, 0.78)', backdropFilter: 'blur(12px)' }}>
+      {/* Unified Synchronization History & Controls */}
+      <div className="card" style={{ background: 'rgba(255, 255, 255, 0.85)', backdropFilter: 'blur(12px)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
-          <div className="card-title" style={{ marginBottom: 0 }}>Unified Excel Sync Manager (Desktop + Online)</div>
+          <div>
+            <div className="card-title" style={{ marginBottom: 2 }}>Real-Time Synchronization & Read-Back Audit History</div>
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+              Automatic real-time transfer to Microsoft Excel Online on every upload, plus optional local .xlsx backup.
+            </div>
+          </div>
           <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: '0.82rem' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={settings?.auto_sync_online !== false}
+                onChange={(e) => handleToggleAutoSync('auto_sync_online', e.target.checked)}
+              />
+              Auto-Sync Microsoft Excel Online
+            </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
                 type="checkbox"
                 checked={settings?.auto_sync_desktop !== false}
                 onChange={(e) => handleToggleAutoSync('auto_sync_desktop', e.target.checked)}
               />
-              Auto-Sync Desktop Excel
-            </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={Boolean(settings?.auto_sync_online)}
-                onChange={(e) => handleToggleAutoSync('auto_sync_online', e.target.checked)}
-              />
-              Auto-Sync Excel Online
+              Keep Local Backup (.xlsx)
             </label>
           </div>
         </div>
@@ -380,46 +647,83 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
             style={{ maxWidth: 340 }}
             value={selectedDocId}
             onChange={(e) => setSelectedDocId(e.target.value)}
+            aria-label="Select document to sync"
           >
+            {documents.length === 0 && <option value="">No uploaded documents yet</option>}
             {documents.map((d) => (
               <option key={d.id} value={d.id}>#{d.id} — {d.filename}</option>
             ))}
           </select>
-          <button className="btn btn-primary btn-sm" disabled={busy || !selectedDocId} onClick={() => handleTriggerSync(['desktop'])}>
-            <Play size={13} /> Sync Desktop
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={busy || !selectedDocId || !onlineStatus?.connected || !conn?.selected_item_id}
+            onClick={() => handleTriggerSync(['online'])}
+          >
+            <Cloud size={13} /> Sync to Microsoft Excel Online
           </button>
-          <button className="btn btn-secondary btn-sm" disabled={busy || !selectedDocId || !onlineStatus?.connected} onClick={() => handleTriggerSync(['online'])}>
-            <Cloud size={13} /> Sync Online
+          <button className="btn btn-secondary btn-sm" disabled={busy || !selectedDocId} onClick={() => handleTriggerSync(['desktop'])}>
+            <Play size={13} /> Sync Local Backup (.xlsx)
           </button>
-          <button className="btn btn-secondary btn-sm" disabled={busy || !selectedDocId} onClick={() => handleTriggerSync(['desktop', 'online'])}>
+          <button
+            className="btn btn-secondary btn-sm"
+            disabled={busy || !selectedDocId || !onlineStatus?.connected || !conn?.selected_item_id}
+            onClick={() => handleTriggerSync(['online', 'desktop'])}
+          >
             Sync Both
           </button>
         </div>
 
-        {syncStatuses.length > 0 && (
+        {syncStatuses.length === 0 ? (
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', padding: '8px 0' }}>
+            No synchronization runs recorded yet. Connect Microsoft Excel Online and upload a document to see verified cell-by-cell sync history here.
+          </div>
+        ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
                   <th>Document</th>
-                  <th>Destination</th>
                   <th>Target</th>
+                  <th>Workbook / Range</th>
                   <th>Status</th>
+                  <th>Read-Back</th>
                   <th>Rows</th>
                   <th>Last Synced / Error</th>
                   <th style={{ textAlign: 'right' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
-                {syncStatuses.slice(0, 12).map((st) => (
+                {syncStatuses.slice(0, 15).map((st) => (
                   <tr key={st.id}>
                     <td><strong>Doc #{st.document_id}</strong></td>
-                    <td style={{ textTransform: 'uppercase', fontSize: '0.75rem', fontWeight: 600 }}>{st.destination}</td>
-                    <td style={{ fontSize: '0.8rem' }}>{st.target_workbook || '—'} · {st.target_worksheet || '—'}</td>
+                    <td style={{ textTransform: 'uppercase', fontSize: '0.73rem', fontWeight: 600 }}>
+                      {st.destination === 'online' ? 'Excel Online (Graph)' : 'Local Backup'}
+                    </td>
+                    <td style={{ fontSize: '0.79rem' }}>
+                      <div>{st.target_workbook || '—'} · {st.target_worksheet || '—'}</div>
+                      {st.target_range && (
+                        <div style={{ fontFamily: 'monospace', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                          {st.target_range}{st.latency_ms ? ` · ${st.latency_ms}ms` : ''}
+                        </div>
+                      )}
+                    </td>
                     <td><StatusBadge status={st.status} /></td>
-                    <td>{st.rows_synced} inserted / {st.duplicates_skipped} skipped</td>
-                    <td style={{ fontSize: '0.78rem', color: st.last_error ? 'var(--danger)' : 'var(--text-muted)' }}>
-                      {st.last_error || (st.last_synced_at ? new Date(st.last_synced_at).toLocaleString() : '—')}
+                    <td>
+                      {st.verified ? (
+                        <span className="badge badge-success" title={st.verification_details || 'Verified via read-back'}>
+                          <CheckCircle2 size={11} /> Verified
+                        </span>
+                      ) : (
+                        <span className="badge badge-danger" title={st.verification_details || st.last_error || 'Not verified'}>
+                          <AlertCircle size={11} /> Unverified
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ fontSize: '0.79rem', whiteSpace: 'nowrap' }}>
+                      +{st.rows_synced} ins / {st.rows_updated ?? 0} upd / {st.duplicates_skipped} skip
+                    </td>
+                    <td style={{ fontSize: '0.77rem', color: st.last_error ? 'var(--danger)' : 'var(--text-muted)', maxWidth: 260 }}>
+                      {st.last_error || st.verification_details || (st.last_synced_at ? new Date(st.last_synced_at).toLocaleString() : '—')}
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       {st.status === 'FAILED' && (

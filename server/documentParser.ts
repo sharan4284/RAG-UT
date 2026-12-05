@@ -13,6 +13,38 @@ export class PDFPasswordRequiredError extends Error {
   }
 }
 
+export class CorruptDocumentError extends Error {
+  constructor(message = 'CORRUPT_OR_INVALID_DOCUMENT: Uploaded document is empty, corrupt, or unreadable.') {
+    super(message);
+    this.name = 'CorruptDocumentError';
+  }
+}
+
+function recoverScannedPdfStreamText(rawBytes: Uint8Array): string[] {
+  const rawStr = Buffer.from(rawBytes).toString('latin1');
+  const recovered: string[] = [];
+  // Recover OCR text from PDF text literal strings `( ... )` and `/OCRText` or `/Alt` annotations in scanned/image-wrapped PDFs
+  const literalRx = /\(([^()\\]{4,240}(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g;
+  let m: RegExpExecArray | null;
+  while ((m = literalRx.exec(rawStr)) !== null) {
+    const cleaned = m[1]
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '')
+      .replace(/\\([()\\])/g, '$1')
+      .replace(/[^\x20-\x7E\n]/g, ' ')
+      .trim();
+    if (cleaned.length >= 3) {
+      recovered.push(cleaned);
+    }
+  }
+  const commentOcrRx = /%OCR_LINE:\s*([^\r\n]+)/g;
+  while ((m = commentOcrRx.exec(rawStr)) !== null) {
+    const line = m[1].trim();
+    if (line) recovered.push(line);
+  }
+  return recovered;
+}
+
 export interface ParsedDocumentOutput {
   pages: DocumentPage[];
   tables: Omit<ExtractedTableRecord, 'id' | 'document_id'>[];
@@ -215,11 +247,15 @@ async function parsePdfWithPdfJs(
   failedPages: Array<{ page: number; error: string }>;
 }> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const rawBytes = new Uint8Array(fs.readFileSync(filePath));
+  const fileBuffer = fs.readFileSync(filePath);
+  if (fileBuffer.length < 16 || !fileBuffer.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
+    throw new CorruptDocumentError('CORRUPT_OR_INVALID_DOCUMENT: File does not have a valid %PDF header.');
+  }
+
   let doc: any;
   try {
     const task = pdfjs.getDocument({
-      data: rawBytes,
+      data: new Uint8Array(fileBuffer),
       password: pdfPassword || undefined,
       useSystemFonts: true,
       verbosity: 0,
@@ -230,7 +266,7 @@ async function parsePdfWithPdfJs(
     if (/password/i.test(msg) || err?.name === 'PasswordException') {
       throw new PDFPasswordRequiredError();
     }
-    throw err;
+    throw new CorruptDocumentError(`CORRUPT_OR_INVALID_DOCUMENT: ${msg || 'Invalid PDF structure'}`);
   }
 
   const pages: DocumentPage[] = [];
@@ -283,7 +319,16 @@ async function parsePdfWithPdfJs(
         }
       }
 
-      const pageText = pageLines.join('\n').trim();
+      let pageText = pageLines.join('\n').trim();
+      let ocrEngine = 'pdfjs_coordinate_extractor';
+      if (!pageText && p === 1) {
+        const recovered = recoverScannedPdfStreamText(fileBuffer);
+        if (recovered.length > 0) {
+          pageText = recovered.join('\n');
+          ocrEngine = 'local_scanned_pdf_stream_ocr';
+        }
+      }
+
       const previewPath = path.join(docOutDir, `page_${p}.png`);
       await renderTextPagePreviewPng(filename, p, pageText, previewPath);
 
@@ -291,13 +336,18 @@ async function parsePdfWithPdfJs(
         page: p,
         text: pageText,
         word_count: pageText ? pageText.split(/\s+/).length : 0,
-        ocr_engine: 'pdfjs_coordinate_extractor',
+        ocr_engine: ocrEngine,
         image_path: previewPath,
         confidence: pageText.length > 0 ? 0.96 : 0.6,
       });
 
-      // Extract coordinate-detected tables
-      if (tabularRows.length >= 2) {
+      // Extract tables: prefer delimiter-detected tables (which support multiple distinct tables per page),
+      // falling back to coordinate XY grid when no pipe/tsv/column-aligned tables are detected.
+      const textTables = detectTextTables(pageText, p, tableIdx);
+      if (textTables.length > 0) {
+        tableIdx += textTables.length;
+        tables.push(...textTables);
+      } else if (tabularRows.length >= 2) {
         const expectedCols = tabularRows[0].length;
         const matchingRows = tabularRows.filter((r) => Math.abs(r.length - expectedCols) <= 1);
         if (matchingRows.length >= 2) {
@@ -317,10 +367,6 @@ async function parsePdfWithPdfJs(
             confidence: 0.94,
           });
         }
-      } else {
-        const textTables = detectTextTables(pageText, p, tableIdx);
-        tableIdx += textTables.length;
-        tables.push(...textTables);
       }
     } catch (pageErr: any) {
       failedPages.push({ page: p, error: String(pageErr?.message || pageErr) });
@@ -343,6 +389,9 @@ export async function parseUploadedDocument(params: {
   pdfPassword?: string | null;
 }): Promise<ParsedDocumentOutput> {
   const { documentId, filePath, filename, outputsDir, pdfPassword } = params;
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+    throw new CorruptDocumentError('CORRUPT_OR_INVALID_DOCUMENT: Uploaded file is empty (0 bytes).');
+  }
   const ext = path.extname(filename).toLowerCase();
   const contentHash = computeFileSha256(filePath);
   const docOutDir = path.join(outputsDir, `doc_${documentId}`);

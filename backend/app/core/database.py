@@ -195,7 +195,7 @@ _ADDITIVE_MIGRATIONS: Dict[str, List[Tuple[str, str, str]]] = {
         ("use_excel_com_when_closed", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
         ("excel_disconnected", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
         ("auto_sync_desktop", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
-        ("auto_sync_online", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
+        ("auto_sync_online", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
     ],
 }
 

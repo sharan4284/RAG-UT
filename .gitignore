@@ -43,6 +43,12 @@ backend/app.db-*
 app.db
 app.db-*
 outputs/
+data/
+node_modules/
+dist/
+.playwright-cli/
+.aistudio/
+.secret_key
 windows_excel_agent/.agent_venv/
 windows_excel_agent/dist/
 windows_excel_agent/build/

@@ -28,3 +28,5 @@ rank-bm25>=0.2.2
 psutil>=5.9.0
 redis>=5.0.0
 cryptography>=42.0.0
+msal>=1.28.0
+

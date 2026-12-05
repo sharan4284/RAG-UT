@@ -77,7 +77,6 @@ export default function ExcelConnectionPage() {
       if (
         wbList.length === 0 &&
         !cfg.excel_disconnected &&
-        (envData?.open_workbooks?.length > 0 || envData?.excel_installed || envData?.agent_online) &&
         !autoConnectTriedRef.current
       ) {
         autoConnectTriedRef.current = true;
@@ -87,7 +86,7 @@ export default function ExcelConnectionPage() {
           if (ac?.workbook_name) {
             setBanner({
               type: 'success',
-              text: `Auto-connected open Microsoft Excel workbook "${ac.workbook_name}" (${ac.active_worksheet}).`,
+              text: `Connected Microsoft Excel workbook "${ac.workbook_name}" (worksheet "${ac.active_worksheet}") for automatic real-time row insertion & cell verification.`,
             });
           }
         } catch {
@@ -509,20 +508,17 @@ export default function ExcelConnectionPage() {
     <div>
       <div className="page-header">
         <div>
-          <h2 className="page-title">Microsoft Excel Connection</h2>
+          <h2 className="page-title">Microsoft Excel Automation</h2>
           <p className="page-desc">
-            Direct integration with local Microsoft Excel Desktop (xlwings COM + atomic openpyxl).
+            Real-time Microsoft Excel Online (Microsoft Graph API v1.0 + OneDrive / SharePoint OAuth 2.0) with read-back verification and optional local .xlsx backup.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn btn-primary" onClick={handleSmartConnect} disabled={busy}>
-            <CheckCircle2 size={14} /> Connect Excel
+          <button className="btn btn-secondary" onClick={handleSmartConnect} disabled={busy}>
+            <CheckCircle2 size={14} /> Connect Local Backup
           </button>
           <button className="btn btn-secondary" onClick={() => openWorkbookBrowser('connect')} disabled={busy}>
-            <FolderOpen size={14} /> Select Workbook
-          </button>
-          <button className="btn btn-secondary" onClick={() => activeWb && handleOpenDesktop(activeWb.file_path)} disabled={busy || !activeWb}>
-            <ExternalLink size={14} /> Open Workbook
+            <FolderOpen size={14} /> Browse Local Files
           </button>
           {activeWb && (
             <button
@@ -534,11 +530,11 @@ export default function ExcelConnectionPage() {
                 )
               }
             >
-              <Download size={14} /> Download Excel
+              <Download size={14} /> Download Backup
             </button>
           )}
           <button className="btn btn-danger" onClick={handleDisconnectActive} disabled={busy || !activeWb}>
-            <Unplug size={14} /> Disconnect
+            <Unplug size={14} /> Disconnect Backup
           </button>
           <button className="btn btn-secondary" onClick={() => loadAll(true)} disabled={busy} title="Refresh Excel Status">
             <RefreshCw size={14} />
@@ -548,19 +544,26 @@ export default function ExcelConnectionPage() {
 
       {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
 
-      {/* Direct Connection Telemetry Summary */}
+      {/* PRIMARY: Microsoft Excel Online (Microsoft Graph API v1.0) & Unified Sync */}
+      <ExcelOnlineSyncCard
+        settings={settings}
+        onSettingsUpdated={(updated) => setSettings(updated)}
+        onGlobalBanner={setBanner}
+      />
+
+      {/* Secondary: Optional Local Backup Workbook Summary */}
       <div className="kpi-grid">
         <div className="kpi-card">
-          <div className="kpi-label">Excel Connection Status</div>
+          <div className="kpi-label">Local Backup (.xlsx)</div>
           <div className="kpi-value" style={{ fontSize: '1.15rem' }}>
-            {activeWb ? (env?.open_workbooks?.some((b) => b.file_path.toLowerCase() === activeWb.file_path.toLowerCase()) ? 'Connected (Live COM)' : 'Connected (Workbook)') : 'Disconnected'}
+            {activeWb ? (env?.open_workbooks?.some((b) => b.file_path.toLowerCase() === activeWb.file_path.toLowerCase()) ? 'Connected (Live COM)' : 'Backup Ready') : 'Not Attached'}
           </div>
           <div className="kpi-sub">
-            {env?.excel_installed ? `Excel Desktop Installed (${env?.execution_mode || 'local'})` : 'File Mode Only'}
+            {env?.excel_installed ? `Excel Desktop Installed (${env?.execution_mode || 'local'})` : 'Optional Backup Only'}
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Active Workbook & Worksheet</div>
+          <div className="kpi-label">Local Workbook & Sheet</div>
           <div className="kpi-value" style={{ fontSize: '1.05rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {activeWb ? activeWb.workbook_name : 'None Selected'}
           </div>
@@ -569,7 +572,7 @@ export default function ExcelConnectionPage() {
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Last Successful Save</div>
+          <div className="kpi-label">Last Local Backup Save</div>
           <div className="kpi-value" style={{ fontSize: '1rem' }}>
             {activeWb?.last_saved_at ? new Date(activeWb.last_saved_at).toLocaleString() : 'Never saved yet'}
           </div>
@@ -585,13 +588,6 @@ export default function ExcelConnectionPage() {
           </div>
         </div>
       </div>
-
-      {/* Microsoft Excel Online & Dual-Destination Unified Sync */}
-      <ExcelOnlineSyncCard
-        settings={settings}
-        onSettingsUpdated={(updated) => setSettings(updated)}
-        onGlobalBanner={setBanner}
-      />
 
       {/* Pending Updates Queue (Shown whenever items await retry) */}
       {pendingQueue.length > 0 && (

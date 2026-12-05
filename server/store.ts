@@ -179,6 +179,7 @@ export interface DocumentRecord {
 
 export interface ProcessingStageEvent {
   stage: string;
+  canonical_stage?: string;
   status: 'running' | 'completed' | 'failed' | 'needs_review';
   message: string;
   job_id: string;
@@ -191,6 +192,7 @@ export interface ProcessingJobRecord {
   session_id: string;
   status: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled';
   current_stage: string;
+  canonical_stage?: string;
   sync_status: string;
   progress_percent: number;
   attempts: number;
@@ -275,12 +277,15 @@ export interface ExcelOnlineConnectionRecord {
   access_token_enc: string;
   refresh_token_enc: string;
   expires_at: string;
+  scopes?: string;
   selected_item_id: string;
   selected_drive_id: string;
   selected_workbook_name: string;
+  selected_workbook_url?: string;
   selected_worksheet_name: string;
   last_synced_at: string | null;
   last_error: string;
+  token_refreshed_at?: string | null;
   updated_at: string;
 }
 
@@ -291,12 +296,15 @@ export interface UnifiedSyncStatusRecord {
   destination: 'desktop' | 'online';
   target_workbook: string;
   target_worksheet: string;
+  target_range?: string;
   status: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED' | 'RETRYING' | 'REVIEW_REQUIRED';
   rows_synced: number;
   rows_updated: number;
   duplicates_skipped: number;
   verified: boolean;
   verification_details: string;
+  retry_count?: number;
+  latency_ms?: number;
   last_error: string;
   last_synced_at: string | null;
   updated_at: string;
@@ -320,6 +328,7 @@ export interface OAuthStateRecord {
   state: string;
   session_id: string;
   redirect_uri: string;
+  code_verifier: string;
   created_at: number;
 }
 
@@ -356,6 +365,8 @@ function resolveDataDir(): string {
   return localDir;
 }
 
+const inMemoryFallbackKeys = new Map<string, Buffer>();
+
 export class PersistentStore {
   public readonly dataDir: string;
   public readonly uploadsDir: string;
@@ -382,23 +393,24 @@ export class PersistentStore {
   }
 
   private loadOrGenerateSecretKey(): Buffer {
+    const legacyKeyFile = path.join(this.dataDir, '.secret_key');
+    if (fs.existsSync(legacyKeyFile)) {
+      try {
+        fs.unlinkSync(legacyKeyFile);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
     const envSecret = process.env.EXCELFLOW_SECRET_KEY;
     if (envSecret && envSecret.length >= 16) {
       return crypto.createHash('sha256').update(envSecret).digest();
     }
-    const keyFile = path.join(this.dataDir, '.secret_key');
-    if (fs.existsSync(keyFile)) {
-      const hex = fs.readFileSync(keyFile, 'utf8').trim();
-      if (hex.length === 64) {
-        return Buffer.from(hex, 'hex');
-      }
+    const existing = inMemoryFallbackKeys.get(this.dataDir);
+    if (existing) {
+      return existing;
     }
     const fresh = crypto.randomBytes(32);
-    try {
-      fs.writeFileSync(keyFile, fresh.toString('hex'), { mode: 0o600 });
-    } catch {
-      // ignore permission warnings on non-posix FS
-    }
+    inMemoryFallbackKeys.set(this.dataDir, fresh);
     return fresh;
   }
 
@@ -626,12 +638,23 @@ export function resolveSessionContext(
     }
   }
 
+  const cookieHeader = String(req.headers.cookie || '');
+  const authCookieMatch = /(?:^|;\s*)excelflow_auth=([a-zA-Z0-9._-]{16,512})/.exec(cookieHeader);
+  if (authCookieMatch && authCookieMatch[1]) {
+    const payload = store.verifyAuthToken(authCookieMatch[1]);
+    if (payload && payload.type === 'access') {
+      const user = store.state.users.find((u) => u.id === payload.sub) || null;
+      if (user) {
+        return { sessionId: `user_${user.id}`, user };
+      }
+    }
+  }
+
   const headerSid = String(req.headers['x-workspace-session'] || '').trim();
   if (headerSid && /^[a-zA-Z0-9_-]{8,80}$/.test(headerSid)) {
     return { sessionId: headerSid, user: null };
   }
 
-  const cookieHeader = String(req.headers.cookie || '');
   const match = /(?:^|;\s*)excelflow_sid=([a-zA-Z0-9_-]{8,80})/.exec(cookieHeader);
   if (match && match[1]) {
     return { sessionId: match[1], user: null };
@@ -641,7 +664,7 @@ export function resolveSessionContext(
   if (res) {
     res.setHeader(
       'Set-Cookie',
-      `excelflow_sid=${freshSid}; Path=/; HttpOnly; SameSite=None; Secure; Max-Age=2592000`
+      `excelflow_sid=${freshSid}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=2592000`
     );
   }
   return { sessionId: freshSid, user: null };

@@ -22,10 +22,58 @@ import {
   writeRowsToWorkbook,
 } from './excelEngine.ts';
 
+export const CANONICAL_PROCESSING_STAGES = [
+  'UPLOADED',
+  'VALIDATING',
+  'PROCESSING',
+  'EXTRACTING',
+  'VALIDATING DATA',
+  'SYNCING TO EXCEL',
+  'VERIFYING EXCEL',
+  'COMPLETED',
+] as const;
+
+export function mapStageToCanonicalStage(stage: string): string {
+  switch (stage) {
+    case 'uploaded':
+      return 'UPLOADED';
+    case 'validating':
+      return 'VALIDATING';
+    case 'reading':
+    case 'ocr':
+    case 'vision_analysis':
+    case 'chunking':
+    case 'embeddings':
+    case 'vector_storage':
+    case 'retrieval':
+    case 'recovered_after_restart':
+    case 'retrying':
+      return 'PROCESSING';
+    case 'table_extraction':
+    case 'structured_extraction':
+      return 'EXTRACTING';
+    case 'validation':
+      return 'VALIDATING DATA';
+    case 'excel_mapping':
+    case 'excel_writing':
+    case 'workbook_saving':
+      return 'SYNCING TO EXCEL';
+    case 'cell_verification':
+      return 'VERIFYING EXCEL';
+    case 'completed':
+      return 'COMPLETED';
+    case 'error':
+      return 'FAILED';
+    default:
+      return stage.toUpperCase();
+  }
+}
+
 export type StageBroadcastFn = (event: {
   document_id: number;
   job_id: string;
   stage: string;
+  canonical_stage: string;
   status: 'running' | 'completed' | 'failed' | 'needs_review';
   message: string;
   timestamp: string;
@@ -128,6 +176,7 @@ export class BackgroundJobWorker {
       session_id: sessionId,
       status: 'queued',
       current_stage: 'uploaded',
+      canonical_stage: 'UPLOADED',
       sync_status: 'queued',
       progress_percent: 5,
       attempts: 0,
@@ -137,6 +186,7 @@ export class BackgroundJobWorker {
       stages: [
         {
           stage: 'uploaded',
+          canonical_stage: 'UPLOADED',
           status: 'completed',
           message: 'Document persisted to storage and queued for background RAG + Excel pipeline.',
           job_id: '',
@@ -207,22 +257,26 @@ export class BackgroundJobWorker {
     syncStatus?: string
   ): void {
     const ts = new Date().toISOString();
+    const canonicalStage = mapStageToCanonicalStage(stage);
     job.current_stage = stage;
+    job.canonical_stage = canonicalStage;
     job.progress_percent = progressPercent;
     job.heartbeat_at = ts;
     if (syncStatus) job.sync_status = syncStatus;
-    job.stages.push({ stage, status, message, job_id: job.id, timestamp: ts });
+    job.stages.push({ stage, canonical_stage: canonicalStage, status, message, job_id: job.id, timestamp: ts });
     this.store.scheduleSave();
     this.broadcast({
       document_id: job.document_id,
       job_id: job.id,
       stage,
+      canonical_stage: canonicalStage,
       status,
       message,
       timestamp: ts,
       data: {
         progress_percent: progressPercent,
         sync_status: job.sync_status,
+        canonical_stage: canonicalStage,
       },
     });
   }
@@ -437,7 +491,114 @@ export class BackgroundJobWorker {
         this.recordStage(job, 'excel_mapping', 'completed', `Mapped ${sourceHeaders.length} column(s) across ${wideRows.length} row(s).`, 90);
 
         let anySynced = false;
-        // Destination 1: Local / Workspace Excel Workbook (.xlsx)
+        const onlineConn = this.store.state.onlineConnections[doc.session_id];
+        const onlineEnabled = Boolean(cfg.auto_sync_online && onlineConn?.selected_item_id);
+        let onlineAttempted = false;
+        let onlineSucceeded = false;
+
+        // Destination 1 (PRIMARY CLOUD): Microsoft Excel Online (Microsoft Graph API v1.0)
+        if (onlineEnabled && onlineConn) {
+          onlineAttempted = true;
+          const baseOnlineSheet = job.options.worksheet_name || onlineConn.selected_worksheet_name || 'Extracted_Data';
+          const targetOnlineSheet = cfg.separate_worksheet_per_doc
+            ? `Doc_${doc.id}_${path.basename(doc.filename, path.extname(doc.filename))}`.replace(/[\[\]*?:/\\]/g, '_').slice(0, 31)
+            : baseOnlineSheet;
+
+          this.recordStage(
+            job,
+            'excel_writing',
+            'running',
+            `Syncing ${wideRows.length} row(s) to Microsoft Excel Online (${onlineConn.selected_workbook_name} [${targetOnlineSheet}]) via Graph API...`,
+            92
+          );
+          const onlineRes = await this.graphClient.syncRowsToOnlineWorkbook({
+            sessionId: doc.session_id,
+            sourceHeaders,
+            rows: wideRows,
+            worksheetNameOverride: targetOnlineSheet,
+            duplicateHandling: cfg.duplicate_handling,
+            createMissingColumns: cfg.create_missing_columns,
+          });
+
+          onlineSucceeded = onlineRes.status === 'SYNCED' && onlineRes.verified;
+          this.recordStage(
+            job,
+            'excel_writing',
+            onlineSucceeded ? 'completed' : 'failed',
+            onlineSucceeded
+              ? `Microsoft Graph wrote ${onlineRes.rows_synced} new / ${onlineRes.rows_updated} updated row(s) (${onlineRes.duplicates_skipped} duplicates skipped) to ${onlineRes.workbook_name} [${onlineRes.worksheet_name}].`
+              : `Microsoft Graph sync failed: ${onlineRes.error || onlineRes.verification_details}`,
+            94
+          );
+          this.recordStage(
+            job,
+            'workbook_saving',
+            onlineSucceeded ? 'completed' : 'failed',
+            onlineSucceeded
+              ? `Persisted workbook session on OneDrive/SharePoint (${onlineRes.target_range || onlineRes.worksheet_name}).`
+              : `Workbook save not confirmed: ${onlineRes.error || 'Graph API failure'}`,
+            96
+          );
+          this.recordStage(
+            job,
+            'cell_verification',
+            onlineSucceeded ? 'completed' : 'failed',
+            onlineRes.verification_details || onlineRes.error || 'Microsoft Graph read-back verification failed.',
+            98,
+            onlineSucceeded ? 'synchronized' : 'failed'
+          );
+
+          this.store.state.audits.unshift({
+            id: this.store.nextId('audit'),
+            session_id: doc.session_id,
+            document_id: doc.id,
+            workbook_name: onlineRes.workbook_name || onlineConn.selected_workbook_name,
+            file_path: `graph://onedrive/${onlineConn.selected_item_id}`,
+            worksheet_name: onlineRes.worksheet_name,
+            engine_used: 'microsoft_graph_excel_online',
+            rows_added: onlineRes.rows_synced,
+            rows_updated: onlineRes.rows_updated,
+            duplicates_skipped: onlineRes.duplicates_skipped,
+            status: onlineSucceeded ? 'synchronized' : 'failed',
+            verification_details: onlineRes.verification_details || '',
+            error_message: onlineRes.error || '',
+            created_at: new Date().toISOString(),
+          });
+
+          this.upsertSyncStatus({
+            session_id: doc.session_id,
+            document_id: doc.id,
+            destination: 'online',
+            target_workbook: onlineRes.workbook_name || onlineConn.selected_workbook_name,
+            target_worksheet: onlineRes.worksheet_name,
+            target_range: onlineRes.target_range || '',
+            status: onlineSucceeded ? 'SYNCED' : 'FAILED',
+            rows_synced: onlineRes.rows_synced,
+            rows_updated: onlineRes.rows_updated,
+            duplicates_skipped: onlineRes.duplicates_skipped,
+            verified: onlineRes.verified,
+            verification_details: onlineRes.verification_details,
+            latency_ms: onlineRes.latency_ms,
+            last_error: onlineRes.error || '',
+            last_synced_at: onlineSucceeded ? new Date().toISOString() : null,
+          });
+
+          doc.rows_inserted = onlineRes.rows_synced + onlineRes.rows_updated;
+          doc.destination_workbook = onlineRes.workbook_name || onlineConn.selected_workbook_name;
+          doc.destination_worksheet = onlineRes.worksheet_name;
+          doc.destination_path = `graph://onedrive/${onlineConn.selected_item_id}`;
+          doc.engine_used = 'microsoft_graph_excel_online';
+          doc.sync_status = onlineSucceeded ? 'synchronized' : 'failed';
+          if (!onlineSucceeded) {
+            doc.error_message = onlineRes.error || onlineRes.verification_details || 'Microsoft Excel Online sync failed.';
+          }
+          for (const rec of extracted) {
+            rec.synced_to_excel = onlineSucceeded;
+          }
+          anySynced = onlineSucceeded;
+        }
+
+        // Destination 2 (LOCAL BACKUP .xlsx): Optional server-side backup workbook
         if (cfg.auto_sync_desktop !== false && !cfg.excel_disconnected) {
           const defaultPath = path.join(this.store.workbooksDir, `${doc.session_id}_ExcelFlow_Auto_Output.xlsx`);
           let activeWb = this.store.state.workbooks.find(
@@ -445,7 +606,6 @@ export class BackgroundJobWorker {
           );
           if (!activeWb) {
             const insp = await createOrEnsureWorkbook(defaultPath, cfg.default_worksheet_name || 'Extracted_Data');
-            // Re-check after await in case a concurrent job just registered the default workbook
             activeWb = this.store.state.workbooks.find(
               (w) => w.session_id === doc.session_id && (w.is_active || w.file_path === defaultPath)
             );
@@ -478,7 +638,9 @@ export class BackgroundJobWorker {
             ? `Doc_${doc.id}_${path.basename(doc.filename, path.extname(doc.filename))}`.replace(/[\[\]*?:/\\]/g, '_').slice(0, 31)
             : baseSheet;
 
-          this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to ${activeWb.workbook_name} [${targetSheet}]...`, 92);
+          if (!onlineAttempted) {
+            this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to local backup workbook ${activeWb.workbook_name} [${targetSheet}]...`, 92);
+          }
           const writeRes = await writeRowsToWorkbook({
             filePath: targetPath,
             worksheetName: targetSheet,
@@ -487,25 +649,29 @@ export class BackgroundJobWorker {
             duplicateHandling: cfg.duplicate_handling,
             createMissingColumns: cfg.create_missing_columns,
           });
-          this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to ${targetSheet}.`, 94);
-          this.recordStage(job, 'workbook_saving', 'completed', `Atomically saved ${activeWb.workbook_name}.`, 96);
-          this.recordStage(job, 'cell_verification', writeRes.verified ? 'completed' : 'failed', writeRes.verification_details, 98);
+          if (!onlineAttempted) {
+            this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to local backup ${targetSheet}.`, 94);
+            this.recordStage(job, 'workbook_saving', 'completed', `Atomically saved local backup ${activeWb.workbook_name}.`, 96);
+            this.recordStage(job, 'cell_verification', writeRes.verified ? 'completed' : 'failed', writeRes.verification_details, 98);
+          }
 
           const updatedInsp = await inspectWorkbook(targetPath, targetSheet);
           activeWb.sheets_json = JSON.stringify(updatedInsp.sheets);
           activeWb.total_rows_inserted += writeRes.rows_added;
           activeWb.last_saved_at = new Date().toISOString();
 
-          doc.rows_inserted = writeRes.rows_added + writeRes.rows_updated;
-          doc.destination_workbook = activeWb.workbook_name;
-          doc.destination_worksheet = targetSheet;
-          doc.destination_path = targetPath;
-          doc.engine_used = writeRes.engine_used;
-          doc.sync_status = writeRes.verified ? 'synchronized' : 'failed';
-          anySynced = writeRes.verified;
-
-          for (const rec of extracted) {
-            rec.synced_to_excel = writeRes.verified;
+          // Never override Microsoft Excel Online status/failure with local backup status
+          if (!onlineAttempted) {
+            doc.rows_inserted = writeRes.rows_added + writeRes.rows_updated;
+            doc.destination_workbook = activeWb.workbook_name;
+            doc.destination_worksheet = targetSheet;
+            doc.destination_path = targetPath;
+            doc.engine_used = 'local_backup_xlsx';
+            doc.sync_status = writeRes.verified ? 'synchronized' : 'failed';
+            anySynced = writeRes.verified;
+            for (const rec of extracted) {
+              rec.synced_to_excel = writeRes.verified;
+            }
           }
 
           this.store.state.audits.unshift({
@@ -515,7 +681,7 @@ export class BackgroundJobWorker {
             workbook_name: activeWb.workbook_name,
             file_path: targetPath,
             worksheet_name: targetSheet,
-            engine_used: writeRes.engine_used,
+            engine_used: 'local_backup_xlsx',
             rows_added: writeRes.rows_added,
             rows_updated: writeRes.rows_updated,
             duplicates_skipped: writeRes.duplicates_skipped,
@@ -542,42 +708,8 @@ export class BackgroundJobWorker {
           });
         }
 
-        // Destination 2: Microsoft Excel Online (Graph API) when user connected & enabled
-        const onlineConn = this.store.state.onlineConnections[doc.session_id];
-        if (cfg.auto_sync_online && onlineConn?.selected_item_id) {
-          const onlineRes = await this.graphClient.syncRowsToOnlineWorkbook({
-            sessionId: doc.session_id,
-            sourceHeaders,
-            rows: wideRows,
-            duplicateHandling: cfg.duplicate_handling,
-          });
-          this.upsertSyncStatus({
-            session_id: doc.session_id,
-            document_id: doc.id,
-            destination: 'online',
-            target_workbook: onlineRes.workbook_name,
-            target_worksheet: onlineRes.worksheet_name,
-            status: onlineRes.status,
-            rows_synced: onlineRes.rows_synced,
-            rows_updated: onlineRes.rows_updated,
-            duplicates_skipped: onlineRes.duplicates_skipped,
-            verified: onlineRes.verified,
-            verification_details: onlineRes.verification_details,
-            last_error: onlineRes.error || '',
-            last_synced_at: onlineRes.status === 'SYNCED' ? new Date().toISOString() : null,
-          });
-          if (onlineRes.status === 'SYNCED') {
-            anySynced = true;
-            if (!doc.destination_workbook) {
-              doc.destination_workbook = onlineRes.workbook_name;
-              doc.destination_worksheet = onlineRes.worksheet_name;
-              doc.engine_used = 'microsoft_graph_api';
-            }
-          }
-        }
-
         if (!anySynced && doc.sync_status === 'processing') {
-          doc.sync_status = 'pending';
+          doc.sync_status = onlineAttempted ? 'failed' : 'pending';
         }
       }
 
@@ -597,7 +729,12 @@ export class BackgroundJobWorker {
       this.store.saveNow();
     } catch (err: any) {
       const msg = String(err?.message || err);
-      const isNonRetryable = msg.includes('PASSWORD_REQUIRED') || msg.includes('Access denied');
+      const isNonRetryable =
+        msg.includes('PASSWORD_REQUIRED') ||
+        msg.includes('Access denied') ||
+        msg.includes('CORRUPT_OR_INVALID_DOCUMENT') ||
+        msg.includes('InvalidPDFException') ||
+        msg.includes('FormatError');
 
       if (!isNonRetryable && job.attempts < job.max_attempts) {
         const delayMs = 200 * 2 ** (job.attempts - 1);

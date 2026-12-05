@@ -10,10 +10,12 @@ NOT_CONFIGURED.
 """
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -35,7 +37,7 @@ from app.models.database_models import MicrosoftOAuthConnection
 logger = logging.getLogger(__name__)
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
-GRAPH_SCOPES = "Files.ReadWrite User.Read offline_access"
+GRAPH_SCOPES = "openid profile email offline_access User.Read Files.ReadWrite"
 RETRYABLE_HTTP_STATUS = {423, 429, 500, 502, 503, 504}
 
 
@@ -49,6 +51,140 @@ class ExcelOnlineAuthError(RuntimeError):
 
 class ExcelOnlineAPIError(RuntimeError):
     pass
+
+
+def classify_microsoft_oauth_or_graph_error(
+    raw_error: str, status_code: Optional[int] = None
+) -> Dict[str, Any]:
+    raw = str(raw_error or "").strip()
+    lower = raw.lower()
+
+    if "invalid_client" in lower or "aadsts7000215" in lower or "client_secret" in lower:
+        return {
+            "code": "invalid_client",
+            "category": "oauth_config",
+            "user_message": "Microsoft client credentials (MICROSOFT_CLIENT_ID or MICROSOFT_CLIENT_SECRET) were rejected by Entra ID.",
+            "remediation": "Verify that MICROSOFT_CLIENT_SECRET is the Secret Value (not the Secret ID) in Microsoft Entra ID App Registrations -> Certificates & secrets.",
+            "reconnect_required": False,
+        }
+    if "invalid_redirect_uri" in lower or "aadsts50011" in lower or "redirect_uri_mismatch" in lower:
+        return {
+            "code": "invalid_redirect_uri",
+            "category": "oauth_config",
+            "user_message": "The Redirect URI sent in the OAuth request does not match any Web Redirect URI registered in Microsoft Entra ID.",
+            "remediation": "Add the exact callback URL (/api/excel/online/callback) under Microsoft Entra ID -> App Registrations -> Authentication -> Web Redirect URIs.",
+            "reconnect_required": False,
+        }
+    if "invalid_grant" in lower or "aadsts70000" in lower or "aadsts70008" in lower:
+        return {
+            "code": "invalid_grant",
+            "category": "oauth_grant",
+            "user_message": "The authorization code or refresh token is expired, revoked, or already redeemed (invalid_grant).",
+            "remediation": "Click 'Connect Microsoft Account' to start a fresh OAuth 2.0 + PKCE authorization flow.",
+            "reconnect_required": True,
+        }
+    if "unauthorized_client" in lower or "aadsts700016" in lower or "aadsts70001" in lower:
+        return {
+            "code": "unauthorized_client",
+            "category": "oauth_config",
+            "user_message": "This Microsoft Entra application is not authorized for the user's account type (personal vs organizational).",
+            "remediation": "Set Supported Account Types in Microsoft Entra ID to Multitenant + Personal Microsoft accounts (MICROSOFT_TENANT_ID=common).",
+            "reconnect_required": False,
+        }
+    if "consent_required" in lower or "interaction_required" in lower or "aadsts65001" in lower:
+        return {
+            "code": "consent_required",
+            "category": "oauth_consent",
+            "user_message": "User or administrator consent is required for the requested Microsoft Graph permissions.",
+            "remediation": "Re-authenticate and accept the Microsoft Graph permission prompt (User.Read, Files.ReadWrite, offline_access).",
+            "reconnect_required": True,
+        }
+    if "access_denied" in lower or "user_cancelled" in lower or "aadsts65004" in lower:
+        return {
+            "code": "insufficient_privileges",
+            "category": "oauth_consent",
+            "user_message": "Authorization was cancelled or denied during Microsoft sign-in (access_denied).",
+            "remediation": "Click 'Connect Microsoft Account' and approve the requested delegated permissions to enable Excel synchronization.",
+            "reconnect_required": True,
+        }
+    if status_code == 401 or "invalidauthenticationtoken" in lower:
+        return {
+            "code": "graph_401_unauthorized",
+            "category": "graph_auth",
+            "user_message": "Microsoft Graph rejected the access token (401 Unauthorized) and automatic refresh could not recover the session.",
+            "remediation": "Reconnect your Microsoft account to issue a new OAuth 2.0 access and refresh token pair.",
+            "reconnect_required": True,
+        }
+    if status_code == 403 or "accessdenied" in lower:
+        return {
+            "code": "graph_403_forbidden",
+            "category": "graph_permission",
+            "user_message": "Microsoft Graph returned 403 Forbidden. Your account lacks write permission on the target workbook or Files.ReadWrite scope.",
+            "remediation": "Ensure the workbook is not read-only in OneDrive/SharePoint and that Files.ReadWrite permission was granted.",
+            "reconnect_required": False,
+        }
+    if status_code in (429, 423) or "activitylimitreached" in lower or "resource locked" in lower:
+        return {
+            "code": "graph_429_throttled",
+            "category": "graph_throttling",
+            "user_message": "Microsoft Graph temporarily throttled or locked the workbook request (HTTP 429/423).",
+            "remediation": "Automatic exponential backoff retry is active. If the workbook is open in legacy exclusive mode, close it and retry.",
+            "reconnect_required": False,
+        }
+    return {
+        "code": "workbook_compatibility_or_access_failure",
+        "category": "graph_workbook",
+        "user_message": raw or "Microsoft Graph Excel REST API error.",
+        "remediation": "Ensure the selected file is a valid OpenXML .xlsx workbook stored in OneDrive or SharePoint Online.",
+        "reconnect_required": False,
+    }
+
+
+def validate_workbook_format_compatibility(filename: str) -> Dict[str, Any]:
+    trimmed = (filename or "").strip()
+    lower = trimmed.lower()
+    if lower.endswith(".xls"):
+        return {
+            "compatible": False,
+            "reason": f'Legacy Excel 97-2003 binary format ("{trimmed}") is not supported by the Microsoft Graph Excel REST API. Convert or create an OpenXML .xlsx workbook.',
+        }
+    if lower.endswith((".csv", ".ods", ".numbers", ".tsv")):
+        return {
+            "compatible": False,
+            "reason": f'Non-OpenXML spreadsheet format ("{trimmed}") does not support Microsoft Graph /workbook REST sessions. Select or create a .xlsx workbook.',
+        }
+    if not lower.endswith((".xlsx", ".xlsm")):
+        return {
+            "compatible": False,
+            "reason": f'Unsupported workbook filename ("{trimmed}"). Microsoft Graph Excel REST API requires an OpenXML .xlsx or .xlsm workbook.',
+        }
+    return {
+        "compatible": True,
+        "reason": "OpenXML (.xlsx/.xlsm) workbook format is fully compatible with Microsoft Graph Excel REST API.",
+    }
+
+
+def validate_microsoft_id_token(id_token: Optional[str], expected_client_id: str) -> Dict[str, Any]:
+    if not id_token or "." not in id_token:
+        return {"valid": True, "claims": {}}
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        return {"valid": False, "claims": {}, "reason": "Malformed JWT id_token structure."}
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if expected_client_id and claims.get("aud") and str(claims.get("aud")) != expected_client_id:
+            return {
+                "valid": False,
+                "claims": claims,
+                "reason": f"id_token audience mismatch (expected {expected_client_id}, got {claims.get('aud')}).",
+            }
+        now_sec = int(datetime.now(timezone.utc).timestamp())
+        if isinstance(claims.get("exp"), (int, float)) and int(claims["exp"]) + 120 < now_sec:
+            return {"valid": False, "claims": claims, "reason": "id_token is expired."}
+        return {"valid": True, "claims": claims}
+    except Exception as exc:
+        return {"valid": False, "claims": {}, "reason": f"Failed decoding id_token: {exc}"}
 
 
 def _col_index_to_letter(idx_1based: int) -> str:
@@ -79,106 +215,228 @@ class ExcelOnlineService:
         return httpx.AsyncClient(**kwargs)
 
     @staticmethod
-    def get_config_status() -> Dict[str, Any]:
+    def _read_oauth_credentials() -> Dict[str, str]:
+        import os
+        from app.core.config import BACKEND_DIR, PROJECT_ROOT
+
+        if not (os.environ.get("MICROSOFT_CLIENT_ID") or os.environ.get("AZURE_CLIENT_ID") or os.environ.get("MS_CLIENT_ID")):
+            for env_file in (PROJECT_ROOT / ".env", BACKEND_DIR / ".env"):
+                try:
+                    if not env_file.exists():
+                        continue
+                    for line in env_file.read_text(encoding="utf-8").splitlines():
+                        trimmed = line.strip()
+                        if not trimmed or trimmed.startswith("#") or "=" not in trimmed:
+                            continue
+                        k, v = trimmed.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip("'").strip('"')
+                        if k and v and not os.environ.get(k):
+                            os.environ[k] = v
+                except Exception:
+                    pass
+
         settings = get_settings()
-        cid = (settings.microsoft_client_id or "").strip()
-        csec = (settings.microsoft_client_secret or "").strip()
-        tenant = (settings.microsoft_tenant_id or "common").strip() or "common"
-        redirect = (settings.microsoft_redirect_uri or "").strip()
-        configured = bool(cid and csec)
+        env_cid = (
+            os.environ.get("MICROSOFT_CLIENT_ID")
+            or os.environ.get("AZURE_CLIENT_ID")
+            or os.environ.get("MS_CLIENT_ID")
+            or os.environ.get("ENTRA_CLIENT_ID")
+            or settings.microsoft_client_id
+            or ""
+        ).strip()
+        csec = (
+            os.environ.get("MICROSOFT_CLIENT_SECRET")
+            or os.environ.get("AZURE_CLIENT_SECRET")
+            or os.environ.get("MS_CLIENT_SECRET")
+            or os.environ.get("ENTRA_CLIENT_SECRET")
+            or settings.microsoft_client_secret
+            or ""
+        ).strip()
+        cid = env_cid or "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+        auth_flow = "authorization_code_pkce" if (env_cid and csec) else "device_code"
+        tenant = (
+            os.environ.get("MICROSOFT_TENANT_ID")
+            or os.environ.get("AZURE_TENANT_ID")
+            or settings.microsoft_tenant_id
+            or "common"
+        ).strip() or "common"
+        redirect = (
+            os.environ.get("MICROSOFT_REDIRECT_URI")
+            or settings.microsoft_redirect_uri
+            or ""
+        ).strip()
+        return {
+            "client_id": cid,
+            "client_secret": csec,
+            "auth_flow": auth_flow,
+            "using_public_client": "true" if not env_cid else "false",
+            "tenant_id": tenant,
+            "redirect_uri": redirect,
+        }
+
+    @staticmethod
+    def get_config_status() -> Dict[str, Any]:
+        creds = ExcelOnlineService._read_oauth_credentials()
+        cid = creds["client_id"]
+        tenant = creds["tenant_id"]
+        redirect = creds["redirect_uri"]
+        configured = bool(cid)
         return {
             "configured": configured,
+            "auth_flow": creds["auth_flow"],
+            "using_public_client": creds["using_public_client"] == "true",
             "status": "CONFIGURED" if configured else "NOT_CONFIGURED",
             "tenant_id": tenant,
             "redirect_uri": redirect or None,
             "scopes": GRAPH_SCOPES,
+            "pkce_enabled": True,
             "message": (
-                "Microsoft Graph OAuth 2.0 ready."
+                "Microsoft Graph OAuth 2.0 + PKCE S256 ready."
                 if configured
                 else "Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET on the backend to enable Microsoft Excel Online OAuth."
             ),
         }
 
-    def build_authorize_url(self, session_id: str, redirect_uri_override: Optional[str] = None) -> Dict[str, Any]:
+    def build_authorize_url(
+        self,
+        session_id: str,
+        redirect_uri_override: Optional[str] = None,
+        client_origin: Optional[str] = None,
+    ) -> Dict[str, Any]:
         cfg = self.get_config_status()
         if not cfg["configured"]:
             raise ExcelOnlineNotConfiguredError(cfg["message"])
 
-        settings = get_settings()
-        redirect_uri = redirect_uri_override or settings.microsoft_redirect_uri
+        creds = self._read_oauth_credentials()
+        redirect_uri = redirect_uri_override or creds["redirect_uri"]
         if not redirect_uri:
             raise ExcelOnlineNotConfiguredError("MICROSOFT_REDIRECT_URI is not configured.")
 
-        state_token = create_signed_token({"sid": session_id, "purpose": "ms_oauth"}, ttl_seconds=900)
+        code_verifier = secrets.token_urlsafe(48)
+        code_challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+            .decode("ascii")
+            .rstrip("=")
+        )
+        state_payload: Dict[str, Any] = {
+            "sid": session_id,
+            "purpose": "ms_oauth",
+            "cv": code_verifier,
+            "ru": redirect_uri,
+        }
+        if client_origin:
+            state_payload["co"] = client_origin
+        state_token = create_signed_token(state_payload, ttl_seconds=900)
         params = {
-            "client_id": settings.microsoft_client_id,
+            "client_id": creds["client_id"],
             "response_type": "code",
             "redirect_uri": redirect_uri,
             "response_mode": "query",
             "scope": GRAPH_SCOPES,
             "state": state_token,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
             "prompt": "select_account",
         }
         tenant = cfg["tenant_id"]
         auth_url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?{urlencode(params)}"
-        return {"authorize_url": auth_url, "state": state_token, "redirect_uri": redirect_uri}
+        return {
+            "authorize_url": auth_url,
+            "state": state_token,
+            "redirect_uri": redirect_uri,
+            "code_challenge_method": "S256",
+            "auth_flow": creds["auth_flow"],
+        }
 
-    async def exchange_code_for_tokens(
+    async def request_device_code(self) -> Dict[str, Any]:
+        creds = self._read_oauth_credentials()
+        url = f"https://login.microsoftonline.com/{creds['tenant_id']}/oauth2/v2.0/devicecode"
+        async with self._client() as client:
+            resp = await client.post(
+                url,
+                data={"client_id": creds["client_id"], "scope": GRAPH_SCOPES},
+            )
+            if resp.status_code >= 400:
+                classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
+                raise ExcelOnlineAuthError(f"[{classified['code']}] {classified['user_message']}")
+            data = resp.json()
+            return {
+                "user_code": str(data.get("user_code") or ""),
+                "device_code": str(data.get("device_code") or ""),
+                "verification_uri": str(data.get("verification_uri") or "https://microsoft.com/devicelogin"),
+                "expires_in": int(data.get("expires_in", 900)),
+                "interval": int(data.get("interval", 5)),
+                "message": str(data.get("message") or ""),
+            }
+
+    async def poll_device_code_token(
         self,
         db: AsyncSession,
-        code: str,
-        state: str,
-        fallback_session_id: Optional[str] = None,
-        redirect_uri_override: Optional[str] = None,
-    ) -> MicrosoftOAuthConnection:
-        cfg = self.get_config_status()
-        if not cfg["configured"]:
-            raise ExcelOnlineNotConfiguredError(cfg["message"])
-
-        claims = decode_signed_token(state) if state else None
-        if not claims or claims.get("purpose") != "ms_oauth":
-            raise ExcelOnlineAuthError("Invalid or expired OAuth state parameter.")
-        sid = str(claims.get("sid") or fallback_session_id or "")
-        if not sid:
-            raise ExcelOnlineAuthError("OAuth state does not map to a valid user session.")
-
-        settings = get_settings()
-        redirect_uri = redirect_uri_override or settings.microsoft_redirect_uri
-        token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
-
+        session_id: str,
+        device_code: str,
+    ) -> Dict[str, Any]:
+        creds = self._read_oauth_credentials()
+        token_url = f"https://login.microsoftonline.com/{creds['tenant_id']}/oauth2/v2.0/token"
         async with self._client() as client:
             resp = await client.post(
                 token_url,
                 data={
-                    "client_id": settings.microsoft_client_id,
-                    "client_secret": settings.microsoft_client_secret,
-                    "code": code,
-                    "redirect_uri": redirect_uri,
-                    "grant_type": "authorization_code",
-                    "scope": GRAPH_SCOPES,
+                    "client_id": creds["client_id"],
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "device_code": device_code,
                 },
             )
             if resp.status_code >= 400:
-                raise ExcelOnlineAuthError(f"Microsoft token exchange failed ({resp.status_code}): {resp.text[:300]}")
+                try:
+                    err_json = resp.json()
+                except Exception:
+                    err_json = {}
+                err_code = str(err_json.get("error") or "")
+                if err_code in ("authorization_pending", "slow_down"):
+                    return {
+                        "status": "pending",
+                        "interval": 10 if err_code == "slow_down" else 5,
+                    }
+                classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
+                raise ExcelOnlineAuthError(f"[{classified['code']}] {classified['user_message']}")
             tok_data = resp.json()
 
-            access_token = tok_data.get("access_token") or ""
-            refresh_token = tok_data.get("refresh_token")
-            expires_in = int(tok_data.get("expires_in", 3600))
-            if not access_token:
-                raise ExcelOnlineAuthError("Microsoft token response omitted access_token.")
+        conn = await self._persist_oauth_tokens(db, session_id, tok_data, creds["client_id"])
+        await self.ensure_workbook_selected_after_auth(db, conn)
+        return {"status": "completed", "connection": conn}
 
-            headers = {"Authorization": f"Bearer {access_token}"}
-            user_name = None
-            user_email = None
-            drive_type = None
-            drive_id = None
+    async def _persist_oauth_tokens(
+        self,
+        db: AsyncSession,
+        sid: str,
+        tok_data: Dict[str, Any],
+        expected_client_id: str,
+    ) -> MicrosoftOAuthConnection:
+        access_token = tok_data.get("access_token") or ""
+        refresh_token = tok_data.get("refresh_token")
+        id_token = tok_data.get("id_token")
+        expires_in = int(tok_data.get("expires_in", 3600))
+        if not access_token:
+            raise ExcelOnlineAuthError("Microsoft token response omitted access_token.")
 
+        id_check = validate_microsoft_id_token(id_token, expected_client_id)
+        if not id_check["valid"]:
+            raise ExcelOnlineAuthError(f"[invalid_or_expired_token] {id_check.get('reason')}")
+        id_claims = id_check.get("claims") or {}
+
+        headers = {"Authorization": f"Bearer {access_token}"}
+        user_name = id_claims.get("name")
+        user_email = id_claims.get("preferred_username") or id_claims.get("email") or id_claims.get("upn")
+        drive_type = None
+        drive_id = None
+
+        async with self._client() as client:
             me_resp = await client.get(f"{GRAPH_BASE}/me", headers=headers)
             if me_resp.status_code < 400:
                 me_json = me_resp.json()
-                user_name = me_json.get("displayName")
-                user_email = me_json.get("mail") or me_json.get("userPrincipalName")
+                user_name = me_json.get("displayName") or user_name
+                user_email = me_json.get("mail") or me_json.get("userPrincipalName") or user_email
 
             drv_resp = await client.get(f"{GRAPH_BASE}/me/drive", headers=headers)
             if drv_resp.status_code < 400:
@@ -213,6 +471,78 @@ class ExcelOnlineService:
         await db.refresh(existing)
         return existing
 
+    async def ensure_workbook_selected_after_auth(
+        self,
+        db: AsyncSession,
+        conn: MicrosoftOAuthConnection,
+    ) -> None:
+        if not conn or conn.selected_item_id:
+            return
+        try:
+            wbs = await self.list_onedrive_workbooks(db, conn)
+            if wbs:
+                preferred = next((w for w in wbs if "excelflow" in (w.get("name") or "").lower()), wbs[0])
+                conn.selected_item_id = preferred.get("item_id")
+                if preferred.get("drive_id"):
+                    conn.selected_drive_id = preferred.get("drive_id")
+                conn.selected_workbook_name = preferred.get("name") or "ExcelFlow_Online_Output.xlsx"
+                conn.selected_worksheet_name = conn.selected_worksheet_name or "Extracted_Data"
+                await db.commit()
+                return
+            await self.create_workbook(db, conn, "ExcelFlow_Online_Output.xlsx", "Extracted_Data")
+        except Exception as exc:
+            logger.warning("Auto-workbook discovery after OAuth sign-in skipped: %s", exc)
+
+    async def exchange_code_for_tokens(
+        self,
+        db: AsyncSession,
+        code: str,
+        state: str,
+        fallback_session_id: Optional[str] = None,
+        redirect_uri_override: Optional[str] = None,
+    ) -> MicrosoftOAuthConnection:
+        cfg = self.get_config_status()
+        if not cfg["configured"]:
+            raise ExcelOnlineNotConfiguredError(cfg["message"])
+
+        claims = decode_signed_token(state) if state else None
+        if not claims or claims.get("purpose") != "ms_oauth":
+            raise ExcelOnlineAuthError("Invalid or expired OAuth state parameter.")
+        sid = str(claims.get("sid") or fallback_session_id or "")
+        if not sid:
+            raise ExcelOnlineAuthError("OAuth state does not map to a valid user session.")
+        code_verifier = str(claims.get("cv") or "")
+        state_redirect_uri = str(claims.get("ru") or "").strip()
+
+        creds = self._read_oauth_credentials()
+        redirect_uri = state_redirect_uri or redirect_uri_override or creds["redirect_uri"]
+        token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
+
+        form_data: Dict[str, Any] = {
+            "client_id": creds["client_id"],
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "scope": GRAPH_SCOPES,
+        }
+        if creds["client_secret"]:
+            form_data["client_secret"] = creds["client_secret"]
+        if code_verifier:
+            form_data["code_verifier"] = code_verifier
+
+        async with self._client() as client:
+            resp = await client.post(token_url, data=form_data)
+            if resp.status_code >= 400:
+                classified = classify_microsoft_oauth_or_graph_error(resp.text[:400], resp.status_code)
+                raise ExcelOnlineAuthError(
+                    f"[{classified['code']}] {classified['user_message']} ({resp.status_code}): {resp.text[:240]}"
+                )
+            tok_data = resp.json()
+
+        conn = await self._persist_oauth_tokens(db, sid, tok_data, creds["client_id"])
+        await self.ensure_workbook_selected_after_auth(db, conn)
+        return conn
+
     async def get_valid_access_token(self, db: AsyncSession, conn: MicrosoftOAuthConnection) -> str:
         if not conn or not conn.is_connected:
             raise ExcelOnlineAuthError("Microsoft Excel Online account is not connected.")
@@ -239,18 +569,21 @@ class ExcelOnlineService:
         if not cfg["configured"]:
             raise ExcelOnlineNotConfiguredError(cfg["message"])
 
-        settings = get_settings()
+        creds = self._read_oauth_credentials()
         token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
+        refresh_form: Dict[str, Any] = {
+            "client_id": creds["client_id"],
+            "refresh_token": raw_refresh,
+            "grant_type": "refresh_token",
+            "scope": GRAPH_SCOPES,
+        }
+        if creds["client_secret"]:
+            refresh_form["client_secret"] = creds["client_secret"]
+
         async with self._client() as client:
             resp = await client.post(
                 token_url,
-                data={
-                    "client_id": settings.microsoft_client_id,
-                    "client_secret": settings.microsoft_client_secret,
-                    "refresh_token": raw_refresh,
-                    "grant_type": "refresh_token",
-                    "scope": GRAPH_SCOPES,
-                },
+                data=refresh_form,
             )
             if resp.status_code >= 400:
                 conn.is_connected = False
@@ -444,7 +777,7 @@ class ExcelOnlineService:
             db, conn, "GET", f"{base}/workbook/worksheets('{esc}')/usedRange(valuesOnly=true)"
         )
         if resp.status_code >= 400:
-            return {"worksheet_name": sheet, "headers": [], "row_count": 0, "preview_rows": []}
+            return {"worksheet_name": sheet, "headers": [], "row_count": 0, "preview_rows": [], "values": []}
         values = resp.json().get("values") or []
         headers = [str(c).strip() for c in values[0] if str(c or "").strip()] if values else []
         data_rows = [r for r in values[1:] if any(str(c or "").strip() for c in r)] if len(values) > 1 else []
@@ -453,6 +786,7 @@ class ExcelOnlineService:
             "headers": headers,
             "row_count": len(data_rows),
             "preview_rows": data_rows[:8],
+            "values": values,
         }
 
     async def create_worksheet(
@@ -488,7 +822,10 @@ class ExcelOnlineService:
     ) -> Dict[str, Any]:
         """
         Opens a persistent Graph workbook session, ensures headers/columns exist,
-        appends non-duplicate rows in a single batched range PATCH, and closes session cleanly.
+        identifies or creates an Excel Table, inserts non-duplicate rows in batched
+        POST /me/drive/items/{item-id}/workbook/tables/{table-id}/rows/add calls
+        (with automatic range PATCH fallback), performs cell-by-cell read-back
+        verification, and closes the session cleanly.
         """
         item_id = conn.selected_item_id
         if not item_id:
@@ -572,25 +909,49 @@ class ExcelOnlineService:
                 db,
                 conn,
                 "GET",
-                f"{base}/workbook/worksheets('{esc_sheet}')/usedRange(valuesOnly=true)",
+                f"{base}/workbook/worksheets('{esc_sheet}')/usedRange?$select=values,formulas,rowIndex,rowCount,address",
                 extra_headers=sess_headers,
             )
             existing_values: List[List[Any]] = []
+            existing_formulas: List[List[Any]] = []
+            used_row_index = 0
             if used_resp.status_code < 400:
-                existing_values = used_resp.json().get("values") or []
+                u_json = used_resp.json() or {}
+                existing_values = u_json.get("values") or []
+                existing_formulas = u_json.get("formulas") or []
+                used_row_index = int(u_json.get("rowIndex") or 0)
+
+            header_offset = -1
+            for idx_r, row_arr in enumerate(existing_values):
+                if isinstance(row_arr, list) and any(str(c or "").strip() for c in row_arr):
+                    header_offset = idx_r
+                    break
 
             existing_headers: List[str] = []
-            if existing_values and existing_values[0]:
-                existing_headers = [str(c).strip() for c in existing_values[0] if str(c or "").strip()]
+            header_row_1based = 1
+            highest_nonempty_row_1based = 1
+            if header_offset >= 0:
+                header_row_1based = used_row_index + header_offset + 1
+                highest_nonempty_row_1based = header_row_1based
+                raw_hdr = existing_values[header_offset]
+                last_hdr_col = -1
+                for c_i in range(len(raw_hdr) - 1, -1, -1):
+                    if str(raw_hdr[c_i] or "").strip():
+                        last_hdr_col = c_i
+                        break
+                existing_headers = [
+                    str(raw_hdr[c_i] or "").strip() or f"Column_{c_i + 1}"
+                    for c_i in range(last_hdr_col + 1)
+                ]
 
             write_headers = False
             if not existing_headers:
                 final_headers = list(ordered_headers)
                 effective_mapping = {h: h for h in final_headers}
                 write_headers = True
-                next_row_1based = 1
+                next_row_1based = 2
                 existing_sigs = set()
-                pk_to_row: Dict[str, Tuple[int, str]] = {}
+                pk_to_row: Dict[str, Tuple[int, str, List[str]]] = {}
             else:
                 suggestion = ExcelAutomationEngine.suggest_column_mapping(records_to_insert, existing_headers)
                 effective_mapping = dict(suggestion.get("suggested_mapping") or {})
@@ -601,22 +962,29 @@ class ExcelOnlineService:
                         final_headers.append(h)
                         effective_mapping[h] = h
                         write_headers = True
-                next_row_1based = len(existing_values) + 1
                 existing_sigs = set()
                 pk_col_idx = ExcelAutomationEngine._find_primary_key_col(final_headers)
                 pk_to_row = {}
-                for r_offset, r in enumerate(existing_values[1:], start=2):
+                for i_off in range(header_offset + 1, len(existing_values)):
+                    r = existing_values[i_off] or []
+                    f = existing_formulas[i_off] if i_off < len(existing_formulas) else []
+                    if not any(str(c or "").strip() for c in r):
+                        continue
+                    excel_row_num = used_row_index + i_off + 1
+                    highest_nonempty_row_1based = excel_row_num
                     padded = [r[i] if i < len(r) else "" for i in range(len(final_headers))]
+                    padded_f = [str(f[i]) if i < len(f) and f[i] is not None else "" for i in range(len(final_headers))]
                     sig = _row_signature(padded)
                     existing_sigs.add(sig)
                     if pk_col_idx is not None:
                         pk_val = str(padded[pk_col_idx] or "").strip().lower()
-                        if pk_val and pk_val not in ("-", "n/a"):
-                            pk_to_row[pk_val] = (r_offset, sig)
+                        if pk_val and pk_val not in ("-", "n/a", "unread"):
+                            pk_to_row[pk_val] = (excel_row_num, sig, padded_f)
+                next_row_1based = highest_nonempty_row_1based + 1
 
             pk_col_idx = ExcelAutomationEngine._find_primary_key_col(final_headers)
             rows_matrix: List[List[Any]] = []
-            rows_to_update: List[Tuple[int, List[Any]]] = []
+            rows_to_update: List[Tuple[int, List[Any], List[Any], List[bool]]] = []
             duplicates_skipped = 0
 
             for dr in dict_rows:
@@ -634,11 +1002,16 @@ class ExcelOnlineService:
                 if duplicate_handling == "update_existing" and pk_col_idx is not None:
                     pk_val = str(row_vals[pk_col_idx] or "").strip().lower()
                     if pk_val and pk_val in pk_to_row:
-                        target_r, old_sig = pk_to_row[pk_val]
+                        target_r, old_sig, old_formulas = pk_to_row[pk_val]
                         if sig != old_sig:
-                            rows_to_update.append((target_r, row_vals))
+                            formula_mask = [bool(old_formulas[c].startswith("=")) for c in range(len(final_headers))]
+                            write_vals = [
+                                old_formulas[c] if formula_mask[c] else row_vals[c]
+                                for c in range(len(final_headers))
+                            ]
+                            rows_to_update.append((target_r, write_vals, row_vals, formula_mask))
                             existing_sigs.add(sig)
-                            pk_to_row[pk_val] = (target_r, sig)
+                            pk_to_row[pk_val] = (target_r, sig, old_formulas)
                         else:
                             duplicates_skipped += 1
                         did_update = True
@@ -649,7 +1022,7 @@ class ExcelOnlineService:
 
             end_col = _col_index_to_letter(len(final_headers))
             if write_headers:
-                hdr_range = f"A1:{end_col}1"
+                hdr_range = f"A{header_row_1based}:{end_col}{header_row_1based}"
                 hdr_resp = await self._graph_request(
                     db,
                     conn,
@@ -660,66 +1033,175 @@ class ExcelOnlineService:
                 )
                 if hdr_resp.status_code >= 400:
                     raise ExcelOnlineAPIError(f"Failed writing Excel Online headers: {hdr_resp.text[:250]}")
-                if next_row_1based <= 1:
-                    next_row_1based = 2
+                if next_row_1based <= header_row_1based:
+                    next_row_1based = header_row_1based + 1
 
-            # Apply in-place updates for existing PK rows
+            verification_queue: List[Tuple[str, List[List[Any]], Optional[List[List[bool]]]]] = []
+
+            # Apply in-place updates for existing PK rows (preserving formulas)
             rows_updated = 0
-            for target_r, r_vals in rows_to_update:
+            for target_r, write_vals, expected_vals, f_mask in rows_to_update:
                 upd_range = f"A{target_r}:{end_col}{target_r}"
                 u_resp = await self._graph_request(
                     db,
                     conn,
                     "PATCH",
                     f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{upd_range}')",
-                    json_body={"values": [r_vals]},
+                    json_body={"values": [write_vals]},
                     extra_headers=sess_headers,
                 )
                 if u_resp.status_code >= 400:
                     raise ExcelOnlineAPIError(f"Failed updating row {target_r} ({u_resp.status_code}): {u_resp.text[:200]}")
                 rows_updated += 1
+                verification_queue.append((upd_range, [expected_vals], [f_mask]))
 
             rows_added = len(rows_matrix)
             target_range = None
-            verified = True
-            verification_details = "No new rows required write."
+            first_append_row = next_row_1based
+            batch_size = 100
+            active_table_id: Optional[str] = None
+            active_table_name: Optional[str] = None
+            table_api_base = base if conn.selected_drive_id else f"{self.GRAPH_BASE}/me/drive/items/{item_id}"
 
-            if rows_matrix:
-                end_row = next_row_1based + rows_added - 1
-                target_range = f"A{next_row_1based}:{end_col}{end_row}"
-                patch_resp = await self._graph_request(
+            if rows_added > 0 and header_row_1based == 1:
+                tbl_list_resp = await self._graph_request(
                     db,
                     conn,
-                    "PATCH",
-                    f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{target_range}')",
-                    json_body={"values": rows_matrix},
+                    "GET",
+                    f"{base}/workbook/worksheets('{esc_sheet}')/tables",
                     extra_headers=sess_headers,
                 )
-                if patch_resp.status_code >= 400:
-                    raise ExcelOnlineAPIError(f"Failed writing Excel Online rows ({patch_resp.status_code}): {patch_resp.text[:250]}")
+                if tbl_list_resp.status_code < 400:
+                    existing_tables = (tbl_list_resp.json() or {}).get("value") or []
+                    if existing_tables:
+                        active_table_id = str(existing_tables[0].get("id") or existing_tables[0].get("name") or "")
+                        active_table_name = str(existing_tables[0].get("name") or active_table_id)
+                        if write_headers and len(existing_headers) > 0 and len(final_headers) > len(existing_headers):
+                            for col_idx in range(len(existing_headers), len(final_headers)):
+                                await self._graph_request(
+                                    db,
+                                    conn,
+                                    "POST",
+                                    f"{table_api_base}/workbook/tables/{active_table_id}/columns/add",
+                                    json_body={"name": final_headers[col_idx], "index": None},
+                                    extra_headers=sess_headers,
+                                )
+                    else:
+                        tbl_end_row = max(header_row_1based, highest_nonempty_row_1based)
+                        tbl_addr = f"{target_sheet}!A{header_row_1based}:{end_col}{tbl_end_row}"
+                        add_tbl_resp = await self._graph_request(
+                            db,
+                            conn,
+                            "POST",
+                            f"{base}/workbook/worksheets('{esc_sheet}')/tables/add",
+                            json_body={"address": tbl_addr, "hasHeaders": True},
+                            extra_headers=sess_headers,
+                        )
+                        if add_tbl_resp.status_code < 400:
+                            created_tbl = add_tbl_resp.json() or {}
+                            active_table_id = str(created_tbl.get("id") or created_tbl.get("name") or "")
+                            active_table_name = str(created_tbl.get("name") or active_table_id)
 
-                # Actual Readback Verification against Microsoft Graph API
+            for offset in range(0, rows_added, batch_size):
+                chunk = rows_matrix[offset : offset + batch_size]
+                s_row = next_row_1based + offset
+                e_row = s_row + len(chunk) - 1
+                chunk_range = f"A{s_row}:{end_col}{e_row}"
+                inserted_via_table = False
+
+                if active_table_id:
+                    rows_add_resp = await self._graph_request(
+                        db,
+                        conn,
+                        "POST",
+                        f"{table_api_base}/workbook/tables/{active_table_id}/rows/add",
+                        json_body={"index": None, "values": chunk},
+                        extra_headers=sess_headers,
+                    )
+                    if rows_add_resp.status_code < 400:
+                        inserted_via_table = True
+
+                if not inserted_via_table:
+                    patch_resp = await self._graph_request(
+                        db,
+                        conn,
+                        "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{chunk_range}')",
+                        json_body={"values": chunk},
+                        extra_headers=sess_headers,
+                    )
+                    if patch_resp.status_code >= 400:
+                        raise ExcelOnlineAPIError(
+                            f"Failed writing Excel Online rows {chunk_range} ({patch_resp.status_code}): {patch_resp.text[:250]}"
+                        )
+                verification_queue.append((chunk_range, chunk, None))
+
+            if rows_added > 0:
+                target_range = f"{target_sheet}!A{first_append_row}:{end_col}{first_append_row + rows_added - 1}"
+            elif verification_queue:
+                target_range = f"{target_sheet}!{verification_queue[-1][0]}"
+
+            def _norm_cell(v: Any) -> str:
+                if v is None:
+                    return ""
+                s = str(v).strip()
+                if not s:
+                    return ""
+                cand = s.replace(",", "")
+                try:
+                    if cand.replace(".", "", 1).lstrip("-").isdigit():
+                        num = float(cand)
+                        return str(int(num)) if num.is_integer() else str(num)
+                except Exception:
+                    pass
+                return s
+
+            # Actual cell-by-cell Read-Back Verification against Microsoft Graph API
+            verified = True
+            matched_cells = 0
+            checked_cells = 0
+            mismatches: List[str] = []
+
+            for rng_addr, exp_mat, mask_mat in verification_queue:
                 verify_resp = await self._graph_request(
                     db,
                     conn,
                     "GET",
-                    f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{target_range}')?$select=values",
+                    f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{rng_addr}')?$select=values",
                     extra_headers=sess_headers,
                 )
-                if verify_resp.status_code < 400:
-                    rb_vals = verify_resp.json().get("values") or []
-                    verified = len(rb_vals) == len(rows_matrix)
-                    verification_details = (
-                        f"Readback verified {len(rb_vals)}/{len(rows_matrix)} row(s) at {target_sheet}!{target_range}"
-                    )
-                else:
+                if verify_resp.status_code >= 400:
                     verified = False
-                    verification_details = f"Readback check returned HTTP {verify_resp.status_code}"
-            elif rows_updated > 0:
-                verification_details = f"Updated {rows_updated} existing PK row(s) in '{target_sheet}'."
+                    mismatches.append(f"Read-back HTTP {verify_resp.status_code} on {rng_addr}")
+                    continue
+                rb_vals = verify_resp.json().get("values") or []
+                for r_i, exp_row in enumerate(exp_mat):
+                    act_row = rb_vals[r_i] if r_i < len(rb_vals) else []
+                    for c_i, exp_cell in enumerate(exp_row):
+                        if mask_mat and mask_mat[r_i][c_i]:
+                            continue
+                        checked_cells += 1
+                        act_cell = act_row[c_i] if c_i < len(act_row) else ""
+                        if _norm_cell(act_cell) == _norm_cell(exp_cell):
+                            matched_cells += 1
+                        elif len(mismatches) < 3:
+                            mismatches.append(f"{rng_addr}[r{r_i+1},c{c_i+1}]: expected '{exp_cell}', got '{act_cell}'")
+
+            if verification_queue and (checked_cells == 0 or matched_cells != checked_cells):
+                verified = False
+
+            if not verification_queue:
+                verification_details = f"Workbook intact ({duplicates_skipped} duplicate row(s) skipped)."
+            elif verified:
+                verification_details = (
+                    f"Microsoft Graph read-back verified {matched_cells}/{checked_cells} cells at {target_range} "
+                    f"({rows_added} inserted, {rows_updated} updated, {duplicates_skipped} skipped)."
+                )
+            else:
+                verification_details = f"Read-back mismatch ({matched_cells}/{checked_cells}): {'; '.join(mismatches)}"
 
             conn.selected_worksheet_name = target_sheet
-            conn.last_synced_at = datetime.now(timezone.utc)
+            conn.last_synced_at = datetime.now(timezone.utc) if verified else conn.last_synced_at
             conn.last_error = None if verified else verification_details
             await db.commit()
 
@@ -730,9 +1212,13 @@ class ExcelOnlineService:
                 "workbook_name": conn.selected_workbook_name,
                 "worksheet_name": target_sheet,
                 "target_range": target_range,
+                "table_id": active_table_id,
+                "table_name": active_table_name,
                 "rows_added": rows_added,
                 "rows_updated": rows_updated,
                 "duplicates_skipped": duplicates_skipped,
+                "verified_cells": matched_cells,
+                "total_checked_cells": checked_cells,
                 "headers_written": final_headers,
                 "mapping_used": effective_mapping,
                 "verification_details": verification_details,

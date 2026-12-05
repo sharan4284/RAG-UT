@@ -89,7 +89,6 @@ app.mount("/outputs", StaticFiles(directory=str(output_dir)), name="outputs")
 
 upload_dir = settings.upload_path
 upload_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=str(upload_dir)), name="uploads")
 
 app.include_router(api_router)
 app.include_router(cloud_router)

@@ -63,6 +63,8 @@ from app.models.database_models import (
     UserAccount,
     AgentPairingToken,
     ExcelAgentDevice,
+    MicrosoftOAuthConnection,
+    SyncDestinationStatus,
 )
 from app.models.schemas import (
     DocumentUpload,
@@ -305,7 +307,28 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
             )
         )
     ).scalars().all()
-    rows_inserted_excel = sum((a.rows_inserted or 0) + (a.rows_updated or 0) for a in audits)
+    online_syncs = (
+        await db.execute(
+            select(SyncDestinationStatus).where(
+                SyncDestinationStatus.session_id == sid,
+                SyncDestinationStatus.destination == "online",
+                SyncDestinationStatus.status == "SYNCED",
+            )
+        )
+    ).scalars().all()
+    rows_inserted_excel = sum((a.rows_inserted or 0) + (a.rows_updated or 0) for a in audits) + sum(
+        (s.rows_synced or 0) + (s.rows_updated or 0) for s in online_syncs
+    )
+
+    online_conn = (
+        await db.execute(
+            select(MicrosoftOAuthConnection).where(
+                MicrosoftOAuthConnection.session_id == sid,
+                MicrosoftOAuthConnection.is_connected.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    online_wb_selected = bool(online_conn and online_conn.selected_item_id)
 
     recent_activity = []
     if docs:
@@ -332,7 +355,10 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
                 "sync_error": d.sync_error,
             })
 
-    wb_exists = bool(active_wb and (agent_relay.has_online_agent(sid) or Path(active_wb.file_path).exists()))
+    wb_exists = bool(
+        (active_wb and (agent_relay.has_online_agent(sid) or Path(active_wb.file_path).exists()))
+        or online_wb_selected
+    )
     open_paths = {b["file_path"].lower() for b in excel_env.get("open_workbooks", []) if b.get("file_path")}
     pending_count = (
         await db.execute(
@@ -352,6 +378,9 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
     ).scalar_one()
 
     open_wbs = excel_env.get("open_workbooks", []) or []
+    from app.services.excel_online_service import ExcelOnlineService
+    ms_cfg = ExcelOnlineService.get_config_status()
+    online_rows_synced = sum((s.rows_synced or 0) + (s.rows_updated or 0) for s in online_syncs)
     return {
         "excel_installed": excel_env["excel_installed"],
         "execution_mode": excel_env.get("execution_mode", "local_interactive_session"),
@@ -363,11 +392,40 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
         "excel_disconnected": bool(user_cfg.excel_disconnected),
         "pending_updates_count": pending_count,
         "open_conflicts_count": conflicts_count,
-        "workbook_name": active_wb.workbook_name if active_wb else None,
+        "workbook_name": (
+            active_wb.workbook_name
+            if active_wb
+            else (online_conn.selected_workbook_name if online_wb_selected else None)
+        ),
         "workbook_path": active_wb.file_path if active_wb else None,
-        "worksheet_name": active_wb.default_worksheet if active_wb else None,
+        "worksheet_name": (
+            active_wb.default_worksheet
+            if active_wb
+            else ((online_conn.selected_worksheet_name or "Extracted_Data") if online_wb_selected else None)
+        ),
         "workbook_live_open": bool(active_wb and active_wb.file_path.lower() in open_paths),
-        "last_saved_at": active_wb.last_saved_at.isoformat() if (active_wb and active_wb.last_saved_at) else None,
+        "last_saved_at": (
+            active_wb.last_saved_at.isoformat()
+            if (active_wb and active_wb.last_saved_at)
+            else (online_conn.last_synced_at.isoformat() if (online_conn and online_conn.last_synced_at) else None)
+        ),
+        "excel_online": {
+            "configured": bool(ms_cfg.get("configured")),
+            "connected": bool(online_conn and online_conn.is_connected),
+            "user_name": online_conn.microsoft_user_name if online_conn else None,
+            "user_email": online_conn.microsoft_user_email if online_conn else None,
+            "account_email": (online_conn.microsoft_user_email or online_conn.microsoft_user_name) if online_conn else None,
+            "drive_type": online_conn.drive_type if online_conn else None,
+            "workbook_selected": online_wb_selected,
+            "workbook_name": online_conn.selected_workbook_name if online_conn else None,
+            "selected_workbook_name": online_conn.selected_workbook_name if online_conn else None,
+            "worksheet_name": online_conn.selected_worksheet_name if online_conn else None,
+            "selected_worksheet_name": online_conn.selected_worksheet_name if online_conn else None,
+            "last_synced_at": online_conn.last_synced_at.isoformat() if (online_conn and online_conn.last_synced_at) else None,
+            "last_error": online_conn.last_error if online_conn else None,
+            "rows_synced": online_rows_synced,
+            "verified_syncs_count": len(online_syncs),
+        },
         "operating_mode": user_cfg.operating_mode,
         "documents_processed": sum(1 for d in docs if d.status == "completed"),
         "total_documents": len(docs),
@@ -1958,17 +2016,32 @@ async def update_excel_workbook(
             ).limit(1)
         )
     ).scalar_one_or_none()
+    online_conn = (
+        await db.execute(
+            select(MicrosoftOAuthConnection).where(
+                MicrosoftOAuthConnection.session_id == sid,
+                MicrosoftOAuthConnection.is_connected.is_(True),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
     cfg = await _get_or_create_settings(db, sid)
 
     dest_path = req.file_path or (active_wb.file_path if active_wb else cfg.default_workbook_path)
-    if not dest_path:
+    has_online_wb = bool(online_conn and online_conn.selected_item_id)
+    if not dest_path and not has_online_wb:
         raise HTTPException(status_code=400, detail="No Microsoft Excel workbook selected.")
 
     sep_mode = req.separate_worksheet_per_doc if req.separate_worksheet_per_doc is not None else cfg.separate_worksheet_per_doc
     tab = (
         ExcelAutomationEngine.make_document_worksheet_name(doc.filename, doc.id)
         if sep_mode
-        else (req.worksheet_name or (active_wb.default_worksheet if active_wb else cfg.default_worksheet_name) or "Sheet1")
+        else (
+            req.worksheet_name
+            or (active_wb.default_worksheet if active_wb else None)
+            or (online_conn.selected_worksheet_name if has_online_wb else None)
+            or cfg.default_worksheet_name
+            or "Sheet1"
+        )
     )
     dup_mode = req.duplicate_handling or cfg.duplicate_handling or "update_existing"
 
@@ -1985,6 +2058,50 @@ async def update_excel_workbook(
         filtered = [r for r in records if r.is_approved and r.validation_status != "rejected"]
     if not filtered:
         raise HTTPException(status_code=400, detail="Extracted records are flagged for review; approve them first.")
+
+    if not dest_path and has_online_wb:
+        from app.services.sync_manager import UnifiedSyncManager
+
+        doc.sync_status = "writing_to_excel"
+        doc.sync_error = None
+        await db.commit()
+        await ws_manager.broadcast_stage_event(doc.id, "live_excel_update", "running", f"Synchronizing to Microsoft Excel Online '{tab}'")
+        online_sync = await UnifiedSyncManager().sync_document(
+            db,
+            document_id=doc.id,
+            session_id=sid,
+            destinations=["online"],
+            target_worksheet=tab,
+            force=True,
+        )
+        online_dest = (online_sync.get("destinations") or {}).get("online") or {}
+        verified = bool(online_dest.get("status") == "SYNCED" and online_dest.get("verified"))
+        doc.sync_status = "synchronized" if verified else "failed"
+        doc.sync_error = None if verified else (online_dest.get("error") or "Microsoft Excel Online sync failed.")
+        doc.last_synced_at = datetime.now() if verified else None
+        await db.commit()
+        online_result = {
+            "verified": verified,
+            "status": "Synchronized" if verified else "Failed",
+            "workbook_name": online_conn.selected_workbook_name,
+            "file_path": online_conn.selected_workbook_url or online_conn.selected_workbook_name,
+            "worksheet_name": online_dest.get("target_worksheet") or tab,
+            "engine_used": "microsoft_graph_excel_online",
+            "rows_added": int(online_dest.get("rows_synced") or 0),
+            "rows_updated": int(online_dest.get("rows_updated") or 0),
+            "duplicates_skipped": int(online_dest.get("duplicates_skipped") or 0),
+            "verification_details": online_dest.get("verification_details") or online_dest.get("error") or "",
+        }
+        await ws_manager.broadcast_stage_event(
+            doc.id,
+            "save_and_verify",
+            "completed" if verified else "failed",
+            online_result["verification_details"] or ("Verified" if verified else "Failed"),
+            online_result,
+        )
+        if not verified:
+            raise HTTPException(status_code=502, detail=doc.sync_error)
+        return online_result
 
     payload = _build_excel_payload(filtered, doc.filename)
     struct_only = [p for p in payload if "structured_row" in p]

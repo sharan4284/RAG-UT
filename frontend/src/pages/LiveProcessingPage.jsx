@@ -8,6 +8,17 @@ import {
   processDocument, getDetailedHealth, getWebSocketProcessingUrl, getWebSocketGlobalUrl, formatApiError
 } from '../services/api';
 
+const CANONICAL_STAGES = [
+  { label: 'UPLOADED', substages: ['uploaded'] },
+  { label: 'VALIDATING', substages: ['validating'] },
+  { label: 'PROCESSING', substages: ['reading', 'ocr', 'vision_analysis', 'chunking', 'embeddings', 'vector_storage', 'retrieval', 'recovered_after_restart', 'retrying'] },
+  { label: 'EXTRACTING', substages: ['table_extraction', 'structured_extraction'] },
+  { label: 'VALIDATING DATA', substages: ['validation'] },
+  { label: 'SYNCING TO EXCEL', substages: ['excel_mapping', 'excel_writing', 'workbook_saving'] },
+  { label: 'VERIFYING EXCEL', substages: ['cell_verification'] },
+  { label: 'COMPLETED', substages: ['completed'] },
+];
+
 const PIPELINE_STAGES = [
   'uploaded', 'validating', 'reading', 'ocr', 'table_extraction', 'vision_analysis',
   'chunking', 'embeddings', 'vector_storage', 'retrieval', 'structured_extraction',
@@ -102,9 +113,11 @@ export default function LiveProcessingPage() {
             job_id: msg.job_id || prev?.job_id,
             overall_status: msg.stage === 'completed' ? 'completed' : (msg.status === 'failed' ? 'failed' : 'processing'),
             current_stage: msg.stage,
+            canonical_stage: msg.canonical_stage || msg.data?.canonical_stage || prev?.canonical_stage,
             progress_percent: msg.data?.progress_percent ?? prev?.progress_percent ?? 0,
             stages: [...(prev?.stages || []), {
               stage: msg.stage,
+              canonical_stage: msg.canonical_stage,
               status: msg.status,
               message: msg.message,
               job_id: msg.job_id,
@@ -201,7 +214,7 @@ export default function LiveProcessingPage() {
         </div>
       )}
 
-      {/* Selected Document Progress & 17-Stage Matrix */}
+      {/* Selected Document Progress & Canonical 8-Stage + 17-Substage Matrix */}
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
           <div>
@@ -209,7 +222,7 @@ export default function LiveProcessingPage() {
               {docDetail ? `Document #${docDetail.id} — ${docDetail.filename}` : 'No document selected'}
             </div>
             <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-              Stage: <strong>{statusData?.current_stage || '—'}</strong> · Sync Status: <strong>{statusData?.sync_status || '—'}</strong>
+              Stage: <strong>{statusData?.canonical_stage || (statusData?.current_stage || '—').toUpperCase()}</strong> ({statusData?.current_stage || '—'}) · Sync Status: <strong>{statusData?.sync_status || '—'}</strong>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -236,6 +249,71 @@ export default function LiveProcessingPage() {
           </div>
         </div>
 
+        {/* Canonical 8-Stage Real-Time Pipeline Stepper */}
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+            Real-Time Pipeline Stages
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
+            {CANONICAL_STAGES.map((cs, idx) => {
+              const matchedEvents = cs.substages.map((sub) => stageMap.get(sub)).filter(Boolean);
+              const anyFailed = matchedEvents.some((e) => e.status === 'failed');
+              const anyRunning = matchedEvents.some((e) => e.status === 'running') || statusData?.canonical_stage === cs.label && statusData?.overall_status === 'processing';
+              const allDone = matchedEvents.length > 0 && matchedEvents.every((e) => e.status === 'completed' || e.status === 'needs_review');
+              const anyReview = matchedEvents.some((e) => e.status === 'needs_review');
+              const latestMsg = matchedEvents[matchedEvents.length - 1]?.message || 'Pending';
+              return (
+                <div
+                  key={cs.label}
+                  data-testid={`canonical-stage-${cs.label.replace(/\s+/g, '-')}`}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: anyFailed
+                      ? '1px solid var(--danger-border)'
+                      : allDone
+                        ? '1px solid var(--success-border)'
+                        : anyRunning
+                          ? '1px solid var(--primary-border)'
+                          : anyReview
+                            ? '1px solid var(--warning-border)'
+                            : '1px solid var(--glass-border)',
+                    background: anyFailed
+                      ? 'var(--danger-bg)'
+                      : allDone
+                        ? 'var(--success-bg)'
+                        : anyRunning
+                          ? 'var(--primary-tint)'
+                          : anyReview
+                            ? 'var(--warning-bg)'
+                            : 'var(--bg-subtle)',
+                    fontSize: '0.77rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 700 }}>
+                    <span>{idx + 1}. {cs.label}</span>
+                    {anyFailed ? (
+                      <XCircle size={13} color="var(--danger)" />
+                    ) : allDone ? (
+                      <CheckCircle2 size={13} color="var(--success)" />
+                    ) : anyReview ? (
+                      <AlertCircle size={13} color="var(--warning)" />
+                    ) : (
+                      <Clock size={13} color="var(--text-muted)" />
+                    )}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                    {latestMsg}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+          Detailed Sub-Stage Telemetry (17 Checkpoints)
+        </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
           {PIPELINE_STAGES.map((st, idx) => {
             const info = stageMap.get(st);

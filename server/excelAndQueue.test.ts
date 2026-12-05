@@ -173,12 +173,15 @@ test('Microsoft Graph API client refreshes expired tokens, retries 429, maps col
     if (url.endsWith('/closeSession')) {
       return new Response('', { status: 204 });
     }
-    if (url.includes('/usedRange(valuesOnly=true)')) {
+    if (url.endsWith('/workbook/worksheets') && method === 'GET') {
+      return new Response(JSON.stringify({ value: [{ id: 'ws-1', name: 'Signals' }] }), { status: 200 });
+    }
+    if (url.includes('/usedRange')) {
       if (!rateLimitedOnce) {
         rateLimitedOnce = true;
         return new Response('Rate limited', { status: 429, headers: { 'retry-after': '0' } });
       }
-      return new Response(JSON.stringify({ values: sheetGrid }), { status: 200 });
+      return new Response(JSON.stringify({ rowIndex: 0, values: sheetGrid, formulas: sheetGrid }), { status: 200 });
     }
     if (url.includes('/range(address=') && method === 'PATCH') {
       patchCalls += 1;
@@ -222,7 +225,7 @@ test('Microsoft Graph API client refreshes expired tokens, retries 429, maps col
   assert.equal(res.rows_updated, 1, 'Existing SIG-101 row must be updated in place');
   assert.equal(res.rows_synced, 1, 'New SIG-102 row must be appended');
   assert.ok(patchCalls >= 2);
-  assert.equal(readbackCalls, 1, 'Must perform actual Graph readback verification');
+  assert.equal(readbackCalls, 2, 'Must verify BOTH the updated row and the appended row via Graph read-back');
   assert.deepEqual(sheetGrid[1], ['SIG-101', 'RED', 'VERIFIED']);
   assert.deepEqual(sheetGrid[2], ['SIG-102', 'GREEN', 'REVIEW_REQUIRED']);
 

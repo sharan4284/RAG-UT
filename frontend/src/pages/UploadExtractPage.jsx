@@ -8,7 +8,7 @@ import {
   uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
   openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
   getProcessingStatus, getWebSocketProcessingUrl, downloadActiveExcel,
-  downloadDocumentExcel, downloadDocumentCsv, formatApiError
+  downloadDocumentExcel, downloadDocumentCsv, triggerUnifiedSync, formatApiError
 } from '../services/api';
 import { syncRecordsToSavedHandleIfAuthorized } from '../services/browserExcelHandle';
 
@@ -39,7 +39,6 @@ export default function UploadExtractPage() {
       if (
         !d.workbook_connected &&
         !d.excel_disconnected &&
-        (d.detected_open_workbook || d.excel_installed || d.agent_online) &&
         !autoTriedRef.current
       ) {
         autoTriedRef.current = true;
@@ -76,6 +75,24 @@ export default function UploadExtractPage() {
       setSyncingDocId(docId);
       setError(null);
       setSuccessNote(null);
+
+      if (dash?.excel_online?.connected && dash?.excel_online?.workbook_selected) {
+        const unified = await triggerUnifiedSync({
+          document_id: Number(docId),
+          destinations: dash?.workbook_path ? ['online', 'desktop'] : ['online'],
+          force: true,
+        });
+        const onlineRes = unified?.destinations?.online;
+        if (onlineRes?.status === 'FAILED') {
+          throw new Error(onlineRes.error || 'Microsoft Excel Online synchronization failed.');
+        }
+        setSuccessNote(
+          `Synced Doc #${docId} -> Microsoft Excel Online "${dash.excel_online.selected_workbook_name}" (${onlineRes?.rows_synced ?? 0} added, ${onlineRes?.rows_updated ?? 0} updated, ${onlineRes?.verification_details || 'Microsoft Graph read-back verified'}).`
+        );
+        await loadWorkspace();
+        return;
+      }
+
       if (!dash?.workbook_connected) {
         try {
           await autoConnectExcel(false);
@@ -499,7 +516,7 @@ export default function UploadExtractPage() {
           <div style={{ marginBottom: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: 4 }}>
               <span>
-                Stage: {(liveStatus.current_stage || 'starting').replace(/_/g, ' ')}
+                Stage: <strong>{liveStatus.canonical_stage || (liveStatus.current_stage || 'UPLOADED').toUpperCase()}</strong> ({(liveStatus.current_stage || 'starting').replace(/_/g, ' ')})
                 {liveStatus.processing_time_ms ? ` · ${liveStatus.processing_time_ms}ms` : ''}
               </span>
               <strong>{liveStatus.progress_percent ?? 0}%</strong>
@@ -512,6 +529,9 @@ export default function UploadExtractPage() {
               <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', padding: '6px 10px', background: 'var(--bg-canvas)', borderRadius: 6, gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   {s.status === 'completed' ? <CheckCircle2 size={14} color="var(--success)" /> : s.status === 'failed' ? <AlertCircle size={14} color="var(--danger)" /> : <Clock size={14} color="var(--primary)" />}
+                  {s.canonical_stage && (
+                    <span className="badge badge-info" style={{ fontSize: '0.68rem', fontWeight: 700 }}>{s.canonical_stage}</span>
+                  )}
                   <span className="badge badge-neutral" style={{ fontFamily: 'monospace', fontSize: '0.7rem' }}>{s.stage}</span>
                   <span>{s.message}</span>
                 </div>

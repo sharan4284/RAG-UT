@@ -426,6 +426,7 @@ class UnifiedSyncManager:
             )
             verified = bool(res.get("verified"))
             added = int(res.get("rows_added", 0))
+            updated = int(res.get("rows_updated", 0))
             skipped = int(res.get("duplicates_skipped", 0))
             final_status = "SYNCED" if verified else "FAILED"
             now = datetime.now(timezone.utc) if verified else None
@@ -440,9 +441,9 @@ class UnifiedSyncManager:
                 target_worksheet=tab_name,
                 payload_hash=payload_hash if verified else None,
                 rows_synced=added,
-                rows_updated=0,
+                rows_updated=updated,
                 duplicates_skipped=skipped,
-                last_error=None if verified else "Excel Online sync did not confirm commit.",
+                last_error=None if verified else (res.get("verification_details") or "Excel Online sync did not confirm commit."),
                 last_synced_at=now,
             )
             db.add(ExcelSyncAudit(
@@ -454,7 +455,7 @@ class UnifiedSyncManager:
                 engine_used="microsoft_graph_excel_online",
                 operating_mode="auto",
                 rows_inserted=added,
-                rows_updated=0,
+                rows_updated=updated,
                 duplicates_skipped=skipped,
                 verified=verified,
                 status="Synchronized" if verified else "Failed",
@@ -466,10 +467,12 @@ class UnifiedSyncManager:
                 "verified": verified,
                 "engine_used": "microsoft_graph_excel_online",
                 "rows_synced": added,
+                "rows_updated": updated,
                 "duplicates_skipped": skipped,
                 "target_workbook": conn.selected_workbook_name,
                 "target_worksheet": tab_name,
                 "target_range": res.get("target_range"),
+                "verification_details": res.get("verification_details"),
             }
         except Exception as exc:
             logger.warning(f"Excel Online sync failed for doc #{doc.id}: {exc}")

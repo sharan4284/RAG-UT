@@ -115,7 +115,7 @@ export default function App() {
     (['localhost', '127.0.0.1'].includes(window.location.hostname) || /\.run\.app$/i.test(window.location.hostname));
 
   const activeNav = NAV_ITEMS.find((n) => n.path === location.pathname) || NAV_ITEMS[0];
-  const wbConnected = health?.connected_workbook?.connected;
+  const onlineExcel = health?.excel_online;
   const excelAgent = health?.excel_agent;
 
   return (
@@ -169,13 +169,17 @@ export default function App() {
             </strong>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>Excel Engine</span>
+            <span>Excel Online</span>
             <strong style={{ color: 'var(--text-secondary)' }}>
               {offline
                 ? 'Offline'
-                : excelAgent?.agent_online
-                  ? `Agent (${excelAgent.device_name})`
-                  : (excelAgent?.excel_installed ? 'Desktop COM' : 'File Mode')}
+                : onlineExcel?.connected && onlineExcel?.workbook_selected
+                  ? 'Graph Live'
+                  : onlineExcel?.connected
+                    ? 'Select Book'
+                    : onlineExcel?.configured
+                      ? 'Graph Ready'
+                      : 'Setup Needed'}
             </strong>
           </div>
         </div>
@@ -193,13 +197,17 @@ export default function App() {
           <div className="topbar-right" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {offline ? (
               <span className="badge badge-danger">Backend Offline</span>
-            ) : wbConnected ? (
+            ) : onlineExcel?.connected && onlineExcel?.workbook_selected ? (
               <Link to="/excel" className="badge badge-success" style={{ textDecoration: 'none' }}>
-                Excel Connected · {health.connected_workbook.workbook_name}
+                Excel Online · {onlineExcel.workbook_name}
+              </Link>
+            ) : onlineExcel?.connected ? (
+              <Link to="/excel" className="badge badge-warning" style={{ textDecoration: 'none' }}>
+                Microsoft Connected · Select Workbook
               </Link>
             ) : (
               <Link to="/excel" className="badge badge-neutral" style={{ textDecoration: 'none' }}>
-                No Excel Workbook Selected
+                Excel Online: Not Connected
               </Link>
             )}
 

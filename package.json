@@ -11,6 +11,7 @@
     "test": "tsx --test server/*.test.ts"
   },
   "dependencies": {
+    "@azure/msal-node": "^7.2.4",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/multer": "^2.3.0",

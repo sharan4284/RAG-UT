@@ -1016,7 +1016,7 @@ class DocumentProcessor:
             # Record unified per-destination sync telemetry (Phase 9)
             try:
                 from app.services.sync_manager import UnifiedSyncManager, compute_payload_hash
-                from app.models.database_models import SyncDestinationStatus
+                from app.models.database_models import MicrosoftOAuthConnection, SyncDestinationStatus
 
                 desktop_state = "PENDING"
                 if document.sync_status == "synchronized":
@@ -1046,14 +1046,73 @@ class DocumentProcessor:
                     last_synced_at=document.last_synced_at,
                 )
 
-                if eff_mode == "auto" and user_cfg and getattr(user_cfg, "auto_sync_online", False):
-                    await UnifiedSyncManager().sync_document(
+                online_conn = (
+                    await db_session.execute(
+                        select(MicrosoftOAuthConnection)
+                        .where(
+                            MicrosoftOAuthConnection.session_id == sid_scope,
+                            MicrosoftOAuthConnection.is_connected.is_(True),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+
+                should_sync_online = bool(
+                    eff_mode == "auto"
+                    and online_conn
+                    and online_conn.selected_item_id
+                    and (not user_cfg or getattr(user_cfg, "auto_sync_online", True) is not False)
+                )
+
+                if should_sync_online:
+                    await self._step(
+                        db_session,
+                        job,
+                        document_id,
+                        "excel_writing",
+                        "running",
+                        97,
+                        f"Synchronizing extracted records to Microsoft Excel Online '{online_conn.selected_workbook_name}'...",
+                    )
+                    online_sync_res = await UnifiedSyncManager().sync_document(
                         db_session,
                         document_id=document_id,
                         session_id=sid_scope,
                         destinations=["online"],
-                        target_worksheet=worksheet_name,
+                        target_worksheet=worksheet_name or online_conn.selected_worksheet_name,
+                        force=True,
                     )
+                    online_dest = (online_sync_res.get("destinations") or {}).get("online") or {}
+                    if online_dest.get("status") == "SYNCED" and online_dest.get("verified"):
+                        document.sync_status = "synchronized"
+                        document.sync_error = None
+                        document.last_synced_at = datetime.now()
+                        job.sync_status = "synchronized"
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "completed",
+                            99,
+                            online_dest.get("verification_details")
+                            or f"Microsoft Excel Online read-back verified ({online_dest.get('rows_synced', 0)} inserted, {online_dest.get('rows_updated', 0)} updated).",
+                            online_dest,
+                        )
+                    elif online_dest.get("status") == "FAILED":
+                        document.sync_status = "failed"
+                        document.sync_error = online_dest.get("error") or "Microsoft Excel Online synchronization failed."
+                        job.sync_status = "failed"
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "failed",
+                            99,
+                            f"Microsoft Excel Online sync failed: {document.sync_error}",
+                            online_dest,
+                        )
             except Exception as sync_mgr_err:
                 logger.warning(f"UnifiedSyncManager hook note for doc #{document_id}: {sync_mgr_err}")
 

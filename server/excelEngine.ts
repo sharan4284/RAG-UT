@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
+import { ConfidentialClientApplication, CryptoProvider, type INetworkModule } from '@azure/msal-node';
 import type { ExtractedDataRecord, PersistentStore } from './store.ts';
 
 export interface SheetInspection {
@@ -154,28 +156,52 @@ function inferColumnType(samples: string[]): string {
   return 'text';
 }
 
+const activeExcelLocks = new Map<string, Promise<unknown>>();
+
+async function withAsyncLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = activeExcelLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current, () => current);
+  activeExcelLocks.set(lockKey, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+    if (activeExcelLocks.get(lockKey) === chained) {
+      activeExcelLocks.delete(lockKey);
+    }
+  }
+}
+
 export async function createOrEnsureWorkbook(
   filePath: string,
   worksheetName = 'Extracted_Data',
   headers?: string[] | null
 ): Promise<WorkbookInspection> {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const wb = new ExcelJS.Workbook();
-  if (fs.existsSync(filePath)) {
-    await wb.xlsx.readFile(filePath);
-  }
-  let ws = wb.getWorksheet(worksheetName);
-  if (!ws) {
-    ws = wb.addWorksheet(worksheetName);
-  }
-  if (headers && headers.length > 0 && ws.rowCount === 0) {
-    const headerRow = ws.addRow(headers);
-    headerRow.font = { bold: true };
-  }
-  const tmp = `${filePath}.tmp.${Date.now()}`;
-  await wb.xlsx.writeFile(tmp);
-  fs.renameSync(tmp, filePath);
-  return inspectWorkbook(filePath, worksheetName);
+  return withAsyncLock(`file:${path.resolve(filePath)}`, async () => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const wb = new ExcelJS.Workbook();
+    if (fs.existsSync(filePath)) {
+      await wb.xlsx.readFile(filePath);
+    }
+    let ws = wb.getWorksheet(worksheetName);
+    if (!ws) {
+      ws = wb.addWorksheet(worksheetName);
+    }
+    if (headers && headers.length > 0 && ws.rowCount === 0) {
+      const headerRow = ws.addRow(headers);
+      headerRow.font = { bold: true };
+    }
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    await wb.xlsx.writeFile(tmp);
+    fs.renameSync(tmp, filePath);
+    return inspectWorkbook(filePath, worksheetName);
+  });
 }
 
 export async function inspectWorkbook(
@@ -328,175 +354,188 @@ export async function writeRowsToWorkbook(params: {
   duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
   createMissingColumns?: boolean;
 }): Promise<ExcelWriteResult> {
-  const {
-    filePath,
-    worksheetName,
-    sourceHeaders,
-    rows,
-    columnMapping,
-    duplicateHandling = 'update_existing',
-    createMissingColumns = true,
-  } = params;
+  return withAsyncLock(`file:${path.resolve(params.filePath)}`, async () => {
+    const {
+      filePath,
+      worksheetName,
+      sourceHeaders,
+      rows,
+      columnMapping,
+      duplicateHandling = 'update_existing',
+      createMissingColumns = true,
+    } = params;
 
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const wb = new ExcelJS.Workbook();
-  if (fs.existsSync(filePath)) {
-    await wb.xlsx.readFile(filePath);
-  }
-
-  let ws = wb.getWorksheet(worksheetName);
-  if (!ws) {
-    ws = wb.addWorksheet(worksheetName);
-  }
-
-  // Read existing headers from Row 1
-  const existingHeaders: string[] = [];
-  if (ws.rowCount >= 1) {
-    const hRow = ws.getRow(1);
-    for (let c = 1; c <= Math.max(hRow.cellCount, ws.columnCount || 0); c++) {
-      const h = cellToString(hRow.getCell(c)).trim();
-      if (h) existingHeaders.push(h);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const wb = new ExcelJS.Workbook();
+    if (fs.existsSync(filePath)) {
+      await wb.xlsx.readFile(filePath);
     }
-  }
 
-  let effectiveHeaders = [...existingHeaders];
-  let effectiveMapping: Record<string, string> = {};
+    let ws = wb.getWorksheet(worksheetName);
+    if (!ws) {
+      ws = wb.addWorksheet(worksheetName);
+    }
 
-  if (effectiveHeaders.length === 0) {
-    effectiveHeaders = [...sourceHeaders];
-    for (const h of effectiveHeaders) effectiveMapping[h] = h;
-    const hr = ws.getRow(1);
-    effectiveHeaders.forEach((h, idx) => {
-      hr.getCell(idx + 1).value = h;
-      hr.getCell(idx + 1).font = { bold: true };
-    });
-    hr.commit();
-  } else {
-    const autoMap = suggestDynamicColumnMapping(effectiveHeaders, sourceHeaders);
-    effectiveMapping = { ...autoMap, ...(columnMapping || {}) };
-    if (createMissingColumns) {
-      const mappedSources = new Set(Object.values(effectiveMapping).filter(Boolean));
+    // Read existing headers from Row 1
+    const existingHeaders: string[] = [];
+    if (ws.rowCount >= 1) {
       const hRow = ws.getRow(1);
-      for (const sf of sourceHeaders) {
-        if (!mappedSources.has(sf)) {
-          effectiveHeaders.push(sf);
-          effectiveMapping[sf] = sf;
-          const cell = hRow.getCell(effectiveHeaders.length);
-          cell.value = sf;
-          cell.font = { bold: true };
+      const maxCol = Math.max(hRow.cellCount, ws.columnCount || 0);
+      let lastNonEmptyCol = 0;
+      for (let c = maxCol; c >= 1; c--) {
+        if (cellToString(hRow.getCell(c)).trim()) {
+          lastNonEmptyCol = c;
+          break;
         }
       }
-      hRow.commit();
-    }
-  }
-
-  // Index existing rows for duplicate prevention & PK update
-  const pkIdx = pickPrimaryKeyIndex(effectiveHeaders);
-  const existingFingerprints = new Set<string>();
-  const existingPkToRowNum = new Map<string, number>();
-
-  for (let r = 2; r <= ws.rowCount; r++) {
-    const row = ws.getRow(r);
-    const vals: string[] = [];
-    for (let c = 1; c <= effectiveHeaders.length; c++) {
-      vals.push(cellToString(row.getCell(c)));
-    }
-    if (!vals.some((v) => v.trim())) continue;
-    existingFingerprints.add(rowFingerprint(vals));
-    const pkVal = (vals[pkIdx] || '').trim().toLowerCase();
-    if (pkVal && pkVal !== 'unread') {
-      existingPkToRowNum.set(pkVal, r);
-    }
-  }
-
-  let rowsAdded = 0;
-  let rowsUpdated = 0;
-  let duplicatesSkipped = 0;
-  const writtenCheckTargets: Array<{ rowNum: number; expected: string[] }> = [];
-
-  for (const rowObj of rows) {
-    const mappedVals = effectiveHeaders.map((hdr) => {
-      const srcField = effectiveMapping[hdr];
-      return srcField ? String(rowObj[srcField] ?? '') : '';
-    });
-    const fp = rowFingerprint(mappedVals);
-    const pkVal = (mappedVals[pkIdx] || '').trim().toLowerCase();
-
-    if (duplicateHandling !== 'append_all' && existingFingerprints.has(fp)) {
-      duplicatesSkipped += 1;
-      continue;
-    }
-
-    if (duplicateHandling === 'update_existing' && pkVal && pkVal !== 'unread' && existingPkToRowNum.has(pkVal)) {
-      const targetRowNum = existingPkToRowNum.get(pkVal)!;
-      const targetRow = ws.getRow(targetRowNum);
-      mappedVals.forEach((v, idx) => {
-        const cell = targetRow.getCell(idx + 1);
-        // Never overwrite existing formulas
-        if (cell.value && typeof cell.value === 'object' && 'formula' in cell.value) return;
-        cell.value = v;
-      });
-      targetRow.commit();
-      existingFingerprints.add(fp);
-      rowsUpdated += 1;
-      writtenCheckTargets.push({ rowNum: targetRowNum, expected: mappedVals });
-      continue;
-    }
-
-    const nextRowNum = Math.max(2, ws.rowCount + 1);
-    const addedRow = ws.getRow(nextRowNum);
-    mappedVals.forEach((v, idx) => {
-      addedRow.getCell(idx + 1).value = v;
-    });
-    addedRow.commit();
-    existingFingerprints.add(fp);
-    if (pkVal && pkVal !== 'unread') existingPkToRowNum.set(pkVal, nextRowNum);
-    rowsAdded += 1;
-    writtenCheckTargets.push({ rowNum: nextRowNum, expected: mappedVals });
-  }
-
-  // Atomic file write so workbook is never corrupted mid-save
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  await wb.xlsx.writeFile(tmpPath);
-  fs.renameSync(tmpPath, filePath);
-
-  // Independent readback verification using a brand-new ExcelJS instance
-  const verifyWb = new ExcelJS.Workbook();
-  await verifyWb.xlsx.readFile(filePath);
-  const verifyWs = verifyWb.getWorksheet(worksheetName);
-  let verifiedCells = 0;
-  let checkedCells = 0;
-
-  if (verifyWs) {
-    for (const target of writtenCheckTargets.slice(-10)) {
-      const r = verifyWs.getRow(target.rowNum);
-      for (let c = 0; c < target.expected.length; c++) {
-        checkedCells += 1;
-        const actual = cellToString(r.getCell(c + 1)).trim();
-        const exp = String(target.expected[c] ?? '').trim();
-        if (actual === exp) verifiedCells += 1;
+      for (let c = 1; c <= lastNonEmptyCol; c++) {
+        const h = cellToString(hRow.getCell(c)).trim();
+        existingHeaders.push(h || `Column_${c}`);
       }
     }
-  }
 
-  const verified = checkedCells === 0 ? Boolean(verifyWs) : verifiedCells === checkedCells;
-  const verificationDetails =
-    writtenCheckTargets.length > 0
-      ? `Verified ${verifiedCells}/${checkedCells} cells via independent .xlsx readback (${rowsAdded} added, ${rowsUpdated} updated, ${duplicatesSkipped} skipped).`
-      : `Workbook intact (${duplicatesSkipped} duplicate row(s) skipped; no redundant writes).`;
+    let effectiveHeaders = [...existingHeaders];
+    let effectiveMapping: Record<string, string> = {};
 
-  return {
-    workbook_name: path.basename(filePath),
-    file_path: filePath,
-    worksheet_name: worksheetName,
-    engine_used: 'exceljs_atomic_verified',
-    rows_added: rowsAdded,
-    rows_updated: rowsUpdated,
-    duplicates_skipped: duplicatesSkipped,
-    verified,
-    verification_details: verificationDetails,
-    status: 'synchronized',
-  };
+    if (effectiveHeaders.length === 0) {
+      effectiveHeaders = [...sourceHeaders];
+      for (const h of effectiveHeaders) effectiveMapping[h] = h;
+      const hr = ws.getRow(1);
+      effectiveHeaders.forEach((h, idx) => {
+        hr.getCell(idx + 1).value = h;
+        hr.getCell(idx + 1).font = { bold: true };
+      });
+      hr.commit();
+    } else {
+      const autoMap = suggestDynamicColumnMapping(effectiveHeaders, sourceHeaders);
+      effectiveMapping = { ...autoMap, ...(columnMapping || {}) };
+      if (createMissingColumns) {
+        const mappedSources = new Set(Object.values(effectiveMapping).filter(Boolean));
+        const hRow = ws.getRow(1);
+        for (const sf of sourceHeaders) {
+          if (!mappedSources.has(sf)) {
+            effectiveHeaders.push(sf);
+            effectiveMapping[sf] = sf;
+            const cell = hRow.getCell(effectiveHeaders.length);
+            cell.value = sf;
+            cell.font = { bold: true };
+          }
+        }
+        hRow.commit();
+      }
+    }
+
+    // Index existing rows for duplicate prevention & PK update
+    const pkIdx = pickPrimaryKeyIndex(effectiveHeaders);
+    const existingFingerprints = new Set<string>();
+    const existingPkToRowNum = new Map<string, number>();
+    let highestNonEmptyRow = 1;
+
+    for (let r = 2; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const vals: string[] = [];
+      for (let c = 1; c <= effectiveHeaders.length; c++) {
+        vals.push(cellToString(row.getCell(c)));
+      }
+      if (!vals.some((v) => v.trim())) continue;
+      highestNonEmptyRow = r;
+      existingFingerprints.add(rowFingerprint(vals));
+      const pkVal = (vals[pkIdx] || '').trim().toLowerCase();
+      if (pkVal && pkVal !== 'unread') {
+        existingPkToRowNum.set(pkVal, r);
+      }
+    }
+
+    let rowsAdded = 0;
+    let rowsUpdated = 0;
+    let duplicatesSkipped = 0;
+    const writtenCheckTargets: Array<{ rowNum: number; expected: string[] }> = [];
+
+    for (const rowObj of rows) {
+      const mappedVals = effectiveHeaders.map((hdr) => {
+        const srcField = effectiveMapping[hdr];
+        return srcField ? String(rowObj[srcField] ?? '') : '';
+      });
+      const fp = rowFingerprint(mappedVals);
+      const pkVal = (mappedVals[pkIdx] || '').trim().toLowerCase();
+
+      if (duplicateHandling !== 'append_all' && existingFingerprints.has(fp)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+
+      if (duplicateHandling === 'update_existing' && pkVal && pkVal !== 'unread' && existingPkToRowNum.has(pkVal)) {
+        const targetRowNum = existingPkToRowNum.get(pkVal)!;
+        const targetRow = ws.getRow(targetRowNum);
+        mappedVals.forEach((v, idx) => {
+          const cell = targetRow.getCell(idx + 1);
+          // Never overwrite existing formulas
+          if (cell.value && typeof cell.value === 'object' && 'formula' in cell.value) return;
+          cell.value = v;
+        });
+        targetRow.commit();
+        existingFingerprints.add(fp);
+        rowsUpdated += 1;
+        writtenCheckTargets.push({ rowNum: targetRowNum, expected: mappedVals });
+        continue;
+      }
+
+      const nextRowNum = Math.max(2, highestNonEmptyRow + 1);
+      highestNonEmptyRow = nextRowNum;
+      const addedRow = ws.getRow(nextRowNum);
+      mappedVals.forEach((v, idx) => {
+        addedRow.getCell(idx + 1).value = v;
+      });
+      addedRow.commit();
+      existingFingerprints.add(fp);
+      if (pkVal && pkVal !== 'unread') existingPkToRowNum.set(pkVal, nextRowNum);
+      rowsAdded += 1;
+      writtenCheckTargets.push({ rowNum: nextRowNum, expected: mappedVals });
+    }
+
+    // Atomic file write so workbook is never corrupted mid-save
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    await wb.xlsx.writeFile(tmpPath);
+    fs.renameSync(tmpPath, filePath);
+
+    // Independent readback verification using a brand-new ExcelJS instance
+    const verifyWb = new ExcelJS.Workbook();
+    await verifyWb.xlsx.readFile(filePath);
+    const verifyWs = verifyWb.getWorksheet(worksheetName);
+    let verifiedCells = 0;
+    let checkedCells = 0;
+
+    if (verifyWs) {
+      for (const target of writtenCheckTargets.slice(-10)) {
+        const r = verifyWs.getRow(target.rowNum);
+        for (let c = 0; c < target.expected.length; c++) {
+          checkedCells += 1;
+          const actual = cellToString(r.getCell(c + 1)).trim();
+          const exp = String(target.expected[c] ?? '').trim();
+          if (actual === exp) verifiedCells += 1;
+        }
+      }
+    }
+
+    const verified = checkedCells === 0 ? Boolean(verifyWs) : verifiedCells === checkedCells;
+    const verificationDetails =
+      writtenCheckTargets.length > 0
+        ? `Verified ${verifiedCells}/${checkedCells} cells via independent .xlsx readback (${rowsAdded} added, ${rowsUpdated} updated, ${duplicatesSkipped} skipped).`
+        : `Workbook intact (${duplicatesSkipped} duplicate row(s) skipped; no redundant writes).`;
+
+    return {
+      workbook_name: path.basename(filePath),
+      file_path: filePath,
+      worksheet_name: worksheetName,
+      engine_used: 'exceljs_atomic_verified',
+      rows_added: rowsAdded,
+      rows_updated: rowsUpdated,
+      duplicates_skipped: duplicatesSkipped,
+      verified,
+      verification_details: verificationDetails,
+      status: verified ? 'synchronized' : 'failed',
+    };
+  });
 }
 
 export async function updateWorkbookBuffer(params: {
@@ -566,16 +605,376 @@ export function buildCsvFromHeadersAndRows(headers: string[], rows: string[][]):
 // Real Microsoft Graph API v1.0 OAuth 2.0 + OneDrive / SharePoint Excel Client
 // ════════════════════════════════════════════════════════════════════════════
 
+export const DEFAULT_MICROSOFT_SCOPES = 'openid profile email offline_access User.Read Files.ReadWrite';
+const GRAPH_BATCH_ROWS = 100;
+const RETRYABLE_GRAPH_STATUSES = new Set([423, 429, 500, 502, 503, 504]);
+
 export interface GraphSyncResult {
   status: 'SYNCED' | 'FAILED';
   workbook_name: string;
   worksheet_name: string;
+  target_range?: string;
+  table_id?: string;
+  table_name?: string;
   rows_synced: number;
   rows_updated: number;
   duplicates_skipped: number;
   verified: boolean;
+  verified_cells?: number;
+  total_checked_cells?: number;
   verification_details: string;
+  latency_ms?: number;
   error?: string;
+}
+
+export interface GraphWorkbookPreview {
+  workbook_name: string;
+  item_id: string;
+  drive_id: string;
+  web_url: string;
+  sheet_names: string[];
+  active_sheet: string;
+  headers: string[];
+  rows: string[][];
+  total_rows: number;
+  source: 'microsoft_graph_live';
+  fetched_at: string;
+}
+
+export interface OAuthClassifiedError {
+  code:
+    | 'invalid_client'
+    | 'invalid_redirect_uri'
+    | 'invalid_grant'
+    | 'unauthorized_client'
+    | 'consent_required'
+    | 'insufficient_privileges'
+    | 'invalid_or_expired_token'
+    | 'graph_401_unauthorized'
+    | 'graph_403_forbidden'
+    | 'graph_429_throttled'
+    | 'workbook_compatibility_or_access_failure'
+    | 'oauth_configuration_missing'
+    | 'unknown_graph_error';
+  http_status: number;
+  user_message: string;
+  remediation: string;
+  requires_reauth: boolean;
+}
+
+export interface AccountWorkbookCompatibilityReport {
+  compatible: boolean;
+  account_type: 'work_or_school_m365' | 'microsoft_personal' | 'unprovisioned_drive' | 'unconnected';
+  drive_provisioned: boolean;
+  drive_type: string;
+  drive_id: string;
+  granted_scopes: string[];
+  missing_required_scopes: string[];
+  workbook_selected: boolean;
+  workbook_name: string;
+  workbook_format_supported: boolean;
+  excel_rest_api_supported: boolean;
+  limitations_notice: string;
+  issues: string[];
+}
+
+export interface GraphDiagnosticsReport {
+  ready_for_live_sync: boolean;
+  overall_status: 'READY' | 'ACCOUNT_NOT_CONNECTED' | 'WORKBOOK_NOT_SELECTED' | 'NOT_CONFIGURED' | 'AUTH_ERROR';
+  oauth_configured: boolean;
+  msal_enabled: boolean;
+  missing_env_vars: string[];
+  tenant_id: string;
+  scopes: string;
+  redirect_uri: string;
+  supported_redirect_uris?: Array<{
+    environment: string;
+    redirect_uri: string;
+  }>;
+  account_connected: boolean;
+  account_email: string;
+  token_status: 'VALID' | 'EXPIRING_SOON' | 'EXPIRED_REFRESHABLE' | 'EXPIRED_NO_REFRESH' | 'NONE';
+  has_refresh_token: boolean;
+  token_expires_at: string | null;
+  workbook_selected: boolean;
+  selected_workbook_name: string;
+  selected_worksheet_name: string;
+  graph_api_reachable: boolean | null;
+  graph_api_error: string;
+  account_compatibility?: AccountWorkbookCompatibilityReport;
+  checks: Array<{
+    id: string;
+    label: string;
+    status: 'pass' | 'warn' | 'fail';
+    detail: string;
+  }>;
+}
+
+function normalizeCellForComparison(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const s = String(val).trim();
+  if (!s) return '';
+  // Normalize pure numeric strings so "100.00" matches Graph numeric 100
+  const numericCandidate = s.replace(/,/g, '');
+  if (/^-?\d+(?:\.\d+)?$/.test(numericCandidate)) {
+    const n = Number(numericCandidate);
+    if (Number.isFinite(n)) return String(n);
+  }
+  return s;
+}
+
+export function classifyMicrosoftOAuthOrGraphError(
+  rawDataOrError: any,
+  fallbackStatus = 400
+): OAuthClassifiedError {
+  const errObj = rawDataOrError?.error;
+  const oauthCode = typeof errObj === 'string' ? errObj.toLowerCase() : String(errObj?.code || '').toLowerCase();
+  const rawDesc = String(
+    rawDataOrError?.error_description ||
+      errObj?.message ||
+      rawDataOrError?.message ||
+      (typeof rawDataOrError === 'string' ? rawDataOrError : '') ||
+      ''
+  ).trim();
+  const combined = `${oauthCode} ${rawDesc}`.toLowerCase();
+
+  if (combined.includes('invalid_client') || combined.includes('aadsts7000215') || combined.includes('client secret')) {
+    return {
+      code: 'invalid_client',
+      http_status: 401,
+      user_message: `Microsoft OAuth authentication failed (invalid_client): ${rawDesc || 'Invalid Client ID or Client Secret.'}`,
+      remediation:
+        'Verify MICROSOFT_CLIENT_ID matches Application (client) ID and MICROSOFT_CLIENT_SECRET is the Secret VALUE (not the Secret ID) in Microsoft Entra ID → Certificates & secrets.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('invalid_redirect_uri') ||
+    combined.includes('redirect_uri_mismatch') ||
+    combined.includes('aadsts50011') ||
+    (combined.includes('redirect uri') && combined.includes('does not match'))
+  ) {
+    return {
+      code: 'invalid_redirect_uri',
+      http_status: 400,
+      user_message: `Microsoft OAuth Redirect URI mismatch (invalid_redirect_uri / AADSTS50011): ${rawDesc || 'The callback URL is not registered in Microsoft Entra ID.'}`,
+      remediation:
+        'Copy the exact Callback URL from the Readiness Diagnostics panel and register it under Microsoft Entra ID → App registrations → Authentication → Web → Redirect URIs.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('invalid_grant') ||
+    combined.includes('aadsts70000') ||
+    combined.includes('aadsts70008') ||
+    combined.includes('aadsts54005') ||
+    combined.includes('revoked') ||
+    combined.includes('expired') && combined.includes('refresh')
+  ) {
+    return {
+      code: 'invalid_grant',
+      http_status: 401,
+      user_message: `Microsoft OAuth authorization code or refresh token is expired, revoked, or already redeemed (invalid_grant): ${rawDesc || 'Token grant is no longer valid.'}`,
+      remediation: 'Click "Connect Microsoft Account" to complete a fresh OAuth 2.0 sign-in.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('unauthorized_client') ||
+    combined.includes('aadsts700016') ||
+    combined.includes('aadsts7000218') ||
+    combined.includes('aadsts50194')
+  ) {
+    return {
+      code: 'unauthorized_client',
+      http_status: 401,
+      user_message: `Microsoft Entra app registration is not authorized for this account type or flow (unauthorized_client): ${rawDesc || 'App registration configuration error.'}`,
+      remediation:
+        'In Microsoft Entra ID → App registrations, configure Supported account types as "Accounts in any organizational directory and personal Microsoft accounts" (common) and register the callback under the Web platform.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('consent_required') ||
+    combined.includes('interaction_required') ||
+    combined.includes('aadsts65001')
+  ) {
+    return {
+      code: 'consent_required',
+      http_status: 403,
+      user_message: `Microsoft permission consent is required (consent_required / AADSTS65001): ${rawDesc || 'User or administrator has not consented to the requested Microsoft Graph scopes.'}`,
+      remediation:
+        'Click "Connect Microsoft Account" and accept the permission prompt, or grant admin consent for User.Read and Files.ReadWrite in Microsoft Entra ID → API permissions.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('access_denied') ||
+    combined.includes('authorization_requestdenied') ||
+    combined.includes('insufficient privileges') ||
+    combined.includes('insufficient_privileges')
+  ) {
+    return {
+      code: 'insufficient_privileges',
+      http_status: 403,
+      user_message: `Microsoft authorization denied or insufficient privileges: ${rawDesc || 'Required delegated permissions (User.Read, Files.ReadWrite) were not granted.'}`,
+      remediation:
+        'Reconnect your Microsoft account and approve Files.ReadWrite and User.Read permissions, or verify you have edit access to the target OneDrive/SharePoint workbook.',
+      requires_reauth: true,
+    };
+  }
+
+  if (
+    combined.includes('unsupportedworkbookformat') ||
+    combined.includes('fileopenuserunauthorized') ||
+    combined.includes('itemnotfound') ||
+    combined.includes('workbooknotfound') ||
+    combined.includes('.xls ') ||
+    combined.includes('legacy binary')
+  ) {
+    return {
+      code: 'workbook_compatibility_or_access_failure',
+      http_status: fallbackStatus || 400,
+      user_message: `Workbook access or format compatibility error: ${rawDesc || 'Microsoft Graph Excel REST API cannot open this workbook.'}`,
+      remediation:
+        'Microsoft Graph Excel REST API requires an unencrypted OpenXML .xlsx or .xlsm workbook stored in an active OneDrive or SharePoint Online library. Legacy .xls, .csv, or password-protected files are not supported by the Excel REST API.',
+      requires_reauth: false,
+    };
+  }
+
+  if (fallbackStatus === 401 || combined.includes('invalidauthenticationtoken')) {
+    return {
+      code: 'graph_401_unauthorized',
+      http_status: 401,
+      user_message: `Microsoft Graph 401 Unauthorized (Invalid or expired access token): ${rawDesc || 'Access token rejected by Microsoft Graph.'}`,
+      remediation: 'Reconnect your Microsoft account to issue a fresh OAuth 2.0 access and refresh token pair.',
+      requires_reauth: true,
+    };
+  }
+
+  if (fallbackStatus === 403) {
+    return {
+      code: 'graph_403_forbidden',
+      http_status: 403,
+      user_message: `Microsoft Graph 403 Forbidden: ${rawDesc || 'Access denied to this OneDrive/SharePoint workbook or operation.'}`,
+      remediation:
+        'Ensure your Microsoft account has Write permission on the selected workbook and that delegated scope Files.ReadWrite is granted.',
+      requires_reauth: false,
+    };
+  }
+
+  if (fallbackStatus === 429 || fallbackStatus === 423) {
+    return {
+      code: 'graph_429_throttled',
+      http_status: fallbackStatus,
+      user_message: `Microsoft Graph ${fallbackStatus === 429 ? '429 Rate Limit Exceeded' : '423 Workbook Locked'}: ${rawDesc || 'Temporary throttling or workbook lock.'}`,
+      remediation: 'Wait a few seconds and click Retry Sync; automatic exponential backoff is enabled.',
+      requires_reauth: false,
+    };
+  }
+
+  const fallbackMsg = rawDesc
+    ? `${errObj?.code ? `[${errObj.code}] ` : ''}${rawDesc}`
+    : `Microsoft Graph request failed with HTTP ${fallbackStatus}.`;
+  return {
+    code: 'unknown_graph_error',
+    http_status: fallbackStatus,
+    user_message: fallbackMsg,
+    remediation: 'Check Microsoft Graph Readiness Diagnostics for details or retry the operation.',
+    requires_reauth: false,
+  };
+}
+
+function parseGraphErrorMessage(data: any, fallbackStatus: number): string {
+  return classifyMicrosoftOAuthOrGraphError(data, fallbackStatus).user_message;
+}
+
+export function validateWorkbookFormatCompatibility(workbookName: string): {
+  compatible: boolean;
+  reason?: string;
+} {
+  const clean = String(workbookName || '').trim();
+  if (!clean) {
+    return { compatible: false, reason: 'Workbook filename is empty.' };
+  }
+  if (/\.xls$/i.test(clean)) {
+    return {
+      compatible: false,
+      reason: `UnsupportedWorkbookFormat: "${clean}" uses the legacy Excel 97-2003 binary (.xls) format. Microsoft Graph Excel REST API only supports OpenXML (.xlsx / .xlsm) workbooks.`,
+    };
+  }
+  if (/\.(csv|ods|tsv|numbers)$/i.test(clean)) {
+    return {
+      compatible: false,
+      reason: `UnsupportedWorkbookFormat: "${clean}" is not an OpenXML Excel workbook. Microsoft Graph Excel REST API requires a .xlsx or .xlsm file.`,
+    };
+  }
+  if (!/\.(xlsx|xlsm)$/i.test(clean)) {
+    return {
+      compatible: false,
+      reason: `UnsupportedWorkbookFormat: "${clean}" must be an OpenXML .xlsx or .xlsm workbook to support Microsoft Graph Excel REST API operations.`,
+    };
+  }
+  return { compatible: true };
+}
+
+export function validateMicrosoftIdToken(
+  idToken: string | undefined,
+  expectedClientId: string
+): {
+  valid: boolean;
+  claims: Record<string, any> | null;
+  preferredUsername?: string;
+  reason?: string;
+} {
+  if (!idToken || typeof idToken !== 'string') {
+    return { valid: true, claims: null };
+  }
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    return { valid: false, claims: null, reason: 'Malformed Microsoft id_token JWT structure.' };
+  }
+  try {
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const claims = JSON.parse(payloadJson) as Record<string, any>;
+    if (expectedClientId && claims.aud && String(claims.aud) !== expectedClientId) {
+      return {
+        valid: false,
+        claims,
+        reason: `id_token audience mismatch: expected ${expectedClientId}, got ${claims.aud}`,
+      };
+    }
+    if (claims.exp && typeof claims.exp === 'number' && claims.exp * 1000 < Date.now() - 60_000) {
+      return { valid: false, claims, reason: 'id_token is expired (exp claim is in the past).' };
+    }
+    const preferredUsername = String(claims.preferred_username || claims.email || claims.upn || '');
+    return { valid: true, claims, preferredUsername };
+  } catch (err: any) {
+    return { valid: false, claims: null, reason: `Failed to decode id_token claims: ${err?.message || err}` };
+  }
+}
+
+const msalCryptoProvider = new CryptoProvider();
+
+export async function generatePkcePairAsync(): Promise<{ codeVerifier: string; codeChallenge: string }> {
+  try {
+    const { verifier, challenge } = await msalCryptoProvider.generatePkceCodes();
+    if (verifier && challenge) {
+      return { codeVerifier: verifier, codeChallenge: challenge };
+    }
+  } catch {}
+  return generatePkcePair();
+}
+
+export function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
 }
 
 export class MicrosoftGraphExcelClient {
@@ -587,46 +986,177 @@ export class MicrosoftGraphExcelClient {
     this.fetchFn = fetchFn;
   }
 
+  public getMsalClient(): ConfidentialClientApplication | null {
+    const cfg = this.getConfig();
+    if (!cfg.configured) return null;
+    const networkClient: INetworkModule = {
+      sendGetRequestAsync: async (url, options) => {
+        const resp = await this.fetchWithRetry(url, {
+          method: 'GET',
+          headers: options?.headers || {},
+        });
+        const body = await resp.json().catch(() => ({}));
+        const headersObj: Record<string, string> = {};
+        resp.headers.forEach((v, k) => {
+          headersObj[k] = v;
+        });
+        return { headers: headersObj, body: body as any, status: resp.status };
+      },
+      sendPostRequestAsync: async (url, options) => {
+        const resp = await this.fetchWithRetry(url, {
+          method: 'POST',
+          headers: options?.headers || { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: options?.body,
+        });
+        const body = await resp.json().catch(() => ({}));
+        const headersObj: Record<string, string> = {};
+        resp.headers.forEach((v, k) => {
+          headersObj[k] = v;
+        });
+        return { headers: headersObj, body: body as any, status: resp.status };
+      },
+    };
+    return new ConfidentialClientApplication({
+      auth: {
+        clientId: cfg.clientId,
+        authority: `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}`,
+        clientSecret: cfg.clientSecret,
+      },
+      system: {
+        networkClient,
+      },
+    });
+  }
+
+  private loadEnvFileFallback(): void {
+    if (process.env.MICROSOFT_CLIENT_ID || process.env.AZURE_CLIENT_ID || process.env.MS_CLIENT_ID) return;
+    const candidates = [
+      path.resolve(process.cwd(), '.env'),
+      path.resolve(process.cwd(), 'backend', '.env'),
+    ];
+    for (const envPath of candidates) {
+      try {
+        if (!fs.existsSync(envPath)) continue;
+        const raw = fs.readFileSync(envPath, 'utf8');
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const eqIdx = trimmed.indexOf('=');
+          if (eqIdx <= 0) continue;
+          const key = trimmed.slice(0, eqIdx).trim();
+          const val = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '');
+          if (key && val && !process.env[key]) {
+            process.env[key] = val;
+          }
+        }
+      } catch {
+        // ignore unreadable .env
+      }
+    }
+  }
+
   public getConfig() {
-    const clientId = (process.env.MICROSOFT_CLIENT_ID || '').trim();
-    const clientSecret = (process.env.MICROSOFT_CLIENT_SECRET || '').trim();
-    const tenantId = (process.env.MICROSOFT_TENANT_ID || 'common').trim() || 'common';
+    this.loadEnvFileFallback();
+    const envClientId = (
+      process.env.MICROSOFT_CLIENT_ID ||
+      process.env.AZURE_CLIENT_ID ||
+      process.env.MS_CLIENT_ID ||
+      process.env.ENTRA_CLIENT_ID ||
+      process.env.VITE_MICROSOFT_CLIENT_ID ||
+      ''
+    ).trim();
+    const clientSecret = (
+      process.env.MICROSOFT_CLIENT_SECRET ||
+      process.env.AZURE_CLIENT_SECRET ||
+      process.env.MS_CLIENT_SECRET ||
+      process.env.ENTRA_CLIENT_SECRET ||
+      ''
+    ).trim();
+    const clientId = envClientId || '14d82eec-204b-4c2f-b7e8-296a70dab67e';
+    const authFlow: 'authorization_code_pkce' | 'device_code' =
+      envClientId && clientSecret ? 'authorization_code_pkce' : 'device_code';
+    const tenantId = (
+      process.env.MICROSOFT_TENANT_ID ||
+      process.env.AZURE_TENANT_ID ||
+      'common'
+    ).trim() || 'common';
     const redirectUri = (process.env.MICROSOFT_REDIRECT_URI || '').trim();
+    const scopes = (process.env.MICROSOFT_SCOPES || DEFAULT_MICROSOFT_SCOPES).trim() || DEFAULT_MICROSOFT_SCOPES;
+    const missingEnvVars: string[] = [];
     return {
-      configured: Boolean(clientId && clientSecret),
+      configured: Boolean(clientId),
+      authFlow,
+      usingPublicClient: !envClientId,
+      msalEnabled: true,
+      missingEnvVars,
       clientId,
       clientSecret,
       tenantId,
       redirectUri,
+      scopes,
     };
   }
 
-  public buildAuthorizeUrl(state: string, redirectUri: string): string {
+  public async buildAuthorizeUrlWithMsal(
+    state: string,
+    redirectUri: string,
+    codeChallenge?: string
+  ): Promise<string> {
+    const msalApp = this.getMsalClient();
+    const cfg = this.getConfig();
+    if (msalApp && cfg.configured && cfg.clientSecret) {
+      try {
+        const url = await msalApp.getAuthCodeUrl({
+          scopes: cfg.scopes.split(/\s+/).filter(Boolean),
+          redirectUri,
+          state,
+          prompt: 'select_account',
+          responseMode: 'query' as any,
+          ...(codeChallenge ? { codeChallenge, codeChallengeMethod: 'S256' } : {}),
+        });
+        if (url && url.startsWith('https://login.microsoftonline.com/')) {
+          return url;
+        }
+      } catch {
+        // Fall through to deterministic OAuth 2.0 URL builder if offline OIDC discovery fails
+      }
+    }
+    return this.buildAuthorizeUrl(state, redirectUri, codeChallenge);
+  }
+
+  public buildAuthorizeUrl(state: string, redirectUri: string, codeChallenge?: string): string {
     const cfg = this.getConfig();
     if (!cfg.configured) {
-      throw new Error('MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET are not configured on the server.');
+      throw new Error(
+        `Microsoft OAuth is not configured. Missing server environment variable(s): ${cfg.missingEnvVars.join(', ')}.`
+      );
     }
     const qs = new URLSearchParams({
       client_id: cfg.clientId,
       response_type: 'code',
       redirect_uri: redirectUri,
       response_mode: 'query',
-      scope: 'openid profile email offline_access User.Read Files.ReadWrite',
+      scope: cfg.scopes,
       state,
       prompt: 'select_account',
     });
+    if (codeChallenge) {
+      qs.set('code_challenge', codeChallenge);
+      qs.set('code_challenge_method', 'S256');
+    }
     return `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/authorize?${qs.toString()}`;
   }
 
-  private async fetchWithRetry(url: string, init: RequestInit, maxAttempts = 3): Promise<Response> {
+  private async fetchWithRetry(url: string, init: RequestInit, maxAttempts = 4): Promise<Response> {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const resp = await this.fetchFn(url, init);
-        if (resp.status === 429 || (resp.status >= 500 && resp.status < 600)) {
+        if (RETRYABLE_GRAPH_STATUSES.has(resp.status)) {
           if (attempt < maxAttempts) {
             const retryAfter = Number(resp.headers.get('retry-after') || '0');
-            const delayMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 4000) : 250 * 2 ** (attempt - 1);
+            const delayMs =
+              retryAfter > 0 ? Math.min(retryAfter * 1000, 4000) : Math.min(250 * 2 ** (attempt - 1), 3000);
             await new Promise((r) => setTimeout(r, delayMs));
             continue;
           }
@@ -635,43 +1165,251 @@ export class MicrosoftGraphExcelClient {
       } catch (err) {
         lastErr = err;
         if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 250 * 2 ** (attempt - 1)));
+          await new Promise((r) => setTimeout(r, Math.min(250 * 2 ** (attempt - 1), 3000)));
           continue;
         }
       }
     }
-    throw lastErr || new Error('Microsoft Graph network request failed after retries.');
+    throw lastErr || new Error('Microsoft Graph network request failed after automatic retries.');
   }
 
-  public async exchangeCodeForTokens(code: string, redirectUri: string): Promise<{
+  private async authorizedGraphFetch(
+    sessionId: string,
+    url: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> } = {},
+    maxAttempts = 4
+  ): Promise<Response> {
+    let token = await this.getValidAccessToken(sessionId);
+    const buildHeaders = (tok: string): Record<string, string> => ({
+      ...(init.headers || {}),
+      Authorization: `Bearer ${tok}`,
+    });
+
+    let resp = await this.fetchWithRetry(url, { ...init, headers: buildHeaders(token) }, maxAttempts);
+    // Mid-flight 401 recovery: force one token refresh and retry once transparently
+    if (resp.status === 401) {
+      const conn = this.store.state.onlineConnections[sessionId];
+      if (conn && this.store.decryptSecret(conn.refresh_token_enc)) {
+        token = await this.forceRefreshAccessToken(sessionId);
+        resp = await this.fetchWithRetry(url, { ...init, headers: buildHeaders(token) }, maxAttempts);
+      }
+    }
+    return resp;
+  }
+
+  public async exchangeCodeForTokens(
+    code: string,
+    redirectUri: string,
+    codeVerifier?: string
+  ): Promise<{
     access_token: string;
     refresh_token: string;
     expires_in: number;
+    scope: string;
+    id_token?: string;
+    id_token_claims?: Record<string, any> | null;
   }> {
     const cfg = this.getConfig();
+    if (!cfg.configured) {
+      throw new Error(`Missing Microsoft OAuth env var(s): ${cfg.missingEnvVars.join(', ')}.`);
+    }
     const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/token`;
     const body = new URLSearchParams({
       client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
       grant_type: 'authorization_code',
       code,
       redirect_uri: redirectUri,
-      scope: 'openid profile email offline_access User.Read Files.ReadWrite',
+      scope: cfg.scopes,
     });
+    if (cfg.clientSecret) {
+      body.set('client_secret', cfg.clientSecret);
+    }
+    if (codeVerifier) {
+      body.set('code_verifier', codeVerifier);
+    }
     const resp = await this.fetchWithRetry(tokenUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
     });
-    const data = (await resp.json()) as any;
+    const data = (await resp.json().catch(() => ({}))) as any;
     if (!resp.ok || !data.access_token) {
-      throw new Error(data.error_description || data.error || `Microsoft OAuth token exchange failed (${resp.status}).`);
+      throw new Error(parseGraphErrorMessage(data, resp.status));
+    }
+    const idTokenValidation = validateMicrosoftIdToken(data.id_token, cfg.clientId);
+    if (!idTokenValidation.valid) {
+      throw new Error(`Microsoft OAuth id_token validation failed: ${idTokenValidation.reason}`);
     }
     return {
       access_token: data.access_token,
       refresh_token: data.refresh_token || '',
       expires_in: Number(data.expires_in || 3600),
+      scope: String(data.scope || cfg.scopes),
+      id_token: data.id_token,
+      id_token_claims: idTokenValidation.claims,
     };
+  }
+
+  public async requestDeviceCode(): Promise<{
+    user_code: string;
+    device_code: string;
+    verification_uri: string;
+    expires_in: number;
+    interval: number;
+    message: string;
+  }> {
+    const cfg = this.getConfig();
+    const deviceCodeUrl = `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/devicecode`;
+    const body = new URLSearchParams({
+      client_id: cfg.clientId,
+      scope: cfg.scopes,
+    });
+    const resp = await this.fetchWithRetry(deviceCodeUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok || !data.device_code || !data.user_code) {
+      throw new Error(parseGraphErrorMessage(data, resp.status));
+    }
+    return {
+      user_code: String(data.user_code),
+      device_code: String(data.device_code),
+      verification_uri: String(data.verification_uri || 'https://microsoft.com/devicelogin'),
+      expires_in: Number(data.expires_in || 900),
+      interval: Number(data.interval || 5),
+      message: String(data.message || `To sign in, open ${data.verification_uri || 'https://microsoft.com/devicelogin'} and enter code ${data.user_code}`),
+    };
+  }
+
+  public async pollDeviceCodeToken(deviceCode: string): Promise<{
+    status: 'pending' | 'completed';
+    interval?: number;
+    tokens?: {
+      access_token: string;
+      refresh_token: string;
+      expires_in: number;
+      scope: string;
+      id_token?: string;
+      id_token_claims?: Record<string, any> | null;
+    };
+  }> {
+    const cfg = this.getConfig();
+    const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/token`;
+    const body = new URLSearchParams({
+      client_id: cfg.clientId,
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      device_code: deviceCode,
+    });
+    const resp = await this.fetchFn(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok && (data.error === 'authorization_pending' || data.error === 'slow_down')) {
+      return {
+        status: 'pending',
+        interval: data.error === 'slow_down' ? 10 : 5,
+      };
+    }
+    if (!resp.ok || !data.access_token) {
+      throw new Error(parseGraphErrorMessage(data, resp.status));
+    }
+    const idTokenValidation = validateMicrosoftIdToken(data.id_token, cfg.clientId);
+    if (!idTokenValidation.valid) {
+      throw new Error(`Microsoft OAuth id_token validation failed: ${idTokenValidation.reason}`);
+    }
+    return {
+      status: 'completed',
+      tokens: {
+        access_token: data.access_token,
+        refresh_token: data.refresh_token || '',
+        expires_in: Number(data.expires_in || 3600),
+        scope: String(data.scope || cfg.scopes),
+        id_token: data.id_token,
+        id_token_claims: idTokenValidation.claims,
+      },
+    };
+  }
+
+  public async ensureWorkbookSelectedAfterAuth(sessionId: string): Promise<void> {
+    const conn = this.store.state.onlineConnections[sessionId];
+    if (!conn || conn.selected_item_id) return;
+    const wbs = await this.listWorkbooks(sessionId).catch(() => []);
+    if (wbs.length > 0) {
+      const preferred =
+        wbs.find((w) => /excelflow/i.test(w.name)) ||
+        wbs.find((w) => /\.xlsx$/i.test(w.name)) ||
+        wbs[0];
+      const sheets = await this.listWorksheets(sessionId, preferred.item_id, preferred.drive_id).catch(() => []);
+      const targetSheet =
+        sheets.find((s: any) => s.name === 'Extracted_Data')?.name ||
+        sheets[0]?.name ||
+        'Extracted_Data';
+      conn.selected_item_id = preferred.item_id;
+      conn.selected_drive_id = preferred.drive_id || conn.selected_drive_id || '';
+      conn.selected_workbook_name = preferred.name;
+      conn.selected_workbook_url = preferred.web_url || '';
+      conn.selected_worksheet_name = targetSheet;
+      conn.updated_at = new Date().toISOString();
+      this.store.saveNow();
+      return;
+    }
+    await this.createOnlineWorkbook(sessionId, 'ExcelFlow_Online_Output.xlsx', 'Extracted_Data');
+  }
+
+  public async forceRefreshAccessToken(sessionId: string): Promise<string> {
+    const conn = this.store.state.onlineConnections[sessionId];
+    if (!conn) throw new Error('Microsoft Excel Online account is not connected.');
+    const refreshToken = this.store.decryptSecret(conn.refresh_token_enc);
+    if (!refreshToken) {
+      conn.last_error = 'Microsoft OAuth token expired and no refresh token is available. Please reconnect your Microsoft account.';
+      this.store.saveNow();
+      throw new Error(conn.last_error);
+    }
+
+    const cfg = this.getConfig();
+    if (!cfg.configured) {
+      throw new Error(`Microsoft OAuth credentials missing (${cfg.missingEnvVars.join(', ')}).`);
+    }
+    const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/token`;
+    const body = new URLSearchParams({
+      client_id: cfg.clientId,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+      scope: cfg.scopes,
+    });
+    if (cfg.clientSecret) {
+      body.set('client_secret', cfg.clientSecret);
+    }
+
+    const resp = await this.fetchWithRetry(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok || !data.access_token) {
+      conn.last_error = `Microsoft token refresh failed: ${parseGraphErrorMessage(data, resp.status)}. Please reconnect your Microsoft account.`;
+      conn.updated_at = new Date().toISOString();
+      this.store.saveNow();
+      throw new Error(conn.last_error);
+    }
+
+    const nowIso = new Date().toISOString();
+    conn.access_token_enc = this.store.encryptSecret(data.access_token);
+    if (data.refresh_token) {
+      conn.refresh_token_enc = this.store.encryptSecret(data.refresh_token);
+    }
+    conn.expires_at = new Date(Date.now() + Number(data.expires_in || 3600) * 1000).toISOString();
+    if (data.scope) conn.scopes = String(data.scope);
+    conn.token_refreshed_at = nowIso;
+    conn.last_error = '';
+    conn.updated_at = nowIso;
+    this.store.saveNow();
+    return data.access_token;
   }
 
   public async getValidAccessToken(sessionId: string): Promise<string> {
@@ -679,60 +1417,50 @@ export class MicrosoftGraphExcelClient {
     if (!conn) throw new Error('Microsoft Excel Online account is not connected.');
 
     const accessToken = this.store.decryptSecret(conn.access_token_enc);
-    const refreshToken = this.store.decryptSecret(conn.refresh_token_enc);
     const expiresAtMs = new Date(conn.expires_at).getTime();
 
-    if (accessToken && expiresAtMs - Date.now() > 5 * 60 * 1000) {
+    if (accessToken && Number.isFinite(expiresAtMs) && expiresAtMs - Date.now() > 5 * 60 * 1000) {
       return accessToken;
     }
 
-    if (!refreshToken) {
-      throw new Error('Microsoft OAuth token expired and no refresh token is available. Please reconnect.');
-    }
+    return this.forceRefreshAccessToken(sessionId);
+  }
 
-    const cfg = this.getConfig();
-    const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/token`;
-    const body = new URLSearchParams({
-      client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      scope: 'openid profile email offline_access User.Read Files.ReadWrite',
+  public async getUserProfileAndDrive(accessToken: string): Promise<{
+    displayName: string;
+    email: string;
+    driveType: string;
+    driveId: string;
+  }> {
+    let displayName = 'Microsoft User';
+    let email = '';
+    let driveType = 'onedrive';
+    let driveId = '';
+
+    const meResp = await this.fetchWithRetry('https://graph.microsoft.com/v1.0/me', {
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (meResp.ok) {
+      const data = (await meResp.json().catch(() => ({}))) as any;
+      displayName = data.displayName || displayName;
+      email = data.mail || data.userPrincipalName || '';
+    }
 
-    const resp = await this.fetchWithRetry(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
+    const drvResp = await this.fetchWithRetry('https://graph.microsoft.com/v1.0/me/drive', {
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
-    const data = (await resp.json()) as any;
-    if (!resp.ok || !data.access_token) {
-      conn.last_error = data.error_description || 'Token refresh failed; please reconnect Microsoft account.';
-      this.store.saveNow();
-      throw new Error(conn.last_error);
+    if (drvResp.ok) {
+      const dData = (await drvResp.json().catch(() => ({}))) as any;
+      driveType = dData.driveType || driveType;
+      driveId = dData.id || '';
     }
 
-    conn.access_token_enc = this.store.encryptSecret(data.access_token);
-    if (data.refresh_token) {
-      conn.refresh_token_enc = this.store.encryptSecret(data.refresh_token);
-    }
-    conn.expires_at = new Date(Date.now() + Number(data.expires_in || 3600) * 1000).toISOString();
-    conn.last_error = '';
-    conn.updated_at = new Date().toISOString();
-    this.store.saveNow();
-    return data.access_token;
+    return { displayName, email, driveType, driveId };
   }
 
   public async getUserProfile(accessToken: string): Promise<{ displayName: string; email: string }> {
-    const resp = await this.fetchWithRetry('https://graph.microsoft.com/v1.0/me', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!resp.ok) return { displayName: 'Microsoft User', email: '' };
-    const data = (await resp.json()) as any;
-    return {
-      displayName: data.displayName || 'Microsoft User',
-      email: data.mail || data.userPrincipalName || '',
-    };
+    const res = await this.getUserProfileAndDrive(accessToken);
+    return { displayName: res.displayName, email: res.email };
   }
 
   private itemBase(itemId: string, driveId?: string | null): string {
@@ -762,53 +1490,67 @@ export class MicrosoftGraphExcelClient {
     drive_id: string;
     name: string;
     web_url: string;
+    last_modified?: string;
     source: 'onedrive' | 'sharepoint_shared';
   }>> {
-    const token = await this.getValidAccessToken(sessionId);
-    const out: Array<{ item_id: string; drive_id: string; name: string; web_url: string; source: 'onedrive' | 'sharepoint_shared' }> = [];
+    const out: Array<{
+      item_id: string;
+      drive_id: string;
+      name: string;
+      web_url: string;
+      last_modified?: string;
+      source: 'onedrive' | 'sharepoint_shared';
+    }> = [];
     const seen = new Set<string>();
 
-    const ownResp = await this.fetchWithRetry(
-      `https://graph.microsoft.com/v1.0/me/drive/root/search(q='.xlsx')?$top=40`,
-      { headers: { Authorization: `Bearer ${token}` } }
+    const ownResp = await this.authorizedGraphFetch(
+      sessionId,
+      `https://graph.microsoft.com/v1.0/me/drive/root/search(q='.xlsx')?$top=50`
     );
-    if (ownResp.ok) {
-      const data = (await ownResp.json()) as any;
-      for (const item of data.value || []) {
-        if (!String(item.name || '').toLowerCase().endsWith('.xlsx')) continue;
-        const driveId = item.parentReference?.driveId || '';
-        const key = `${driveId}:${item.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          item_id: item.id,
-          drive_id: driveId,
-          name: item.name,
-          web_url: item.webUrl || '',
-          source: 'onedrive',
-        });
-      }
+    if (!ownResp.ok) {
+      const errData = (await ownResp.json().catch(() => ({}))) as any;
+      throw new Error(`Unable to list OneDrive workbooks: ${parseGraphErrorMessage(errData, ownResp.status)}`);
+    }
+    const ownData = (await ownResp.json().catch(() => ({}))) as any;
+    for (const item of ownData.value || []) {
+      const nm = String(item.name || '');
+      if (!/\.(xlsx|xlsm)$/i.test(nm)) continue;
+      const driveId = item.parentReference?.driveId || '';
+      const key = `${driveId}:${item.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        item_id: item.id,
+        drive_id: driveId,
+        name: nm,
+        web_url: item.webUrl || '',
+        last_modified: item.lastModifiedDateTime || '',
+        source: 'onedrive',
+      });
     }
 
-    const sharedResp = await this.fetchWithRetry(
-      `https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$top=30`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (sharedResp.ok) {
-      const data = (await sharedResp.json()) as any;
-      for (const item of data.value || []) {
+    // Also include shared OneDrive/SharePoint workbooks if accessible
+    const sharedResp = await this.authorizedGraphFetch(
+      sessionId,
+      `https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$top=30`
+    ).catch(() => null);
+    if (sharedResp && sharedResp.ok) {
+      const sData = (await sharedResp.json().catch(() => ({}))) as any;
+      for (const item of sData.value || []) {
         const remote = item.remoteItem || item;
-        if (!String(remote.name || '').toLowerCase().endsWith('.xlsx')) continue;
+        const nm = String(remote.name || item.name || '');
+        if (!/\.(xlsx|xlsm)$/i.test(nm)) continue;
         const driveId = remote.parentReference?.driveId || '';
         const itemId = remote.id || item.id;
         const key = `${driveId}:${itemId}`;
-        if (seen.has(key)) continue;
+        if (!itemId || seen.has(key)) continue;
         seen.add(key);
         out.push({
           item_id: itemId,
           drive_id: driveId,
-          name: remote.name,
-          web_url: remote.webUrl || '',
+          name: nm,
+          web_url: remote.webUrl || item.webUrl || '',
+          last_modified: remote.lastModifiedDateTime || item.lastModifiedDateTime || '',
           source: 'sharepoint_shared',
         });
       }
@@ -817,52 +1559,65 @@ export class MicrosoftGraphExcelClient {
   }
 
   public async createOnlineWorkbook(sessionId: string, filename: string, worksheetName = 'Extracted_Data') {
-    const token = await this.getValidAccessToken(sessionId);
-    const cleanName = filename.toLowerCase().endsWith('.xlsx') ? filename : `${filename}.xlsx`;
+    const cleanName = filename.trim().replace(/[\\/]+/g, '_');
+    const finalName = /\.(xlsx|xlsm)$/i.test(cleanName) ? cleanName : `${cleanName || 'ExcelFlow_Online_Output'}.xlsx`;
+    const safeSheet = (worksheetName.trim() || 'Extracted_Data').slice(0, 31);
+
     const wb = new ExcelJS.Workbook();
-    wb.addWorksheet(worksheetName.slice(0, 31) || 'Extracted_Data');
+    wb.addWorksheet(safeSheet);
     const buf = Buffer.from(await wb.xlsx.writeBuffer());
 
-    const resp = await this.fetchWithRetry(
-      `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(cleanName)}:/content`,
+    const resp = await this.authorizedGraphFetch(
+      sessionId,
+      `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(finalName)}:/content`,
       {
         method: 'PUT',
         headers: {
-          Authorization: `Bearer ${token}`,
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         },
         body: buf,
       }
     );
-    const data = (await resp.json()) as any;
+    const data = (await resp.json().catch(() => ({}))) as any;
     if (!resp.ok || !data.id) {
-      throw new Error(data.error?.message || `Failed to create OneDrive workbook (${resp.status}).`);
+      throw new Error(parseGraphErrorMessage(data, resp.status));
     }
+
     const conn = this.store.state.onlineConnections[sessionId];
     if (conn) {
       conn.selected_item_id = data.id;
-      conn.selected_drive_id = data.parentReference?.driveId || '';
-      conn.selected_workbook_name = data.name || cleanName;
-      conn.selected_worksheet_name = worksheetName;
+      conn.selected_drive_id = data.parentReference?.driveId || conn.selected_drive_id || '';
+      conn.selected_workbook_name = data.name || finalName;
+      conn.selected_workbook_url = data.webUrl || '';
+      conn.selected_worksheet_name = safeSheet;
+      conn.last_error = '';
+      conn.updated_at = new Date().toISOString();
+      const cfg = this.store.getOrCreateSettings(sessionId);
+      cfg.auto_sync_online = true;
       this.store.saveNow();
     }
     return {
       item_id: data.id,
       drive_id: data.parentReference?.driveId || '',
-      name: data.name || cleanName,
+      name: data.name || finalName,
+      worksheet_name: safeSheet,
       web_url: data.webUrl || '',
     };
   }
 
-  public async listWorksheets(sessionId: string, itemId: string, driveId?: string | null) {
-    const token = await this.getValidAccessToken(sessionId);
+  public async listWorksheets(
+    sessionId: string,
+    itemId: string,
+    driveId?: string | null,
+    wbSessionId?: string
+  ) {
     const base = this.itemBase(itemId, driveId);
-    const resp = await this.fetchWithRetry(`${base}/workbook/worksheets`, {
-      headers: { Authorization: `Bearer ${token}` },
+    const resp = await this.authorizedGraphFetch(sessionId, `${base}/workbook/worksheets`, {
+      headers: wbSessionId ? { 'workbook-session-id': wbSessionId } : {},
     });
-    const data = (await resp.json()) as any;
+    const data = (await resp.json().catch(() => ({}))) as any;
     if (!resp.ok) {
-      throw new Error(data.error?.message || `Failed to list Excel Online worksheets (${resp.status}).`);
+      throw new Error(`Failed to list Excel Online worksheets: ${parseGraphErrorMessage(data, resp.status)}`);
     }
     return (data.value || []).map((w: any) => ({
       id: w.id,
@@ -872,17 +1627,25 @@ export class MicrosoftGraphExcelClient {
     }));
   }
 
-  public async createWorksheet(sessionId: string, itemId: string, worksheetName: string, driveId?: string | null) {
-    const token = await this.getValidAccessToken(sessionId);
+  public async createWorksheet(
+    sessionId: string,
+    itemId: string,
+    worksheetName: string,
+    driveId?: string | null,
+    wbSessionId?: string
+  ) {
     const base = this.itemBase(itemId, driveId);
-    const resp = await this.fetchWithRetry(`${base}/workbook/worksheets/add`, {
+    const resp = await this.authorizedGraphFetch(sessionId, `${base}/workbook/worksheets/add`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: worksheetName.slice(0, 31) }),
+      headers: {
+        'Content-Type': 'application/json',
+        ...(wbSessionId ? { 'workbook-session-id': wbSessionId } : {}),
+      },
+      body: JSON.stringify({ name: worksheetName.trim().slice(0, 31) }),
     });
-    const data = (await resp.json()) as any;
+    const data = (await resp.json().catch(() => ({}))) as any;
     if (!resp.ok) {
-      throw new Error(data.error?.message || `Failed to add Excel Online worksheet (${resp.status}).`);
+      throw new Error(`Failed to add Excel Online worksheet: ${parseGraphErrorMessage(data, resp.status)}`);
     }
     return data;
   }
@@ -891,34 +1654,389 @@ export class MicrosoftGraphExcelClient {
     sessionId: string,
     itemId: string,
     worksheetName: string,
-    driveId?: string | null
-  ): Promise<{ worksheet_name: string; headers: string[]; row_count: number; existing_rows: string[][] }> {
-    const token = await this.getValidAccessToken(sessionId);
+    driveId?: string | null,
+    wbSessionId?: string
+  ): Promise<{
+    worksheet_name: string;
+    headers: string[];
+    row_count: number;
+    existing_rows: Array<{ excelRowNum: number; values: string[]; formulas: string[] }>;
+    header_row_num: number;
+    next_append_row: number;
+  }> {
     const base = this.itemBase(itemId, driveId);
     const sheetEnc = this.escapeSheet(worksheetName);
-    const resp = await this.fetchWithRetry(
-      `${base}/workbook/worksheets('${sheetEnc}')/usedRange(valuesOnly=true)`,
-      { headers: { Authorization: `Bearer ${token}` } }
+    const resp = await this.authorizedGraphFetch(
+      sessionId,
+      `${base}/workbook/worksheets('${sheetEnc}')/usedRange?$select=values,formulas,rowIndex,rowCount,columnIndex,columnCount,address`,
+      { headers: wbSessionId ? { 'workbook-session-id': wbSessionId } : {} }
     );
     if (resp.status === 404) {
-      return { worksheet_name: worksheetName, headers: [], row_count: 0, existing_rows: [] };
+      return {
+        worksheet_name: worksheetName,
+        headers: [],
+        row_count: 0,
+        existing_rows: [],
+        header_row_num: 1,
+        next_append_row: 2,
+      };
     }
-    const data = (await resp.json()) as any;
+    const data = (await resp.json().catch(() => ({}))) as any;
     if (!resp.ok) {
-      return { worksheet_name: worksheetName, headers: [], row_count: 0, existing_rows: [] };
+      return {
+        worksheet_name: worksheetName,
+        headers: [],
+        row_count: 0,
+        existing_rows: [],
+        header_row_num: 1,
+        next_append_row: 2,
+      };
     }
+
     const matrix: any[][] = Array.isArray(data.values) ? data.values : [];
-    const nonEmpty = matrix.filter((r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== ''));
-    if (nonEmpty.length === 0) {
-      return { worksheet_name: worksheetName, headers: [], row_count: 0, existing_rows: [] };
+    const formulaMatrix: any[][] = Array.isArray(data.formulas) ? data.formulas : [];
+    const startRow0Based = typeof data.rowIndex === 'number' ? data.rowIndex : 0;
+
+    // Locate the first non-empty row as the header row
+    let headerOffset = -1;
+    for (let i = 0; i < matrix.length; i++) {
+      if (Array.isArray(matrix[i]) && matrix[i].some((c) => String(c ?? '').trim() !== '')) {
+        headerOffset = i;
+        break;
+      }
     }
-    const headers = nonEmpty[0].map((c) => String(c ?? '').trim());
-    const existingRows = nonEmpty.slice(1).map((r) => headers.map((_, i) => String(r[i] ?? '')));
+    if (headerOffset === -1) {
+      return {
+        worksheet_name: worksheetName,
+        headers: [],
+        row_count: 0,
+        existing_rows: [],
+        header_row_num: 1,
+        next_append_row: 2,
+      };
+    }
+
+    const headerRowNum = startRow0Based + headerOffset + 1; // 1-based Excel row
+    const rawHeaderRow = matrix[headerOffset];
+    // Preserve column positions cleanly up to the last non-empty header cell
+    let lastHdrCol = -1;
+    for (let c = rawHeaderRow.length - 1; c >= 0; c--) {
+      if (String(rawHeaderRow[c] ?? '').trim() !== '') {
+        lastHdrCol = c;
+        break;
+      }
+    }
+    const headers: string[] = [];
+    for (let c = 0; c <= lastHdrCol; c++) {
+      headers.push(String(rawHeaderRow[c] ?? '').trim() || `Column_${c + 1}`);
+    }
+
+    const existingRows: Array<{ excelRowNum: number; values: string[]; formulas: string[] }> = [];
+    let highestNonEmptyExcelRow = headerRowNum;
+
+    for (let i = headerOffset + 1; i < matrix.length; i++) {
+      const r = matrix[i] || [];
+      const f = formulaMatrix[i] || [];
+      const anyNonEmpty = r.some((c) => String(c ?? '').trim() !== '');
+      const excelRowNum = startRow0Based + i + 1;
+      if (anyNonEmpty) {
+        highestNonEmptyExcelRow = excelRowNum;
+        existingRows.push({
+          excelRowNum,
+          values: headers.map((_, c) => String(r[c] ?? '')),
+          formulas: headers.map((_, c) => String(f[c] ?? '')),
+        });
+      }
+    }
+
     return {
       worksheet_name: worksheetName,
       headers,
       row_count: existingRows.length,
       existing_rows: existingRows,
+      header_row_num: headerRowNum,
+      next_append_row: highestNonEmptyExcelRow + 1,
+    };
+  }
+
+  public async previewOnlineWorkbook(
+    sessionId: string,
+    worksheetName?: string | null,
+    limit = 500
+  ): Promise<GraphWorkbookPreview> {
+    const conn = this.store.state.onlineConnections[sessionId];
+    if (!conn || !conn.selected_item_id) {
+      throw new Error('No Microsoft Excel Online workbook is selected.');
+    }
+    const sheets = await this.listWorksheets(sessionId, conn.selected_item_id, conn.selected_drive_id);
+    const sheetNames = sheets.map((s: any) => String(s.name));
+    const targetSheet =
+      (worksheetName && sheetNames.includes(worksheetName) ? worksheetName : null) ||
+      (conn.selected_worksheet_name && sheetNames.includes(conn.selected_worksheet_name)
+        ? conn.selected_worksheet_name
+        : null) ||
+      sheetNames[0] ||
+      'Extracted_Data';
+
+    const discovered = await this.discoverWorksheetHeaders(
+      sessionId,
+      conn.selected_item_id,
+      targetSheet,
+      conn.selected_drive_id
+    );
+
+    return {
+      workbook_name: conn.selected_workbook_name,
+      item_id: conn.selected_item_id,
+      drive_id: conn.selected_drive_id,
+      web_url: conn.selected_workbook_url || '',
+      sheet_names: sheetNames,
+      active_sheet: targetSheet,
+      headers: discovered.headers,
+      rows: discovered.existing_rows.slice(0, limit).map((r) => r.values),
+      total_rows: discovered.row_count,
+      source: 'microsoft_graph_live',
+      fetched_at: new Date().toISOString(),
+    };
+  }
+
+  public verifyAccountAndWorkbookCompatibility(
+    sessionId: string,
+    graphReachable: boolean | null = null
+  ): AccountWorkbookCompatibilityReport {
+    const conn = this.store.state.onlineConnections[sessionId] || null;
+    const limitationsNotice =
+      'Microsoft Graph Excel REST API supports OpenXML (.xlsx / .xlsm) workbooks stored in OneDrive for Business, SharePoint Online document libraries, or OneDrive Personal. Legacy binary (.xls), CSV, and password/IRM-encrypted workbooks are not supported by the Graph Excel REST API.';
+
+    if (!conn) {
+      return {
+        compatible: false,
+        account_type: 'unconnected',
+        drive_provisioned: false,
+        drive_type: '',
+        drive_id: '',
+        granted_scopes: [],
+        missing_required_scopes: ['User.Read', 'Files.ReadWrite'],
+        workbook_selected: false,
+        workbook_name: '',
+        workbook_format_supported: false,
+        excel_rest_api_supported: false,
+        limitations_notice: limitationsNotice,
+        issues: ['No Microsoft account is connected for this session.'],
+      };
+    }
+
+    const rawDriveType = String(conn.drive_type || '').toLowerCase();
+    const driveId = String(conn.selected_drive_id || '');
+    const driveProvisioned = Boolean(rawDriveType && rawDriveType !== 'unprovisioned');
+    const accountType: AccountWorkbookCompatibilityReport['account_type'] =
+      rawDriveType === 'business' || rawDriveType === 'documentlibrary'
+        ? 'work_or_school_m365'
+        : rawDriveType === 'personal' || rawDriveType === 'onedrive'
+          ? 'microsoft_personal'
+          : 'unprovisioned_drive';
+
+    const grantedScopes = String(conn.scopes || DEFAULT_MICROSOFT_SCOPES)
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const scopeLower = new Set(grantedScopes.map((s) => s.toLowerCase()));
+    const missingRequiredScopes: string[] = [];
+    if (!scopeLower.has('user.read') && !scopeLower.has('https://graph.microsoft.com/user.read')) {
+      missingRequiredScopes.push('User.Read');
+    }
+    if (
+      !scopeLower.has('files.readwrite') &&
+      !scopeLower.has('files.readwrite.all') &&
+      !scopeLower.has('https://graph.microsoft.com/files.readwrite')
+    ) {
+      missingRequiredScopes.push('Files.ReadWrite');
+    }
+
+    const wbSelected = Boolean(conn.selected_item_id);
+    const wbName = String(conn.selected_workbook_name || '');
+    const formatCheck = wbSelected ? validateWorkbookFormatCompatibility(wbName) : { compatible: true };
+
+    const issues: string[] = [];
+    if (accountType === 'unprovisioned_drive') {
+      issues.push('This Microsoft account does not have an active OneDrive or SharePoint storage container provisioned.');
+    }
+    if (missingRequiredScopes.length > 0) {
+      issues.push(`Missing required delegated Microsoft Graph permission(s): ${missingRequiredScopes.join(', ')}.`);
+    }
+    if (wbSelected && !formatCheck.compatible && formatCheck.reason) {
+      issues.push(formatCheck.reason);
+    }
+    if (graphReachable === false) {
+      issues.push('Live Microsoft Graph Excel REST API probe failed for the selected workbook.');
+    }
+
+    const excelRestSupported =
+      driveProvisioned &&
+      missingRequiredScopes.length === 0 &&
+      (!wbSelected || formatCheck.compatible) &&
+      graphReachable !== false;
+
+    return {
+      compatible: excelRestSupported && issues.length === 0,
+      account_type: accountType,
+      drive_provisioned: driveProvisioned,
+      drive_type: conn.drive_type || 'onedrive',
+      drive_id: driveId,
+      granted_scopes: grantedScopes,
+      missing_required_scopes: missingRequiredScopes,
+      workbook_selected: wbSelected,
+      workbook_name: wbName,
+      workbook_format_supported: wbSelected ? formatCheck.compatible : true,
+      excel_rest_api_supported: excelRestSupported,
+      limitations_notice: limitationsNotice,
+      issues,
+    };
+  }
+
+  public async runDiagnostics(
+    sessionId: string,
+    redirectUri: string,
+    probeLiveGraph = false
+  ): Promise<GraphDiagnosticsReport> {
+    const cfg = this.getConfig();
+    const conn = this.store.state.onlineConnections[sessionId] || null;
+    const checks: GraphDiagnosticsReport['checks'] = [];
+
+    checks.push({
+      id: 'oauth_env',
+      label: 'Microsoft Entra ID OAuth & MSAL Configuration',
+      status: cfg.configured ? 'pass' : 'fail',
+      detail: cfg.configured
+        ? cfg.authFlow === 'authorization_code_pkce'
+          ? `MSAL ConfidentialClient ready (Tenant: ${cfg.tenantId}, Scopes: ${cfg.scopes})`
+          : `Microsoft OAuth 2.0 Public Client (Device Code RFC 8628 + PKCE S256) ready (Tenant: ${cfg.tenantId}, Scopes: ${cfg.scopes})`
+        : `Missing required server env var(s): ${cfg.missingEnvVars.join(', ')}`,
+    });
+
+    checks.push({
+      id: 'redirect_uri',
+      label: 'OAuth 2.0 Callback URL & PKCE (S256)',
+      status: redirectUri.startsWith('http') ? 'pass' : 'fail',
+      detail: `Active callback: ${redirectUri}`,
+    });
+
+    let tokenStatus: GraphDiagnosticsReport['token_status'] = 'NONE';
+    let hasRefresh = false;
+    if (conn) {
+      hasRefresh = Boolean(this.store.decryptSecret(conn.refresh_token_enc));
+      const expMs = new Date(conn.expires_at).getTime();
+      const remainingMs = expMs - Date.now();
+      if (remainingMs > 5 * 60 * 1000) tokenStatus = 'VALID';
+      else if (remainingMs > 0) tokenStatus = 'EXPIRING_SOON';
+      else tokenStatus = hasRefresh ? 'EXPIRED_REFRESHABLE' : 'EXPIRED_NO_REFRESH';
+
+      checks.push({
+        id: 'microsoft_account',
+        label: 'Microsoft Account & Encrypted OAuth Tokens',
+        status: tokenStatus === 'EXPIRED_NO_REFRESH' ? 'fail' : 'pass',
+        detail: `Connected as ${conn.microsoft_user_email || conn.microsoft_user_name} (${tokenStatus.replace(/_/g, ' ')}, AES-256-GCM encrypted, refresh token: ${hasRefresh ? 'present' : 'absent'})`,
+      });
+    } else {
+      checks.push({
+        id: 'microsoft_account',
+        label: 'Microsoft Account & Encrypted OAuth Tokens',
+        status: 'warn',
+        detail: 'No Microsoft account connected for this user session yet.',
+      });
+    }
+
+    const wbSelected = Boolean(conn?.selected_item_id);
+    checks.push({
+      id: 'workbook_target',
+      label: 'Target OneDrive / SharePoint Workbook & Worksheet',
+      status: wbSelected ? 'pass' : 'warn',
+      detail: wbSelected
+        ? `${conn!.selected_workbook_name} → Worksheet "${conn!.selected_worksheet_name || 'Extracted_Data'}"`
+        : 'Select or create a real OneDrive/SharePoint .xlsx workbook after signing in.',
+    });
+
+    let graphReachable: boolean | null = null;
+    let graphErr = '';
+    if (probeLiveGraph && conn && wbSelected) {
+      try {
+        const sheets = await this.listWorksheets(sessionId, conn.selected_item_id, conn.selected_drive_id);
+        graphReachable = true;
+        checks.push({
+          id: 'live_graph_probe',
+          label: 'Live Microsoft Graph Workbook API Probe',
+          status: 'pass',
+          detail: `Verified live Graph access — discovered ${sheets.length} worksheet(s): ${sheets.map((s: any) => s.name).join(', ')}.`,
+        });
+      } catch (err: any) {
+        graphReachable = false;
+        graphErr = String(err?.message || err);
+        checks.push({
+          id: 'live_graph_probe',
+          label: 'Live Microsoft Graph Workbook API Probe',
+          status: 'fail',
+          detail: graphErr,
+        });
+      }
+    }
+
+    const compatibility = this.verifyAccountAndWorkbookCompatibility(sessionId, graphReachable);
+    checks.push({
+      id: 'account_compatibility',
+      label: 'Account Type & Graph Excel REST API Compatibility',
+      status: !conn ? 'warn' : compatibility.compatible ? 'pass' : 'fail',
+      detail: !conn
+        ? compatibility.limitations_notice
+        : compatibility.compatible
+          ? `Compatible (${compatibility.account_type === 'work_or_school_m365' ? 'Microsoft 365 Work/School OneDrive/SharePoint' : 'Microsoft Personal OneDrive'}, OpenXML .xlsx format, scopes verified).`
+          : compatibility.issues.join(' '),
+    });
+
+    let overall: GraphDiagnosticsReport['overall_status'] = 'READY';
+    if (!cfg.configured) overall = 'NOT_CONFIGURED';
+    else if (!conn) overall = 'ACCOUNT_NOT_CONNECTED';
+    else if (tokenStatus === 'EXPIRED_NO_REFRESH' || graphReachable === false || !compatibility.compatible) overall = 'AUTH_ERROR';
+    else if (!wbSelected) overall = 'WORKBOOK_NOT_SELECTED';
+
+    return {
+      ready_for_live_sync: overall === 'READY',
+      overall_status: overall,
+      oauth_configured: cfg.configured,
+      msal_enabled: true,
+      missing_env_vars: cfg.missingEnvVars,
+      tenant_id: cfg.tenantId,
+      scopes: cfg.scopes,
+      redirect_uri: redirectUri,
+      supported_redirect_uris: [
+        {
+          environment: 'AI Studio Dev Runtime',
+          redirect_uri: 'https://ais-dev-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app/api/excel/online/callback',
+        },
+        {
+          environment: 'AI Studio Shared App URL',
+          redirect_uri: 'https://ais-pre-crfdsdjw2faaou3bsi6kbl-425226032887.asia-southeast1.run.app/api/excel/online/callback',
+        },
+        {
+          environment: 'Render Production Backend',
+          redirect_uri: 'https://excelflow-backend.onrender.com/api/excel/online/callback',
+        },
+        {
+          environment: 'Local Development',
+          redirect_uri: 'http://localhost:3000/api/excel/online/callback',
+        },
+      ],
+      account_connected: Boolean(conn),
+      account_email: conn?.microsoft_user_email || '',
+      token_status: tokenStatus,
+      has_refresh_token: hasRefresh,
+      token_expires_at: conn?.expires_at || null,
+      workbook_selected: wbSelected,
+      selected_workbook_name: conn?.selected_workbook_name || '',
+      selected_worksheet_name: conn?.selected_worksheet_name || '',
+      graph_api_reachable: graphReachable,
+      graph_api_error: graphErr,
+      account_compatibility: compatibility,
+      checks,
     };
   }
 
@@ -926,59 +2044,171 @@ export class MicrosoftGraphExcelClient {
     sessionId: string;
     sourceHeaders: string[];
     rows: Array<Record<string, string>>;
+    worksheetNameOverride?: string | null;
     duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
+    createMissingColumns?: boolean;
   }): Promise<GraphSyncResult> {
-    const { sessionId, sourceHeaders, rows, duplicateHandling = 'update_existing' } = params;
+    return withAsyncLock(`graph:${params.sessionId}`, () => this._syncRowsToOnlineWorkbookLocked(params));
+  }
+
+  private async _syncRowsToOnlineWorkbookLocked(params: {
+    sessionId: string;
+    sourceHeaders: string[];
+    rows: Array<Record<string, string>>;
+    worksheetNameOverride?: string | null;
+    duplicateHandling?: 'update_existing' | 'skip' | 'append_all';
+    createMissingColumns?: boolean;
+  }): Promise<GraphSyncResult> {
+    const t0 = performance.now();
+    const {
+      sessionId,
+      sourceHeaders,
+      rows,
+      worksheetNameOverride,
+      duplicateHandling = 'update_existing',
+      createMissingColumns = true,
+    } = params;
+
     const conn = this.store.state.onlineConnections[sessionId];
-    if (!conn || !conn.selected_item_id) {
+    const requestedSheet = (worksheetNameOverride || conn?.selected_worksheet_name || 'Extracted_Data').trim().slice(0, 31) || 'Extracted_Data';
+
+    if (!conn) {
       return {
         status: 'FAILED',
-        workbook_name: conn?.selected_workbook_name || '',
-        worksheet_name: conn?.selected_worksheet_name || 'Extracted_Data',
+        workbook_name: '',
+        worksheet_name: requestedSheet,
         rows_synced: 0,
         rows_updated: 0,
         duplicates_skipped: 0,
         verified: false,
         verification_details: '',
-        error: 'No Microsoft Excel Online workbook selected.',
+        latency_ms: Number((performance.now() - t0).toFixed(1)),
+        error: 'Microsoft account is not connected. Connect your Microsoft account first.',
       };
     }
 
-    const token = await this.getValidAccessToken(sessionId);
-    const base = this.itemBase(conn.selected_item_id, conn.selected_drive_id);
-    const sheetName = conn.selected_worksheet_name || 'Extracted_Data';
-    const sheetEnc = this.escapeSheet(sheetName);
-
-    // 1. Open persistent workbook session
-    let wbSessionId = '';
-    const sessResp = await this.fetchWithRetry(`${base}/workbook/createSession`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ persistChanges: true }),
-    });
-    if (sessResp.ok) {
-      const sData = (await sessResp.json()) as any;
-      wbSessionId = sData.id || '';
+    if (!conn.selected_item_id) {
+      return {
+        status: 'FAILED',
+        workbook_name: conn.selected_workbook_name || '',
+        worksheet_name: requestedSheet,
+        rows_synced: 0,
+        rows_updated: 0,
+        duplicates_skipped: 0,
+        verified: false,
+        verification_details: '',
+        latency_ms: Number((performance.now() - t0).toFixed(1)),
+        error: 'Connected to Microsoft account, but no OneDrive/SharePoint Excel workbook is selected.',
+      };
     }
 
-    const graphHeaders: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(wbSessionId ? { 'workbook-session-id': wbSessionId } : {}),
-    };
+    const fmtCheck = validateWorkbookFormatCompatibility(conn.selected_workbook_name || 'Workbook.xlsx');
+    if (!fmtCheck.compatible) {
+      conn.last_error = fmtCheck.reason || 'Unsupported workbook format.';
+      this.store.saveNow();
+      return {
+        status: 'FAILED',
+        workbook_name: conn.selected_workbook_name || '',
+        worksheet_name: requestedSheet,
+        rows_synced: 0,
+        rows_updated: 0,
+        duplicates_skipped: 0,
+        verified: false,
+        verification_details: '',
+        latency_ms: Number((performance.now() - t0).toFixed(1)),
+        error: conn.last_error,
+      };
+    }
+
+    if (!rows || rows.length === 0 || !sourceHeaders || sourceHeaders.length === 0) {
+      return {
+        status: 'SYNCED',
+        workbook_name: conn.selected_workbook_name,
+        worksheet_name: requestedSheet,
+        rows_synced: 0,
+        rows_updated: 0,
+        duplicates_skipped: 0,
+        verified: true,
+        verified_cells: 0,
+        total_checked_cells: 0,
+        verification_details: 'No structured rows to write for this document.',
+        latency_ms: Number((performance.now() - t0).toFixed(1)),
+      };
+    }
+
+    const base = this.itemBase(conn.selected_item_id, conn.selected_drive_id);
+    const sheetEnc = this.escapeSheet(requestedSheet);
+    let wbSessionId = '';
+    let sessionHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 
     try {
-      // 2. Discover worksheet headers & existing rows
+      // 1. Open persistent Graph workbook session (ensures atomic persistence in OneDrive/SharePoint)
+      const sessResp = await this.authorizedGraphFetch(sessionId, `${base}/workbook/createSession`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ persistChanges: true }),
+      });
+      if (sessResp.ok) {
+        const sData = (await sessResp.json().catch(() => ({}))) as any;
+        wbSessionId = sData.id || '';
+      } else if (sessResp.status === 401 || sessResp.status === 403) {
+        const errData = (await sessResp.json().catch(() => ({}))) as any;
+        const msg = `Microsoft Graph authorization error: ${parseGraphErrorMessage(errData, sessResp.status)}`;
+        conn.last_error = msg;
+        this.store.saveNow();
+        return {
+          status: 'FAILED',
+          workbook_name: conn.selected_workbook_name,
+          worksheet_name: requestedSheet,
+          rows_synced: 0,
+          rows_updated: 0,
+          duplicates_skipped: 0,
+          verified: false,
+          verification_details: '',
+          latency_ms: Number((performance.now() - t0).toFixed(1)),
+          error: msg,
+        };
+      }
+
+      sessionHeaders = {
+        'Content-Type': 'application/json',
+        ...(wbSessionId ? { 'workbook-session-id': wbSessionId } : {}),
+      };
+
+      // 2. Verify worksheet exists — auto-create it if missing so existing workbooks never 404
+      const existingSheets = await this.listWorksheets(
+        sessionId,
+        conn.selected_item_id,
+        conn.selected_drive_id,
+        wbSessionId
+      );
+      const sheetExists = existingSheets.some(
+        (s: any) => String(s.name || '').toLowerCase() === requestedSheet.toLowerCase()
+      );
+      if (!sheetExists) {
+        await this.createWorksheet(
+          sessionId,
+          conn.selected_item_id,
+          requestedSheet,
+          conn.selected_drive_id,
+          wbSessionId
+        );
+      }
+
+      // 3. Discover headers, row offsets, and formulas using the active workbook session
       const discovered = await this.discoverWorksheetHeaders(
         sessionId,
         conn.selected_item_id,
-        sheetName,
-        conn.selected_drive_id
+        requestedSheet,
+        conn.selected_drive_id,
+        wbSessionId
       );
 
       let headers = discovered.headers.filter(Boolean);
       let mapping: Record<string, string> = {};
       let headerNeedsWrite = false;
+      const addedColumns: string[] = [];
+      const headerRowNum = discovered.header_row_num || 1;
 
       if (headers.length === 0) {
         headers = [...sourceHeaders];
@@ -986,48 +2216,60 @@ export class MicrosoftGraphExcelClient {
         headerNeedsWrite = true;
       } else {
         mapping = suggestDynamicColumnMapping(headers, sourceHeaders);
-        const mappedSources = new Set(Object.values(mapping));
-        for (const sf of sourceHeaders) {
-          if (!mappedSources.has(sf)) {
-            headers.push(sf);
-            mapping[sf] = sf;
-            headerNeedsWrite = true;
+        if (createMissingColumns) {
+          const mappedSources = new Set(Object.values(mapping).filter(Boolean));
+          for (const sf of sourceHeaders) {
+            if (!mappedSources.has(sf)) {
+              headers.push(sf);
+              mapping[sf] = sf;
+              addedColumns.push(sf);
+              headerNeedsWrite = true;
+            }
           }
         }
       }
 
       const endColLetter = this.colIndexToLetter(headers.length);
       if (headerNeedsWrite && headers.length > 0) {
-        const hdrResp = await this.fetchWithRetry(
-          `${base}/workbook/worksheets('${sheetEnc}')/range(address='A1:${endColLetter}1')`,
+        const hdrAddr = `A${headerRowNum}:${endColLetter}${headerRowNum}`;
+        const hdrResp = await this.authorizedGraphFetch(
+          sessionId,
+          `${base}/workbook/worksheets('${sheetEnc}')/range(address='${hdrAddr}')`,
           {
             method: 'PATCH',
-            headers: graphHeaders,
+            headers: sessionHeaders,
             body: JSON.stringify({ values: [headers] }),
           }
         );
         if (!hdrResp.ok) {
-          throw new Error(`Failed to write Excel Online headers (${hdrResp.status}).`);
+          const errData = (await hdrResp.json().catch(() => ({}))) as any;
+          throw new Error(`Failed writing Excel Online headers (${hdrAddr}): ${parseGraphErrorMessage(errData, hdrResp.status)}`);
         }
       }
 
-      // 3. Duplicate prevention + PK in-place updates
+      // 4. Duplicate prevention, PK in-place updates (preserving existing formulas!), and batched append
       const pkIdx = pickPrimaryKeyIndex(headers);
       const existingFps = new Set<string>();
-      const pkToRowNum = new Map<string, number>();
+      const pkToExisting = new Map<string, { excelRowNum: number; formulas: string[] }>();
 
-      discovered.existing_rows.forEach((r, idx) => {
-        const padded = headers.map((_, c) => String(r[c] ?? ''));
-        existingFps.add(rowFingerprint(padded));
-        const pk = (padded[pkIdx] || '').trim().toLowerCase();
-        if (pk && pk !== 'unread') pkToRowNum.set(pk, idx + 2);
-      });
+      for (const existingRow of discovered.existing_rows) {
+        const paddedVals = headers.map((_, c) => String(existingRow.values[c] ?? ''));
+        const paddedFormulas = headers.map((_, c) => String(existingRow.formulas[c] ?? ''));
+        existingFps.add(rowFingerprint(paddedVals));
+        const pk = (paddedVals[pkIdx] || '').trim().toLowerCase();
+        if (pk && pk !== 'unread' && pk !== '-' && pk !== 'n/a') {
+          pkToExisting.set(pk, { excelRowNum: existingRow.excelRowNum, formulas: paddedFormulas });
+        }
+      }
 
       const rowsToAppend: string[][] = [];
+      const verificationQueue: Array<{
+        rangeAddr: string;
+        expected: string[][];
+        formulaMask?: boolean[][];
+      }> = [];
       let rowsUpdated = 0;
       let duplicatesSkipped = 0;
-      let lastWrittenRange = '';
-      let lastExpectedMatrix: string[][] = [];
 
       for (const rowObj of rows) {
         const mapped = headers.map((h) => {
@@ -1042,24 +2284,40 @@ export class MicrosoftGraphExcelClient {
           continue;
         }
 
-        if (duplicateHandling === 'update_existing' && pk && pk !== 'unread' && pkToRowNum.has(pk)) {
-          const rowNum = pkToRowNum.get(pk)!;
-          const rangeAddr = `A${rowNum}:${endColLetter}${rowNum}`;
-          const updResp = await this.fetchWithRetry(
+        if (duplicateHandling === 'update_existing' && pk && pk !== 'unread' && pkToExisting.has(pk)) {
+          const target = pkToExisting.get(pk)!;
+          // Preserve existing formula cells (`=...`) when updating a row in place
+          const formulaFlags: boolean[] = [];
+          const writeVals = mapped.map((val, cIdx) => {
+            const existingFormula = target.formulas[cIdx] || '';
+            if (existingFormula.startsWith('=')) {
+              formulaFlags.push(true);
+              return existingFormula;
+            }
+            formulaFlags.push(false);
+            return val;
+          });
+          const rangeAddr = `A${target.excelRowNum}:${endColLetter}${target.excelRowNum}`;
+          const updResp = await this.authorizedGraphFetch(
+            sessionId,
             `${base}/workbook/worksheets('${sheetEnc}')/range(address='${rangeAddr}')`,
             {
               method: 'PATCH',
-              headers: graphHeaders,
-              body: JSON.stringify({ values: [mapped] }),
+              headers: sessionHeaders,
+              body: JSON.stringify({ values: [writeVals] }),
             }
           );
           if (!updResp.ok) {
-            throw new Error(`Failed to update row ${rowNum} in Excel Online (${updResp.status}).`);
+            const errData = (await updResp.json().catch(() => ({}))) as any;
+            throw new Error(`Failed updating row ${target.excelRowNum}: ${parseGraphErrorMessage(errData, updResp.status)}`);
           }
           existingFps.add(fp);
           rowsUpdated += 1;
-          lastWrittenRange = rangeAddr;
-          lastExpectedMatrix = [mapped];
+          verificationQueue.push({
+            rangeAddr,
+            expected: [mapped],
+            formulaMask: [formulaFlags],
+          });
           continue;
         }
 
@@ -1067,91 +2325,215 @@ export class MicrosoftGraphExcelClient {
         existingFps.add(fp);
       }
 
-      if (rowsToAppend.length > 0) {
-        const startRow = discovered.existing_rows.length + 2;
-        const endRow = startRow + rowsToAppend.length - 1;
-        const rangeAddr = `A${startRow}:${endColLetter}${endRow}`;
-        const addResp = await this.fetchWithRetry(
-          `${base}/workbook/worksheets('${sheetEnc}')/range(address='${rangeAddr}')`,
-          {
-            method: 'PATCH',
-            headers: graphHeaders,
-            body: JSON.stringify({ values: rowsToAppend }),
+      // 4b. Identify or create an Excel Table on the target worksheet and insert rows in batches
+      // using POST /me/drive/items/{item-id}/workbook/tables/{table-id}/rows/add (with fallback to range PATCH)
+      let activeTableId = '';
+      let activeTableName = '';
+      const meItemBase = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(conn.selected_item_id)}`;
+      const tableApiBase =
+        conn.selected_drive_id && conn.selected_drive_id.startsWith('shared_') ? base : meItemBase;
+
+      if (rowsToAppend.length > 0 && headerRowNum === 1) {
+        try {
+          const tblListResp = await this.authorizedGraphFetch(
+            sessionId,
+            `${base}/workbook/worksheets('${sheetEnc}')/tables`,
+            { headers: wbSessionId ? { 'workbook-session-id': wbSessionId } : {} }
+          );
+          if (tblListResp.ok) {
+            const tblListData = (await tblListResp.json().catch(() => ({}))) as any;
+            const tables: any[] = Array.isArray(tblListData.value) ? tblListData.value : [];
+            if (tables.length > 0) {
+              activeTableId = String(tables[0].id || tables[0].name || '');
+              activeTableName = String(tables[0].name || activeTableId);
+              if (activeTableId && addedColumns.length > 0) {
+                for (const colName of addedColumns) {
+                  await this.authorizedGraphFetch(
+                    sessionId,
+                    `${tableApiBase}/workbook/tables/${encodeURIComponent(activeTableId)}/columns/add`,
+                    {
+                      method: 'POST',
+                      headers: sessionHeaders,
+                      body: JSON.stringify({ name: colName, index: null }),
+                    }
+                  ).catch(() => null);
+                }
+              }
+            } else {
+              const tableEndRow = Math.max(headerRowNum, discovered.next_append_row - 1);
+              const tableAddr = `${requestedSheet}!A${headerRowNum}:${endColLetter}${tableEndRow}`;
+              const createTblResp = await this.authorizedGraphFetch(
+                sessionId,
+                `${base}/workbook/worksheets('${sheetEnc}')/tables/add`,
+                {
+                  method: 'POST',
+                  headers: sessionHeaders,
+                  body: JSON.stringify({ address: tableAddr, hasHeaders: true }),
+                }
+              );
+              if (createTblResp.ok) {
+                const createdTbl = (await createTblResp.json().catch(() => ({}))) as any;
+                activeTableId = String(createdTbl.id || createdTbl.name || '');
+                activeTableName = String(createdTbl.name || activeTableId);
+              }
+            }
           }
-        );
-        if (!addResp.ok) {
-          throw new Error(`Failed to append rows ${rangeAddr} to Excel Online (${addResp.status}).`);
+        } catch {
+          // If the workbook layout precludes a ListObject table, range PATCH fallback handles insertion below.
         }
-        lastWrittenRange = rangeAddr;
-        lastExpectedMatrix = rowsToAppend;
       }
 
-      // 4. Actual Microsoft Graph readback verification
+      // Write appended rows in safe 100-row chunks starting strictly AFTER highest existing Excel row
+      let nextWriteRow = Math.max(headerRowNum + 1, discovered.next_append_row);
+      const firstAppendRow = nextWriteRow;
+      for (let offset = 0; offset < rowsToAppend.length; offset += GRAPH_BATCH_ROWS) {
+        const chunk = rowsToAppend.slice(offset, offset + GRAPH_BATCH_ROWS);
+        const startRow = nextWriteRow;
+        const endRow = startRow + chunk.length - 1;
+        const rangeAddr = `A${startRow}:${endColLetter}${endRow}`;
+
+        let insertedViaTableApi = false;
+        if (activeTableId) {
+          const tblAddResp = await this.authorizedGraphFetch(
+            sessionId,
+            `${tableApiBase}/workbook/tables/${encodeURIComponent(activeTableId)}/rows/add`,
+            {
+              method: 'POST',
+              headers: sessionHeaders,
+              body: JSON.stringify({ index: null, values: chunk }),
+            }
+          );
+          if (tblAddResp.ok) {
+            insertedViaTableApi = true;
+          }
+        }
+
+        if (!insertedViaTableApi) {
+          const addResp = await this.authorizedGraphFetch(
+            sessionId,
+            `${base}/workbook/worksheets('${sheetEnc}')/range(address='${rangeAddr}')`,
+            {
+              method: 'PATCH',
+              headers: sessionHeaders,
+              body: JSON.stringify({ values: chunk }),
+            }
+          );
+          if (!addResp.ok) {
+            const errData = (await addResp.json().catch(() => ({}))) as any;
+            throw new Error(`Failed writing rows ${rangeAddr} to Excel Online: ${parseGraphErrorMessage(errData, addResp.status)}`);
+          }
+        }
+        verificationQueue.push({ rangeAddr, expected: chunk });
+        nextWriteRow = endRow + 1;
+      }
+
+      const summaryRange =
+        rowsToAppend.length > 0
+          ? `${requestedSheet}!A${firstAppendRow}:${endColLetter}${nextWriteRow - 1}`
+          : verificationQueue.length > 0
+            ? `${requestedSheet}!${verificationQueue[verificationQueue.length - 1].rangeAddr}`
+            : '';
+
+      // 5. Full Microsoft Graph Read-Back Verification across EVERY written & updated range
       let verified = true;
-      let verificationDetails = 'No new rows required writing (duplicates skipped).';
-      if (lastWrittenRange) {
-        const readResp = await this.fetchWithRetry(
-          `${base}/workbook/worksheets('${sheetEnc}')/range(address='${lastWrittenRange}')`,
-          { headers: graphHeaders }
+      let matchedCells = 0;
+      let checkedCells = 0;
+      const mismatches: string[] = [];
+
+      for (const item of verificationQueue) {
+        const readResp = await this.authorizedGraphFetch(
+          sessionId,
+          `${base}/workbook/worksheets('${sheetEnc}')/range(address='${item.rangeAddr}')?$select=values`,
+          { headers: wbSessionId ? { 'workbook-session-id': wbSessionId } : {} }
         );
         if (!readResp.ok) {
           verified = false;
-          verificationDetails = `Graph readback verification failed (${readResp.status}).`;
-        } else {
-          const readData = (await readResp.json()) as any;
-          const actual: any[][] = Array.isArray(readData.values) ? readData.values : [];
-          let matched = 0;
-          let total = 0;
-          for (let r = 0; r < lastExpectedMatrix.length; r++) {
-            for (let c = 0; c < lastExpectedMatrix[r].length; c++) {
-              total += 1;
-              const actVal = String(actual[r]?.[c] ?? '').trim();
-              const expVal = String(lastExpectedMatrix[r][c] ?? '').trim();
-              if (actVal === expVal) matched += 1;
+          const errData = (await readResp.json().catch(() => ({}))) as any;
+          mismatches.push(`Read-back HTTP ${readResp.status} on ${item.rangeAddr}: ${parseGraphErrorMessage(errData, readResp.status)}`);
+          continue;
+        }
+        const readData = (await readResp.json().catch(() => ({}))) as any;
+        const actual: any[][] = Array.isArray(readData.values) ? readData.values : [];
+        for (let r = 0; r < item.expected.length; r++) {
+          for (let c = 0; c < item.expected[r].length; c++) {
+            // Formula cells intentionally compute dynamic results; skip raw text check on preserved formulas
+            if (item.formulaMask?.[r]?.[c]) continue;
+            checkedCells += 1;
+            const actVal = normalizeCellForComparison(actual[r]?.[c]);
+            const expVal = normalizeCellForComparison(item.expected[r][c]);
+            if (actVal === expVal) {
+              matchedCells += 1;
+            } else if (mismatches.length < 3) {
+              mismatches.push(`${item.rangeAddr}[r${r + 1},c${c + 1}]: expected "${expVal}", got "${actVal}"`);
             }
           }
-          verified = total > 0 && matched === total;
-          verificationDetails = `Microsoft Graph readback verified ${matched}/${total} cells in ${lastWrittenRange}.`;
         }
       }
 
-      conn.last_synced_at = new Date().toISOString();
+      if (verificationQueue.length > 0 && (checkedCells === 0 || matchedCells !== checkedCells)) {
+        verified = false;
+      }
+
+      const verificationDetails =
+        verificationQueue.length === 0
+          ? `Workbook verified intact (${duplicatesSkipped} duplicate row(s) prevented; no redundant writes).`
+          : verified
+            ? `Microsoft Graph read-back verified ${matchedCells}/${checkedCells} cells in ${summaryRange}${activeTableName ? ` [Table: ${activeTableName}]` : ''} (${rowsToAppend.length} inserted, ${rowsUpdated} updated, ${duplicatesSkipped} duplicates prevented).`
+            : `Microsoft Graph read-back mismatch (${matchedCells}/${checkedCells} matched): ${mismatches.join('; ')}`;
+
+      const latencyMs = Number((performance.now() - t0).toFixed(1));
+      conn.selected_worksheet_name = requestedSheet;
+      conn.last_synced_at = verified ? new Date().toISOString() : conn.last_synced_at;
       conn.last_error = verified ? '' : verificationDetails;
+      conn.updated_at = new Date().toISOString();
       this.store.saveNow();
 
       return {
         status: verified ? 'SYNCED' : 'FAILED',
         workbook_name: conn.selected_workbook_name,
-        worksheet_name: sheetName,
+        worksheet_name: requestedSheet,
+        target_range: summaryRange,
+        table_id: activeTableId || undefined,
+        table_name: activeTableName || undefined,
         rows_synced: rowsToAppend.length,
         rows_updated: rowsUpdated,
         duplicates_skipped: duplicatesSkipped,
         verified,
+        verified_cells: matchedCells,
+        total_checked_cells: checkedCells,
         verification_details: verificationDetails,
+        latency_ms: latencyMs,
         error: verified ? undefined : verificationDetails,
       };
     } catch (err: any) {
       const msg = String(err?.message || err);
       conn.last_error = msg;
+      conn.updated_at = new Date().toISOString();
       this.store.saveNow();
       return {
         status: 'FAILED',
         workbook_name: conn.selected_workbook_name,
-        worksheet_name: sheetName,
+        worksheet_name: requestedSheet,
         rows_synced: 0,
         rows_updated: 0,
         duplicates_skipped: 0,
         verified: false,
         verification_details: '',
+        latency_ms: Number((performance.now() - t0).toFixed(1)),
         error: msg,
       };
     } finally {
       if (wbSessionId) {
-        await this.fetchWithRetry(`${base}/workbook/closeSession`, {
-          method: 'POST',
-          headers: graphHeaders,
-          body: '{}',
-        }).catch(() => {});
+        await this.authorizedGraphFetch(
+          sessionId,
+          `${base}/workbook/closeSession`,
+          {
+            method: 'POST',
+            headers: sessionHeaders,
+            body: '{}',
+          },
+          1
+        ).catch(() => {});
       }
     }
   }

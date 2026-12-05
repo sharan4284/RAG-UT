@@ -1,16 +1,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Table2, RefreshCw, Download, Search, ArrowUpDown, AlertTriangle, ExternalLink, RotateCw
+  Table2, RefreshCw, Download, Search, ArrowUpDown, AlertTriangle, ExternalLink, RotateCw, Cloud, HardDrive
 } from 'lucide-react';
 import {
-  previewExcelWorkbook, getDashboardSummary, listConnectedWorkbooks,
+  previewExcelWorkbook, previewExcelOnlineWorkbook, getDashboardSummary, listConnectedWorkbooks,
   downloadActiveExcel, downloadActiveCsv, openWorkbookInDesktop,
-  autoConnectExcel, listDocuments, updateExcelWorkbook, formatApiError
+  autoConnectExcel, listDocuments, updateExcelWorkbook, triggerUnifiedSync, formatApiError
 } from '../services/api';
 
 export default function ExcelPreviewPage() {
   const [dash, setDash] = useState(null);
+  const [sourceMode, setSourceMode] = useState('auto'); // 'auto' | 'online' | 'local'
   const [workbooks, setWorkbooks] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [grid, setGrid] = useState(null);
@@ -25,7 +26,7 @@ export default function ExcelPreviewPage() {
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState(null);
 
-  const loadPreview = async (overridePath = null, overrideSheet = null) => {
+  const loadPreview = async (overridePath = null, overrideSheet = null, overrideMode = null) => {
     try {
       setLoading(true);
       setBanner(null);
@@ -47,15 +48,28 @@ export default function ExcelPreviewPage() {
       setWorkbooks(wbs);
       setDocuments(docs);
 
-      const pathToRead = overridePath ?? (selectedPath || d.workbook_path || '');
-      const sheetToRead = overrideSheet ?? (selectedSheet || d.worksheet_name || '');
-      if (pathToRead) {
-        setSelectedPath(pathToRead);
-        const g = await previewExcelWorkbook(pathToRead, sheetToRead || null, 1000);
+      const onlineReady = Boolean(d?.excel_online?.connected && d?.excel_online?.workbook_selected);
+      const effectiveMode =
+        overrideMode ||
+        (sourceMode === 'auto' ? (onlineReady ? 'online' : 'local') : sourceMode);
+      if (sourceMode === 'auto') setSourceMode(effectiveMode);
+
+      if (effectiveMode === 'online' && onlineReady) {
+        const sheetToRead = overrideSheet ?? (selectedSheet || d.excel_online.worksheet_name || '');
+        const g = await previewExcelOnlineWorkbook(sheetToRead || null, 1000);
         setGrid(g);
         setSelectedSheet(g.active_sheet || sheetToRead);
       } else {
-        setGrid(null);
+        const pathToRead = overridePath ?? (selectedPath || d.workbook_path || '');
+        const sheetToRead = overrideSheet ?? (selectedSheet || d.worksheet_name || '');
+        if (pathToRead) {
+          setSelectedPath(pathToRead);
+          const g = await previewExcelWorkbook(pathToRead, sheetToRead || null, 1000);
+          setGrid(g);
+          setSelectedSheet(g.active_sheet || sheetToRead);
+        } else {
+          setGrid(null);
+        }
       }
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });
@@ -67,6 +81,12 @@ export default function ExcelPreviewPage() {
   useEffect(() => {
     loadPreview();
   }, []);
+
+  const handleSwitchMode = (nextMode) => {
+    setSourceMode(nextMode);
+    setSelectedSheet('');
+    loadPreview(null, '', nextMode);
+  };
 
   const handleSort = (colIdx) => {
     if (sortCol === colIdx) {
@@ -85,18 +105,33 @@ export default function ExcelPreviewPage() {
     }
     try {
       setBusy(true);
-      const res = await updateExcelWorkbook({
-        document_id: latestDoc.id,
-        file_path: selectedPath || dash?.workbook_path || null,
-        worksheet_name: selectedSheet || dash?.worksheet_name || null,
-        include_unapproved: true,
-        force_incompatible_columns: true,
-      });
-      setBanner({
-        type: 'success',
-        text: `Regenerated "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated).`,
-      });
-      await loadPreview(res.file_path, res.worksheet_name);
+      if (sourceMode === 'online' && dash?.excel_online?.connected && dash?.excel_online?.workbook_selected) {
+        const res = await triggerUnifiedSync({
+          document_id: latestDoc.id,
+          destinations: ['online'],
+          target_worksheet: selectedSheet || dash.excel_online.worksheet_name || null,
+          force: true,
+        });
+        const o = res?.destinations?.online;
+        setBanner({
+          type: o?.status === 'SYNCED' ? 'success' : 'danger',
+          text: o?.verification_details || o?.error || `Microsoft Excel Online sync: ${o?.status}`,
+        });
+        await loadPreview(null, o?.worksheet_name || selectedSheet, 'online');
+      } else {
+        const res = await updateExcelWorkbook({
+          document_id: latestDoc.id,
+          file_path: selectedPath || dash?.workbook_path || null,
+          worksheet_name: selectedSheet || dash?.worksheet_name || null,
+          include_unapproved: true,
+          force_incompatible_columns: true,
+        });
+        setBanner({
+          type: 'success',
+          text: `Updated local backup "${res.workbook_name}" (${res.rows_added ?? 0} added, ${res.rows_updated ?? 0} updated).`,
+        });
+        await loadPreview(res.file_path, res.worksheet_name, 'local');
+      }
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });
     } finally {
@@ -143,37 +178,60 @@ export default function ExcelPreviewPage() {
     return cnt;
   }, [filteredRows, grid]);
 
+  const onlineReady = Boolean(dash?.excel_online?.connected && dash?.excel_online?.workbook_selected);
+  const isOnlineGrid = grid?.source === 'microsoft_graph_live';
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h2 className="page-title">Excel Spreadsheet Preview</h2>
           <p className="page-desc">
-            Inspect live Excel rows and columns, search, filter, sort, highlight missing values, regenerate, and download `.xlsx` or `.csv`.
+            Inspect live rows read back directly from Microsoft Excel Online (Graph API) or from optional local backup workbooks.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn btn-secondary" onClick={() => loadPreview()} disabled={loading || busy}>
+          <button
+            className={`btn btn-sm ${sourceMode === 'online' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => handleSwitchMode('online')}
+            disabled={!onlineReady || loading}
+            title={onlineReady ? 'Read live rows from OneDrive/SharePoint via Graph API' : 'Connect Microsoft Excel Online first'}
+          >
+            <Cloud size={14} /> Microsoft Excel Online
+          </button>
+          <button
+            className={`btn btn-sm ${sourceMode !== 'online' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => handleSwitchMode('local')}
+            disabled={loading}
+          >
+            <HardDrive size={14} /> Local Backup (.xlsx)
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={() => loadPreview()} disabled={loading || busy}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
-          <button className="btn btn-secondary" onClick={handleRegenerateLatest} disabled={busy || documents.length === 0}>
-            <RotateCw size={15} /> Regenerate Excel
+          <button className="btn btn-secondary btn-sm" onClick={handleRegenerateLatest} disabled={busy || documents.length === 0}>
+            <RotateCw size={15} /> {sourceMode === 'online' ? 'Re-Sync Online' : 'Regenerate Backup'}
           </button>
-          {grid && (
+          {grid && !isOnlineGrid && (
             <>
               <button
-                className="btn btn-primary"
+                className="btn btn-primary btn-sm"
                 onClick={() => downloadActiveExcel(grid.file_path, grid.workbook_name).catch((e) => setBanner({ type: 'danger', text: formatApiError(e) }))}
               >
                 <Download size={15} /> Download XLSX
               </button>
               <button
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => downloadActiveCsv(grid.file_path, grid.active_sheet, `${grid.workbook_name}.csv`).catch((e) => setBanner({ type: 'danger', text: formatApiError(e) }))}
               >
                 <Download size={15} /> Download CSV
               </button>
             </>
+          )}
+          {isOnlineGrid && grid?.web_url && (
+            <a href={grid.web_url} target="_blank" rel="noopener noreferrer" className="btn btn-primary btn-sm" style={{ textDecoration: 'none' }}>
+              <ExternalLink size={14} /> Open in Excel Online
+            </a>
           )}
         </div>
       </div>
@@ -182,25 +240,27 @@ export default function ExcelPreviewPage() {
 
       <div className="card" style={{ marginBottom: 18 }}>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div style={{ minWidth: 220, flex: 1 }}>
-            <label className="field-label">Workbook</label>
-            <select
-              className="input"
-              value={selectedPath}
-              onChange={(e) => loadPreview(e.target.value, null)}
-            >
-              <option value="">-- Select Connected Workbook --</option>
-              {workbooks.map((w) => (
-                <option key={w.id} value={w.file_path}>{w.workbook_name}</option>
-              ))}
-            </select>
-          </div>
+          {sourceMode !== 'online' && (
+            <div style={{ minWidth: 220, flex: 1 }}>
+              <label className="field-label">Local Backup Workbook</label>
+              <select
+                className="input"
+                value={selectedPath}
+                onChange={(e) => loadPreview(e.target.value, null, 'local')}
+              >
+                <option value="">-- Select Local Backup Workbook --</option>
+                {workbooks.map((w) => (
+                  <option key={w.id} value={w.file_path}>{w.workbook_name}</option>
+                ))}
+              </select>
+            </div>
+          )}
           <div style={{ minWidth: 160 }}>
             <label className="field-label">Worksheet</label>
             <select
               className="input"
               value={selectedSheet}
-              onChange={(e) => loadPreview(selectedPath, e.target.value)}
+              onChange={(e) => loadPreview(selectedPath, e.target.value, sourceMode)}
               disabled={!grid?.sheet_names?.length}
             >
               {(grid?.sheet_names || []).map((sn) => (
@@ -241,7 +301,7 @@ export default function ExcelPreviewPage() {
               />
             </div>
           )}
-          {grid?.file_path && (
+          {!isOnlineGrid && grid?.file_path && (
             <button
               className="btn btn-secondary btn-sm"
               onClick={() => openWorkbookInDesktop(grid.file_path).catch((e) => setBanner({ type: 'danger', text: formatApiError(e) }))}
@@ -254,8 +314,12 @@ export default function ExcelPreviewPage() {
 
       {!grid ? (
         <div className="card empty-state">
-          <p style={{ marginBottom: 12 }}>No Excel workbook selected yet.</p>
-          <Link to="/excel" className="btn btn-primary btn-sm">Connect or Create Excel Workbook</Link>
+          <p style={{ marginBottom: 12 }}>
+            {sourceMode === 'online'
+              ? 'Microsoft Excel Online is not connected or no OneDrive workbook is selected yet.'
+              : 'No Excel workbook selected yet.'}
+          </p>
+          <Link to="/excel" className="btn btn-primary btn-sm">Connect Microsoft Excel Online</Link>
         </div>
       ) : (
         <div className="card">
@@ -265,6 +329,9 @@ export default function ExcelPreviewPage() {
               {grid.workbook_name} · {grid.active_sheet}
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <span className={`badge ${isOnlineGrid ? 'badge-success' : 'badge-neutral'}`}>
+                {isOnlineGrid ? 'Live Microsoft Graph Read-Back' : 'Local Backup (.xlsx)'}
+              </span>
               <span className="badge badge-neutral">Showing {filteredRows.length} / {grid.total_rows} rows</span>
               <span className="badge badge-neutral">{grid.headers?.length || 0} columns</span>
               {missingCellCount > 0 && (
@@ -276,7 +343,7 @@ export default function ExcelPreviewPage() {
 
           {!grid.headers?.length ? (
             <div className="empty-state">
-              Worksheet <strong>{grid.active_sheet}</strong> is empty. Upload a PDF/DOCX/CSV or click <strong>Regenerate Excel</strong> above to populate rows.
+              Worksheet <strong>{grid.active_sheet}</strong> is empty. Upload a PDF/DOCX/image or click <strong>Re-Sync</strong> above to populate rows.
             </div>
           ) : (
             <div className="table-wrap" style={{ maxHeight: 540, overflow: 'auto' }}>

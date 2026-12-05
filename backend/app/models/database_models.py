@@ -305,7 +305,7 @@ class UserSettings(Base):
     use_excel_com_when_closed: bool = Column(Boolean, nullable=False, default=False)
     excel_disconnected: bool = Column(Boolean, nullable=False, default=False)
     auto_sync_desktop: bool = Column(Boolean, nullable=False, default=True)
-    auto_sync_online: bool = Column(Boolean, nullable=False, default=False)
+    auto_sync_online: bool = Column(Boolean, nullable=False, default=True)
     updated_at: datetime.datetime = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
