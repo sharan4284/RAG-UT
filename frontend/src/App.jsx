@@ -190,7 +190,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-name">ExcelFlow</div>
-            <div className="brand-tag">RAG Document → Excel</div>
+            <div className="brand-tag">RAG Automation Platform</div>
           </div>
         </Link>
 

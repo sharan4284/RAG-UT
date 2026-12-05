@@ -1140,14 +1140,30 @@ class ExcelOnlineService:
             rows_to_update: List[Tuple[int, List[Any], List[Any], List[bool]]] = []
             duplicates_skipped = 0
 
-            def _sanitize_for_graph(val: Any) -> str:
+            def _sanitize_for_graph(val: Any, header_name: str = "") -> Any:
                 if val is None:
                     return ""
+                if isinstance(val, bool):
+                    return "TRUE" if val else "FALSE"
+                if isinstance(val, (int, float)):
+                    return val
                 s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", str(val)).strip()
                 if not s:
                     return ""
                 if len(s) > 32000:
                     s = s[:32000]
+                h_low = (header_name or "").strip().lower()
+                is_id_col = any(tok in h_low for tok in ("id", "code", "phone", "zip", "pin", "account", "reference", "timestamp", "date"))
+                cleaned_num = s.replace(",", "").strip("$€£₹ ")
+                if not is_id_col and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned_num):
+                    # Preserve leading-zero codes (e.g. "0045") as text
+                    int_part = cleaned_num.lstrip("+-").split(".")[0]
+                    if not (len(int_part) > 1 and int_part.startswith("0")):
+                        try:
+                            f = float(cleaned_num)
+                            return int(f) if f.is_integer() and "." not in cleaned_num else round(f, 4)
+                        except ValueError:
+                            pass
                 is_num = bool(re.match(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$", s))
                 if not is_num and s[0] in ("=", "+", "-", "@"):
                     s = re.sub(r"^[=+\-@]+\s*", "", s).strip() or "-"
@@ -1160,7 +1176,7 @@ class ExcelOnlineService:
                 for h in final_headers:
                     src_k = effective_mapping.get(h) or h
                     val = dr.get(src_k, dr.get(h, ""))
-                    row_vals.append(_sanitize_for_graph(val))
+                    row_vals.append(_sanitize_for_graph(val, h))
                 sig = _row_signature(row_vals)
                 if duplicate_handling not in ("allow_duplicates", "append_all") and sig in existing_sigs:
                     duplicates_skipped += 1
@@ -1309,6 +1325,53 @@ class ExcelOnlineService:
                 target_range = f"{target_sheet}!A{first_append_row}:{end_col}{first_append_row + rows_added - 1}"
             elif verification_queue:
                 target_range = f"{target_sheet}!{verification_queue[-1][0]}"
+
+            # Best-effort formal formatting, alignment, freeze-top-row & auto-fit columns in Excel Online
+            try:
+                last_used_row = max(header_row_1based, first_append_row + rows_added - 1 if rows_added > 0 else highest_nonempty_row_1based)
+                if write_headers:
+                    hdr_fmt_rng = f"A{header_row_1based}:{end_col}{header_row_1based}"
+                    await self._graph_request(
+                        db, conn, "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{hdr_fmt_rng}')/format",
+                        json_body={"horizontalAlignment": "Center", "verticalAlignment": "Center", "wrapText": True},
+                        extra_headers=sess_headers,
+                    )
+                    await self._graph_request(
+                        db, conn, "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{hdr_fmt_rng}')/format/fill",
+                        json_body={"color": "#1E3A8A"},
+                        extra_headers=sess_headers,
+                    )
+                    await self._graph_request(
+                        db, conn, "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{hdr_fmt_rng}')/format/font",
+                        json_body={"bold": True, "color": "#FFFFFF", "size": 11},
+                        extra_headers=sess_headers,
+                    )
+                    if header_row_1based == 1:
+                        await self._graph_request(
+                            db, conn, "POST",
+                            f"{base}/workbook/worksheets('{esc_sheet}')/freezePanes/freezeRows",
+                            json_body={"count": 1},
+                            extra_headers=sess_headers,
+                        )
+                if rows_added > 0 or rows_updated > 0:
+                    full_rng = f"A{header_row_1based}:{end_col}{last_used_row}"
+                    await self._graph_request(
+                        db, conn, "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{full_rng}')/format",
+                        json_body={"verticalAlignment": "Center", "wrapText": True},
+                        extra_headers=sess_headers,
+                    )
+                    await self._graph_request(
+                        db, conn, "POST",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='{full_rng}')/format/autofitColumns",
+                        json_body={},
+                        extra_headers=sess_headers,
+                    )
+            except Exception as fmt_exc:
+                logger.debug("Non-fatal Excel Online formatting note: %s", fmt_exc)
 
             def _norm_cell(v: Any) -> str:
                 if v is None:

@@ -83,14 +83,14 @@ export default function DashboardPage() {
       <div className="hero-banner">
         <div style={{ minWidth: 260, flex: '1 1 420px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-            <span className="badge badge-info">ExcelFlow Workspace</span>
+            <span className="badge badge-info">ExcelFlow · RAG Automation</span>
             <span className={`badge ${step1Done ? 'badge-success' : 'badge-neutral'}`}>
               {step1Done ? 'Graph Live Sync Ready' : 'Cloud & Local Ready'}
             </span>
           </div>
-          <h2 className="hero-title">Turn Documents &amp; Railway Signals into Live Excel Sheets</h2>
+          <h2 className="hero-title">Enterprise RAG Automation for Documents, Signals &amp; Excel</h2>
           <p className="hero-subtitle">
-            Upload PDFs, scans, spreadsheets, or railway signal images. Extract structured tables and signal aspects with local AI &amp; computer vision, then sync verified rows directly into Microsoft Excel Online.
+            Real-time RAG Automation for business PDFs, tables, and railway signal images. Extract structured rows with high-precision alignment and sync directly into Microsoft Excel Online.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Table2, RefreshCw, Download, Search, ArrowUpDown, AlertTriangle, ExternalLink, RotateCw, Cloud, HardDrive
+  Table2, RefreshCw, Download, Search, ArrowUpDown, AlertTriangle, ExternalLink, RotateCw, Cloud, HardDrive, Copy, Check
 } from 'lucide-react';
 import {
   previewExcelWorkbook, previewExcelOnlineWorkbook, getDashboardSummary, listConnectedWorkbooks,
@@ -24,6 +24,7 @@ export default function ExcelPreviewPage() {
   const [sortDir, setSortDir] = useState('asc');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [copiedTsv, setCopiedTsv] = useState(false);
   const [banner, setBanner] = useState(null);
 
   const loadPreview = async (overridePath = null, overrideSheet = null, overrideMode = null) => {
@@ -226,6 +227,25 @@ export default function ExcelPreviewPage() {
           <button className="btn btn-secondary btn-sm" onClick={handleRegenerateLatest} disabled={busy || documents.length === 0}>
             <RotateCw size={15} /> {sourceMode === 'online' ? 'Re-Sync Online' : 'Regenerate Backup'}
           </button>
+          {grid?.headers?.length > 0 && (
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={async () => {
+                const lines = [
+                  grid.headers.join('\t'),
+                  ...filteredRows.map((r) => grid.headers.map((_, idx) => String(r[idx] ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t')),
+                ];
+                try {
+                  await navigator.clipboard.writeText(lines.join('\n'));
+                  setCopiedTsv(true);
+                  setTimeout(() => setCopiedTsv(false), 2000);
+                } catch {}
+              }}
+              title="Copy aligned rows & headers (TSV) to paste directly into Microsoft Excel"
+            >
+              {copiedTsv ? <Check size={14} /> : <Copy size={14} />} {copiedTsv ? 'Copied for Excel' : 'Copy for Excel'}
+            </button>
+          )}
           {grid && !isOnlineGrid && (
             <>
               <button
@@ -383,14 +403,25 @@ export default function ExcelPreviewPage() {
                 <tbody>
                   {filteredRows.map((row, rIdx) => (
                     <tr key={rIdx}>
-                      <td style={{ color: 'var(--text-muted)', fontSize: '0.76rem' }}>{rIdx + 1}</td>
-                      {grid.headers.map((_, cIdx) => {
+                      <td style={{ color: 'var(--text-muted)', fontSize: '0.76rem', textAlign: 'center' }}>{rIdx + 1}</td>
+                      {grid.headers.map((hdr, cIdx) => {
                         const val = row[cIdx] ?? '';
-                        const isEmpty = !String(val).trim();
+                        const raw = String(val).trim();
+                        const isEmpty = !raw;
+                        const hLow = String(hdr || '').toLowerCase();
+                        const isNum = !isEmpty && /^[+-]?[$€£₹]?\s*\d[\d,]*(?:\.\d+)?%?$/.test(raw) && !/(id|code|phone|date|timestamp)/i.test(hLow);
+                        const isCentered = !isEmpty && (/(status|date|timestamp|verification|illumination|head number|aspects)/i.test(hLow) || /^\d{4}-\d{2}-\d{2}/.test(raw));
                         return (
                           <td
                             key={cIdx}
-                            style={isEmpty ? { background: 'var(--warning-bg)', color: 'var(--warning-text)', fontStyle: 'italic' } : undefined}
+                            style={
+                              isEmpty
+                                ? { background: 'var(--warning-bg)', color: 'var(--warning-text)', fontStyle: 'italic' }
+                                : {
+                                    textAlign: isNum ? 'right' : isCentered ? 'center' : 'left',
+                                    fontVariantNumeric: 'tabular-nums',
+                                  }
+                            }
                           >
                             {isEmpty ? 'Missing' : val}
                           </td>

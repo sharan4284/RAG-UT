@@ -235,7 +235,15 @@ class InformationExtractor:
         if not rows:
             return records
 
-        clean_headers = [str(h).strip() if h else f"Col_{i+1}" for i, h in enumerate(headers)]
+        raw_headers = [str(h).strip() if h else f"Col_{i+1}" for i, h in enumerate(headers)]
+        clean_headers: List[str] = []
+        seen_hdrs: Dict[str, int] = {}
+        for h in raw_headers:
+            key = h.lower()
+            cnt = seen_hdrs.get(key, 0) + 1
+            seen_hdrs[key] = cnt
+            clean_headers.append(h if cnt == 1 else f"{h} ({cnt})")
+        header_sig = [h.lower() for h in raw_headers]
         header_text = " ".join(clean_headers).lower()
 
         if any(w in header_text for w in ["debit", "credit", "balance", "particular", "withdrawal"]):
@@ -243,6 +251,8 @@ class InformationExtractor:
             category = "Banking Table Row"
             for r_idx, row in enumerate(rows):
                 if not row or not any(row):
+                    continue
+                if [str(row[i]).strip().lower() for i in range(min(len(header_sig), len(row)))] == header_sig[:len(row)]:
                     continue
                 row_map = {clean_headers[i]: str(row[i]).strip() for i in range(min(len(clean_headers), len(row)))}
                 records.append({
@@ -270,6 +280,8 @@ class InformationExtractor:
 
         for r_idx, row in enumerate(rows):
             if not row or not any(row):
+                continue
+            if [str(row[i]).strip().lower() for i in range(min(len(header_sig), len(row)))] == header_sig[:len(row)]:
                 continue
             row_map = {clean_headers[i]: str(row[i]).strip() for i in range(min(len(clean_headers), len(row)))}
             first_val = str(row[0]).strip() if row else ""
