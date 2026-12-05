@@ -2564,13 +2564,13 @@ async function startServer() {
     const vite = await createViteServer({
       root: frontendRoot,
       configFile: path.join(frontendRoot, 'vite.config.js'),
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
