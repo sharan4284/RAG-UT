@@ -6,7 +6,7 @@ domain-tailored structured extraction without fabricating missing data.
 
 import re
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,12 @@ class DocumentClassifier:
 
     INVOICE_KEYWORDS = [
         "invoice", "bill to", "ship to", "gstin", "vat", "tax invoice",
-        "due date", "subtotal", "total amount", "purchase order", "po number"
+        "due date", "subtotal", "total amount", "purchase order", "po number", "unit price"
+    ]
+
+    INVENTORY_KEYWORDS = [
+        "inventory", "stock", "sku", "warehouse", "reorder", "qty on hand",
+        "quantity on hand", "supplier", "stock count", "bin location", "unit cost"
     ]
 
     GOVERNMENT_ACADEMIC_KEYWORDS = [
@@ -52,12 +57,14 @@ class DocumentClassifier:
         railway_score = sum(1 for kw in self.RAILWAY_KEYWORDS if kw in combined)
         eng_score = sum(1 for kw in self.ENGINEERING_KEYWORDS if kw in combined)
         invoice_score = sum(1 for kw in self.INVOICE_KEYWORDS if kw in combined)
+        inventory_score = sum(1 for kw in self.INVENTORY_KEYWORDS if kw in combined)
         gov_acad_score = sum(1 for kw in self.GOVERNMENT_ACADEMIC_KEYWORDS if kw in combined)
 
         scores = {
             "banking_statement": banking_score * 1.5,
             "railway_signalling": railway_score * 1.8,
             "financial_invoice": invoice_score * 1.4,
+            "inventory_stock": inventory_score * 1.45,
             "engineering_spec": eng_score * 1.2,
             "government_academic": gov_acad_score * 1.3,
         }
@@ -95,8 +102,13 @@ class DocumentClassifier:
             ]
         if domain == "financial_invoice":
             return [
-                "Item No", "Description", "HSN/SAC", "Quantity",
-                "Unit Price", "Tax Rate", "Total Amount", "Source Document", "Page Reference"
+                "Invoice Number", "Invoice Date", "Vendor", "Item / Description",
+                "Quantity", "Unit Price", "Total Amount", "Validation Status"
+            ]
+        if domain == "inventory_stock":
+            return [
+                "SKU / Item Code", "Product Name", "Quantity", "Unit Price",
+                "Total Value", "Supplier", "Validation Status"
             ]
         if domain == "engineering_spec":
             return [
@@ -230,6 +242,74 @@ class SpecializedDomainExtractor:
                             },
                         })
 
+        # 1b. OCR / unbordered banking text line fallback when tables missed rows
+        if not any(r.get("category") == "Banking Transactions" for r in records):
+            line_rx = re.compile(
+                r"^\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4})\s+"
+                r"(.+?)\s+([+-]?(?:[$€£₹]\s*)?\d[\d,]*\.\d{2})\s*(DR|CR|DEBIT|CREDIT)?(?:\s+([+-]?(?:[$€£₹]\s*)?\d[\d,]*\.\d{2}))?\s*$",
+                re.IGNORECASE,
+            )
+            for tp in text_pages:
+                pno = tp.get("page", page_no)
+                for ln in str(tp.get("text") or "").splitlines():
+                    m = line_rx.match(ln.strip())
+                    if not m:
+                        continue
+                    tx_date, tx_desc, amt1, drcr, bal = m.groups()
+                    amt1_clean = amt1.replace(",", "").strip("$€£₹ ")
+                    tx_debit, tx_credit = "", ""
+                    if drcr and ("DR" in drcr.upper() or "DEBIT" in drcr.upper()):
+                        tx_debit = amt1_clean
+                    elif drcr and ("CR" in drcr.upper() or "CREDIT" in drcr.upper()):
+                        tx_credit = amt1_clean
+                    elif amt1.strip().startswith("-"):
+                        tx_debit = amt1_clean.lstrip("-")
+                    else:
+                        tx_credit = amt1_clean
+                    tx_bal = bal.replace(",", "").strip("$€£₹ ") if bal else ""
+                    records.append({
+                        "category": "Banking Transactions",
+                        "field_name": f"{tx_date} - {tx_desc.strip()[:40]}",
+                        "value": f"Debit: {tx_debit or '0.00'} | Credit: {tx_credit or '0.00'} | Balance: {tx_bal}",
+                        "unit": "Currency",
+                        "confidence": 0.87,
+                        "page_number": pno,
+                        "source_type": "table",
+                        "validation_status": "valid",
+                        "structured_row": {
+                            "Transaction Date": tx_date.strip(),
+                            "Value Date": tx_date.strip(),
+                            "Reference / Cheque No": "",
+                            "Transaction Description": " ".join(tx_desc.split()),
+                            "Debit": tx_debit,
+                            "Credit": tx_credit,
+                            "Balance": tx_bal,
+                        },
+                    })
+
+        # Validate sequential running balances where numeric values exist
+        prev_bal: Optional[float] = None
+        for r in records:
+            if r.get("category") != "Banking Transactions":
+                continue
+            sr = r.get("structured_row") or {}
+            try:
+                cur_bal = float(str(sr.get("Balance") or "").replace(",", "").strip("$€£₹ "))
+            except ValueError:
+                prev_bal = None
+                continue
+            try:
+                dr_v = float(str(sr.get("Debit") or "0").replace(",", "").strip("$€£₹ ") or "0")
+                cr_v = float(str(sr.get("Credit") or "0").replace(",", "").strip("$€£₹ ") or "0")
+                if prev_bal is not None and (dr_v > 0 or cr_v > 0):
+                    expected = round(prev_bal - dr_v + cr_v, 2)
+                    if abs(expected - cur_bal) > 0.05:
+                        r["validation_status"] = "needs_review"
+                        r["validation_note"] = f"Running balance mismatch: expected {expected:.2f}, got {cur_bal:.2f}"
+                prev_bal = cur_bal
+            except ValueError:
+                prev_bal = cur_bal
+
         # 2. Extract Account / Bank Metadata from ALL pages
         for tp in text_pages:
             pno = tp.get("page", page_no)
@@ -336,28 +416,154 @@ class SpecializedDomainExtractor:
 
         return records
 
+    @staticmethod
+    def _to_num(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        s = re.sub(r"[$€£₹,\s]", "", str(val))
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
+            try:
+                return float(s)
+            except ValueError:
+                return None
+        return None
+
     def extract_invoice_records(
         self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Extracts structured invoice line items and totals."""
+        """Extracts invoice header details + individual line items with calculation validation."""
         records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+
+        inv_no_m = re.search(r"(?:Invoice\s*(?:No\.?|Number|#)|Bill\s*No\.?)\s*[:\-]?\s*([A-Z0-9\-/]{3,32})", full_text, re.IGNORECASE)
+        inv_dt_m = re.search(r"(?:Invoice\s*Date|Bill\s*Date|Date)\s*[:\-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", full_text, re.IGNORECASE)
+        vendor_m = re.search(r"(?:Vendor|Supplier|Billed\s*By|From)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
+
+        inv_no = inv_no_m.group(1).strip() if inv_no_m else ""
+        inv_date = inv_dt_m.group(1).strip() if inv_dt_m else ""
+        vendor = vendor_m.group(1).strip().split("\n")[0] if vendor_m else ""
+
         for tbl in tables:
             headers = [str(h).strip() for h in tbl.get("headers", [])]
             h_lower = [h.lower() for h in headers]
-            if any("qty" in h or "quantity" in h or "amount" in h or "price" in h for h in h_lower):
+            if any(any(tok in h for tok in ("qty", "quantity", "amount", "price", "total", "cost", "rate", "item")) for h in h_lower):
+                qty_idx = next((i for i, h in enumerate(h_lower) if "qty" in h or "quantity" in h), None)
+                price_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("unit price", "unit cost", "rate", "price")) and "total" not in h), None)
+                tot_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("total", "amount", "line total")) and "sub" not in h), None)
+
                 for idx, row in enumerate(tbl.get("rows", []), 1):
                     if not row or not any(row):
                         continue
-                    row_map = {headers[i]: row[i] for i in range(min(len(headers), len(row)))}
+                    row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                    if inv_no and not any("invoice" in k.lower() for k in row_map):
+                        row_map = {"Invoice Number": inv_no, **row_map}
+                    if vendor and not any("vendor" in k.lower() or "supplier" in k.lower() for k in row_map):
+                        row_map["Vendor"] = vendor
+                    if inv_date and not any("date" in k.lower() for k in row_map):
+                        row_map["Invoice Date"] = inv_date
+
+                    v_status = "valid"
+                    v_note = None
+                    if qty_idx is not None and price_idx is not None and tot_idx is not None:
+                        q_v = self._to_num(row[qty_idx] if qty_idx < len(row) else None)
+                        p_v = self._to_num(row[price_idx] if price_idx < len(row) else None)
+                        t_v = self._to_num(row[tot_idx] if tot_idx < len(row) else None)
+                        if q_v is not None and p_v is not None and t_v is not None:
+                            exp = round(q_v * p_v, 2)
+                            if abs(exp - t_v) > max(0.05, abs(exp) * 0.25):
+                                v_status = "needs_review"
+                                v_note = f"Line total mismatch: {q_v} * {p_v} = {exp:.2f} vs {t_v:.2f}"
+
                     records.append({
                         "category": "Invoice Line Items",
-                        "field_name": f"Line {idx}: {row[0][:35]}",
+                        "field_name": f"Line {idx}: {str(row[0])[:35]}",
                         "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
                         "unit": "Currency",
                         "confidence": 0.94,
                         "page_number": tbl.get("page", 1),
                         "source_type": "table",
-                        "validation_status": "valid",
+                        "validation_status": v_status,
+                        "validation_note": v_note,
                         "structured_row": row_map,
                     })
+
+        # Unbordered / OCR invoice line-item fallback when tables are empty
+        if not records:
+            inv_line_rx = re.compile(
+                r"^\s*([A-Za-z0-9][A-Za-z0-9\s\-/,&()]{3,48})\s+(\d+(?:\.\d+)?)\s+[$€£₹]?(\d[\d,]*(?:\.\d{1,2})?)\s+[$€£₹]?(\d[\d,]*(?:\.\d{1,2})?)\s*$"
+            )
+            for tp in (text_pages or []):
+                pno = int(tp.get("page", 1))
+                for idx, ln in enumerate(str(tp.get("text") or "").splitlines(), 1):
+                    m = inv_line_rx.match(ln.strip())
+                    if not m:
+                        continue
+                    desc, qty_s, price_s, tot_s = m.groups()
+                    q_v, p_v, t_v = self._to_num(qty_s), self._to_num(price_s), self._to_num(tot_s)
+                    v_status = "valid"
+                    v_note = None
+                    if q_v is not None and p_v is not None and t_v is not None and abs(round(q_v * p_v, 2) - t_v) > 0.05:
+                        v_status = "needs_review"
+                        v_note = f"Line calculation mismatch: {q_v} * {p_v} != {t_v}"
+                    srow = {
+                        **({"Invoice Number": inv_no} if inv_no else {}),
+                        **({"Invoice Date": inv_date} if inv_date else {}),
+                        **({"Vendor": vendor} if vendor else {}),
+                        "Item / Description": desc.strip(),
+                        "Quantity": qty_s,
+                        "Unit Price": price_s.replace(",", ""),
+                        "Total Amount": tot_s.replace(",", ""),
+                    }
+                    records.append({
+                        "category": "Invoice Line Items",
+                        "field_name": f"Line {idx}: {desc.strip()[:35]}",
+                        "value": " | ".join(f"{k}: {v}" for k, v in srow.items() if v),
+                        "unit": "Currency",
+                        "confidence": 0.88,
+                        "page_number": pno,
+                        "source_type": "table",
+                        "validation_status": v_status,
+                        "validation_note": v_note,
+                        "structured_row": srow,
+                    })
+        return records
+
+    def extract_inventory_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured inventory rows with product, quantity, unit price, and supplier validation."""
+        records: List[Dict[str, Any]] = []
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            h_lower = [h.lower() for h in headers]
+            if not any(k in " ".join(h_lower) for k in ("sku", "product", "item", "stock", "qty", "quantity", "supplier", "price")):
+                continue
+            qty_idx = next((i for i, h in enumerate(h_lower) if "qty" in h or "quantity" in h or "stock" in h), None)
+            price_idx = next((i for i, h in enumerate(h_lower) if "unit price" in h or "unit cost" in h or "price" in h or "cost" in h), None)
+            tot_idx = next((i for i, h in enumerate(h_lower) if "total" in h or "value" in h), None)
+
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                v_status, v_note = "valid", None
+                if qty_idx is not None and price_idx is not None and tot_idx is not None and tot_idx != price_idx:
+                    q_v = self._to_num(row[qty_idx] if qty_idx < len(row) else None)
+                    p_v = self._to_num(row[price_idx] if price_idx < len(row) else None)
+                    t_v = self._to_num(row[tot_idx] if tot_idx < len(row) else None)
+                    if q_v is not None and p_v is not None and t_v is not None and abs(round(q_v * p_v, 2) - t_v) > 0.05:
+                        v_status = "needs_review"
+                        v_note = f"Inventory value mismatch: {q_v} * {p_v} != {t_v}"
+                records.append({
+                    "category": "Inventory Stock",
+                    "field_name": f"Item {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": None,
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": v_status,
+                    "validation_note": v_note,
+                    "structured_row": row_map,
+                })
         return records

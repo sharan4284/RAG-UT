@@ -498,6 +498,15 @@ class MultiFormatDocumentParser:
         headers, rows = cleaned
         if len(headers) < 3 or len(rows) < 2:
             return False
+        # Reject prose Key: Value blocks mistakenly split at spaces (e.g. "Document Reference: OPS-1")
+        colon_rows = sum(
+            1 for r in rows
+            if any(re.search(r"[A-Za-z]:(?:\s|$)", str(cell)) for cell in r[:2])
+        )
+        if colon_rows >= max(2, len(rows) * 0.45):
+            return False
+        if any(str(h).strip().endswith(":") for h in headers):
+            return False
         # Require either recognized header terms OR dense numeric/date cells in body rows
         header_lower = " ".join(headers).lower()
         has_header_cue = any(kw in header_lower for kw in self.HEADER_HINT_WORDS)

@@ -691,10 +691,7 @@ class ExcelAutomationEngine:
     ) -> Dict[str, Any]:
         source_fields = cls._collect_source_fields(records)
         if not target_headers:
-            proposed = list(source_fields)
-            for meta in ("Source Document", "Page"):
-                if meta not in proposed:
-                    proposed.append(meta)
+            proposed = list(source_fields) or ["Category", "Field Name", "Extracted Value"]
             mapping = {h: h for h in proposed}
             return {
                 "target_headers": proposed,
@@ -1479,6 +1476,7 @@ class ExcelAutomationEngine:
     @classmethod
     def _write_row_openpyxl(cls, ws, row_idx: int, headers: List[str], vals: List[Any], rec_meta: Dict[str, Any]):
         is_uncertain = rec_meta.get("validation_status") == "needs_review"
+        max_lines = 1
         for c_idx, (h, val) in enumerate(zip(headers, vals), start=1):
             cell = ws.cell(row=row_idx, column=c_idx, value=val)
             cell.border = cls.THIN_BORDER
@@ -1490,13 +1488,16 @@ class ExcelAutomationEngine:
             h_low = cls._norm_name(h)
             if isinstance(val, date):
                 cell.number_format = "YYYY-MM-DD"
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             elif isinstance(val, (int, float)):
                 if h_low in cls.CURRENCY_COL_HINTS:
                     cell.number_format = "#,##0.00"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center")
+                s_val = str(val or "")
+                max_lines = max(max_lines, min(4, (len(s_val) // 42) + 1))
+                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[row_idx].height = max(21, min(64, max_lines * 16 + 5))
 
     @staticmethod
     def _shift_summary_formulas(ws, row_idx: int, new_end: int):
@@ -1618,25 +1619,23 @@ class ExcelAutomationEngine:
     def _record_to_flat_dict(cls, rec: Dict[str, Any]) -> Dict[str, Any]:
         flat: Dict[str, Any] = {}
         struct = rec.get("structured_row")
-        if isinstance(struct, dict):
+        if isinstance(struct, dict) and struct:
             for k, v in struct.items():
                 k_str = str(k).strip()
                 if not k_str or cls._norm_name(k_str).replace(" ", "_") in cls._INTERNAL_META_KEYS:
                     continue
                 if v is not None:
                     flat[k_str] = cls._sanitize_export_val(v, k_str)
-        else:
-            flat["Category"] = cls._sanitize_export_val(rec.get("category", "General"))
-            flat["Field Name"] = cls._sanitize_export_val(rec.get("field_name", ""))
-            flat["Extracted Value"] = cls._sanitize_export_val(rec.get("value", ""))
-            if rec.get("unit"):
-                flat["Unit"] = cls._sanitize_export_val(rec.get("unit"))
+            return flat
 
-        if "Source Document" not in flat and rec.get("document_name"):
-            flat["Source Document"] = cls._sanitize_export_val(rec.get("document_name"))
-        if "Page" not in flat and rec.get("page_number") is not None:
+        flat["Category"] = cls._sanitize_export_val(rec.get("category", "General"))
+        flat["Field Name"] = cls._sanitize_export_val(rec.get("field_name", ""))
+        flat["Extracted Value"] = cls._sanitize_export_val(rec.get("value", ""))
+        if rec.get("unit"):
+            flat["Unit"] = cls._sanitize_export_val(rec.get("unit"))
+        if rec.get("page_number") is not None:
             flat["Page"] = f"Page {rec['page_number']}"
-        if "Confidence" not in flat and rec.get("confidence") is not None:
+        if rec.get("confidence") is not None:
             flat["Confidence"] = f"{round(float(rec['confidence']) * 100)}%"
         return flat
 

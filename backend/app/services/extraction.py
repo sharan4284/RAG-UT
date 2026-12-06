@@ -59,14 +59,16 @@ class InformationExtractor:
         db_session: Optional[AsyncSession] = None,
         custom_rules: Optional[Dict[str, Any]] = None,
         skip_table_extraction: bool = False,
+        skip_text_extraction: bool = False,
     ) -> List[Dict[str, Any]]:
         records: List[Dict[str, Any]] = []
 
-        for page_info in text_pages:
-            page_no = page_info.get("page", 1)
-            raw_text = page_info.get("text", "")
-            source_type = "ocr" if page_info.get("is_scanned") else "text"
-            records.extend(self._extract_from_text(raw_text, page_no, source_type))
+        if not skip_text_extraction:
+            for page_info in text_pages:
+                page_no = page_info.get("page", 1)
+                raw_text = page_info.get("text", "")
+                source_type = "ocr" if page_info.get("is_scanned") else "text"
+                records.extend(self._extract_from_text(raw_text, page_no, source_type))
 
         if not skip_table_extraction:
             for tbl in tables:
@@ -138,11 +140,41 @@ class InformationExtractor:
         if not text:
             return records
 
+        captured_kv_lines = set()
+        for line in text.split("\n"):
+            line = line.strip()
+            kv_match = self.KV_REGEX.match(line)
+            if kv_match:
+                k = " ".join(kv_match.group(1).split()).strip(" -_|")
+                v = " ".join(kv_match.group(2).split()).strip()
+                k_low = k.lower()
+                if (
+                    len(k) >= 3
+                    and len(v) >= 1
+                    and not k_low.startswith(("http", "https", "www", "c:\\", "/tmp", "/var"))
+                    and not v.lower().startswith(("http://", "https://"))
+                ):
+                    u_match = self.UNIT_REGEX.search(v)
+                    records.append({
+                        "category": "Specifications",
+                        "field_name": k,
+                        "value": v,
+                        "unit": u_match.group(2) if u_match else None,
+                        "confidence": 0.88 if source_type == "text" else 0.80,
+                        "page_number": page_no,
+                        "source_type": source_type,
+                    })
+                    captured_kv_lines.add(line.lower())
+                    captured_kv_lines.add(v.lower())
+
         for m in self.DIMENSION_REGEX.finditer(text):
+            val_dim = m.group(0).strip()
+            if val_dim.lower() in captured_kv_lines:
+                continue
             records.append({
                 "category": "Dimensions",
                 "field_name": "Physical Dimension",
-                "value": m.group(0),
+                "value": val_dim,
                 "unit": m.group(4),
                 "confidence": 0.95,
                 "page_number": page_no,
@@ -154,9 +186,10 @@ class InformationExtractor:
             unit = m.group(2)
             start_pos = max(0, m.start() - 40)
             context = text[start_pos: m.start()].strip()
-            ctx_line = context.split("\n")[-1].strip(" -:;,")
+            ctx_line = context.split("\n")[-1].strip(" -:;,|")
+            if any(f"{val} {unit}".lower() in kv or f"{val}{unit}".lower() in kv for kv in captured_kv_lines):
+                continue
             field_name = ctx_line if 2 < len(ctx_line) < 35 else "Measurement"
-
             records.append({
                 "category": "Measurements",
                 "field_name": field_name,
@@ -167,28 +200,10 @@ class InformationExtractor:
                 "source_type": source_type,
             })
 
-        for line in text.split("\n"):
-            line = line.strip()
-            kv_match = self.KV_REGEX.match(line)
-            if kv_match:
-                k = kv_match.group(1).strip()
-                v = kv_match.group(2).strip()
-                if len(k) >= 3 and len(v) >= 1 and not k.lower().startswith("http"):
-                    u_match = self.UNIT_REGEX.search(v)
-                    records.append({
-                        "category": "Specifications",
-                        "field_name": k,
-                        "value": v,
-                        "unit": u_match.group(2) if u_match else None,
-                        "confidence": 0.88 if source_type == "text" else 0.78,
-                        "page_number": page_no,
-                        "source_type": source_type,
-                    })
-
         for m in self.PROCESS_STEP_REGEX.finditer(text):
             step_no = m.group(1) or m.group(2)
             step_desc = m.group(3).strip()
-            if len(step_desc) > 3:
+            if len(step_desc) > 3 and step_desc.lower() not in captured_kv_lines:
                 records.append({
                     "category": "Process Steps",
                     "field_name": f"Step {step_no}",
@@ -215,7 +230,9 @@ class InformationExtractor:
 
         for m in self.PART_NO_REGEX.finditer(text):
             part_no = m.group(1)
-            if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE", "TXN", "CHQ"]):
+            if part_no.lower() in captured_kv_lines or any(part_no.lower() in kv for kv in captured_kv_lines):
+                continue
+            if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE", "TXN", "CHQ", "INV"]):
                 records.append({
                     "category": "Components",
                     "field_name": "Part Number / Model",
@@ -308,13 +325,14 @@ class InformationExtractor:
 
         for comp in diag.get("components", []):
             lbl = str(comp.get("label", "")).strip()
-            is_unlabeled = lbl.startswith("Unlabeled Region") or not lbl
+            if not lbl or lbl.startswith("Unlabeled Region") or "unlabeled" in lbl.lower():
+                continue
             records.append({
                 "category": "Diagram Components",
                 "field_name": f"{comp.get('id', 'N')} ({comp.get('shape', 'node')})",
-                "value": lbl if not is_unlabeled else "Unlabeled Diagram Node",
+                "value": lbl,
                 "unit": None,
-                "confidence": float(comp.get("confidence", 0.70 if not is_unlabeled else 0.55)),
+                "confidence": float(comp.get("confidence", 0.72)),
                 "page_number": page_no,
                 "source_type": "diagram",
                 "structured_row": {

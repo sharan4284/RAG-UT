@@ -663,19 +663,34 @@ class DocumentProcessor:
                 specialized_recs = self.specialized_extractor.extract_railway_records(text_pages, persisted_tables, diagram_analyses)
             elif domain == "financial_invoice":
                 specialized_recs = self.specialized_extractor.extract_invoice_records(text_pages, persisted_tables)
+            elif domain == "inventory_stock":
+                specialized_recs = self.specialized_extractor.extract_inventory_records(text_pages, persisted_tables)
 
-            skip_gen_tables = any(r.get("source_type") == "table" for r in specialized_recs)
+            has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
+            skip_gen_tables = has_specialized_rows or bool(vision_signals)
+            skip_gen_text = bool(vision_signals) or (domain in ("banking_statement", "financial_invoice", "inventory_stock") and has_specialized_rows)
+            eff_diagrams = [] if vision_signals else diagram_analyses
 
             general_records = await self.extractor.extract_structured_data(
                 document_id=document_id,
                 text_pages=text_pages,
                 tables=persisted_tables,
-                diagram_analyses=diagram_analyses,
+                diagram_analyses=eff_diagrams,
                 db_session=None,
                 skip_table_extraction=skip_gen_tables,
+                skip_text_extraction=skip_gen_text,
             )
-            raw_records.extend(general_records)
-            raw_records.extend(specialized_recs)
+            if vision_signals:
+                # For railway signal images, avoid mixing noisy generic regex/diagram lines into signal records
+                raw_records.extend([r for r in specialized_recs if r.get("source_type") == "table"])
+            else:
+                if persisted_tables and any(r.get("source_type") == "table" for r in general_records):
+                    # When real tables exist, drop raw text Measurement/Part fragment noise unless user requested custom fields
+                    clean_general = [r for r in general_records if r.get("source_type") == "table" or r.get("category") == "Specifications"]
+                    raw_records.extend(clean_general or general_records)
+                else:
+                    raw_records.extend(general_records)
+                raw_records.extend(specialized_recs)
             deduped = self.extractor._deduplicate_records(raw_records)
 
             rag_analysis = await RagDocumentEngine.analyze_with_rag(

@@ -819,8 +819,23 @@ class RagDocumentEngine:
         )
 
         if llm_records:
-            verified_llm = cls._verify_records_against_chunks(llm_records, indexed_chunks)
-            enriched_records.extend(verified_llm)
+            existing_sigs = {
+                (str(r.get("field_name") or "").strip().lower(), str(r.get("value") or "").strip().lower())
+                for r in enriched_records
+            }
+            existing_vals = {str(r.get("value") or "").strip().lower() for r in enriched_records if r.get("value")}
+            non_dup_llm = [
+                r for r in cls._verify_records_against_chunks(llm_records, indexed_chunks)
+                if (str(r.get("field_name") or "").strip().lower(), str(r.get("value") or "").strip().lower()) not in existing_sigs
+                and not (str(r.get("field_name") or "").strip().lower().startswith("row ") and any(str(r.get("value") or "").strip().lower() in ev or ev in str(r.get("value") or "").strip().lower() for ev in existing_vals))
+            ]
+            # Do not add generic KV fragments when structured domain/signal rows already exist without table noise
+            if any(r.get("source_type") == "railway_signal_cv" or r.get("structured_row") is not None for r in enriched_records):
+                non_dup_llm = [
+                    r for r in non_dup_llm
+                    if not str(r.get("field_name") or "").strip().lower().startswith(("row ", "symbols", "components"))
+                ]
+            enriched_records.extend(non_dup_llm)
 
         if cleaned_targets:
             target_hits = cls._extract_requested_fields(
@@ -888,7 +903,7 @@ class RagDocumentEngine:
             # Verify supporting evidence across indexed corpus
             has_evidence = best_overlap > 0 or any(tok in all_text_lower for tok in probe_tokens[:4])
             srow = dict(rec["structured_row"]) if isinstance(rec.get("structured_row"), dict) else None
-            if best_chunk:
+            if best_chunk and rec.get("source_type") not in ("table", "railway_signal_cv", "diagram"):
                 heading = best_chunk.get("section_heading") or best_chunk.get("table_title")
                 if heading and srow is not None and "Section" not in srow and heading != "Document Overview":
                     srow["Section"] = heading
@@ -1019,12 +1034,17 @@ class RagDocumentEngine:
         seen_kv = set()
         kv_rx = re.compile(r"^([A-Za-z][A-Za-z0-9\s/\-_]{2,34})\s*[:=]\s*([^\n]{1,120})$", re.MULTILINE)
         for chunk in retrieved_chunks[:8]:
+            if str(chunk.get("chunk_type") or "").lower() in ("table", "diagram"):
+                continue
             content = str(chunk.get("content") or "")
             pno = int(chunk.get("page_number") or 1)
             for m in kv_rx.finditer(content):
                 k = m.group(1).strip()
                 v = m.group(2).strip()
-                if k.lower() in ("document", "columns", "diagram type", "description", "detected labels"):
+                if k.lower() in (
+                    "document", "columns", "diagram type", "description",
+                    "detected labels", "source", "table", "page", "section", "headers",
+                ):
                     continue
                 sig = (k.lower(), v.lower())
                 if sig in seen_kv:
