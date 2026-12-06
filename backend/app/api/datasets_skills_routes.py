@@ -20,13 +20,20 @@ from fastapi.responses import StreamingResponse
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_session_id
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models.database_models import Document, RailwaySignalRecord
+from app.models.database_models import (
+    Document,
+    ExcelWorkbookConnection,
+    ExtractedData,
+    ProcessingJob,
+    ProcessingLog,
+    RailwaySignalRecord,
+)
 from app.services.document_parser import MultiFormatDocumentParser
 from app.services.excel_automation import ExcelAutomationEngine
 from app.services.ocr_service import OCRService
@@ -423,6 +430,64 @@ async def apply_excel_engineering_pack(payload: EngineeringPackRequest):
         "status": "applied",
         "sheets_generated": ["Executive_KPI_Summary", "Engineering_Audit"],
         "audit": audit,
+    }
+
+
+# ── Workspace Cleanup ──────────────────────────────────────────────────────
+class ClearWorkspaceRequest(BaseModel):
+    include_workbooks: bool = True
+    include_datasets_skills: bool = False
+
+
+@datasets_skills_router.post("/workspace/clear")
+async def clear_workspace(
+    request: Request,
+    response: Response,
+    payload: Optional[ClearWorkspaceRequest] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    sid = get_session_id(request, response)
+    opts = payload or ClearWorkspaceRequest()
+
+    docs = (
+        await db.execute(select(Document).where(Document.session_id == sid))
+    ).scalars().all()
+    doc_ids = [d.id for d in docs]
+
+    records_deleted = 0
+    if doc_ids:
+        res_rec = await db.execute(delete(ExtractedData).where(ExtractedData.document_id.in_(doc_ids)))
+        records_deleted = int(res_rec.rowcount or 0)
+        await db.execute(delete(RailwaySignalRecord).where(RailwaySignalRecord.document_id.in_(doc_ids)))
+        await db.execute(delete(ProcessingLog).where(ProcessingLog.document_id.in_(doc_ids)))
+        await db.execute(delete(ProcessingJob).where(ProcessingJob.document_id.in_(doc_ids)))
+        await db.execute(delete(Document).where(Document.session_id == sid))
+
+        for d in docs:
+            try:
+                p = Path(d.file_path)
+                if p.exists() and p.is_file():
+                    p.unlink()
+            except Exception:
+                pass
+
+    workbooks_deleted = 0
+    if opts.include_workbooks:
+        res_wb = await db.execute(
+            delete(ExcelWorkbookConnection).where(ExcelWorkbookConnection.session_id == sid)
+        )
+        workbooks_deleted = int(res_wb.rowcount or 0)
+
+    if opts.include_datasets_skills:
+        _save_json_store(_datasets_store_path(), [])
+        _save_json_store(_skills_store_path(), [])
+
+    await db.commit()
+    return {
+        "status": "cleared",
+        "documents": len(docs),
+        "records": records_deleted,
+        "workbooks": workbooks_deleted,
     }
 
 
