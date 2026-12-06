@@ -233,7 +233,7 @@ export const getBasicHealth = async () => {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const resp = await axios.get(baseUrl, {
-        timeout: 25000,
+        timeout: 48000,
         withCredentials: true,
         headers: { 'Cache-Control': 'no-cache' },
       });

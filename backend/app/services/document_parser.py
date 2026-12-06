@@ -239,11 +239,11 @@ class MultiFormatDocumentParser:
                     raster_cov = 0.0
                 is_scanned = (word_cnt < 15 and not form_fields) or (word_cnt < 35 and raster_cov >= 0.40 and not form_fields)
 
-                # Adaptive DPI: sharper 200-DPI on scanned pages (160-DPI on constrained containers); 105-DPI thumbnail for native pages
+                # Adaptive DPI: sharper 200-DPI on scanned pages (160-DPI on constrained containers); compact thumbnails on >3 digital pages
                 if is_scanned:
                     render_dpi = 160 if OCRService._is_low_memory_container() else 200
                 else:
-                    render_dpi = 105
+                    render_dpi = 72 if (OCRService._is_low_memory_container() and page_no > 3) else 105
                 pix = page.get_pixmap(dpi=render_dpi)
                 pix.save(str(preview_path))
                 pix = None

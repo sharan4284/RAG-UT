@@ -6,6 +6,7 @@ Binds strictly to localhost (127.0.0.1) in standalone runs.
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 # Constrain native BLAS/OpenMP/ONNX thread pools before heavy runtime imports so
@@ -39,6 +40,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("doc_to_excel")
 settings = get_settings()
+_LAST_READY_DB_OK_MONO: float = 0.0
 
 
 async def _warmup_ai_engines() -> None:
@@ -66,6 +68,8 @@ async def lifespan(app: FastAPI):
     settings.upload_path.mkdir(parents=True, exist_ok=True)
     settings.output_path.mkdir(parents=True, exist_ok=True)
     await create_tables()
+    global _LAST_READY_DB_OK_MONO
+    _LAST_READY_DB_OK_MONO = time.monotonic()
     logger.info("Database schemas and storage directories verified.")
     await worker_manager.start()
     warmup_task = None
@@ -149,11 +153,22 @@ async def health_check():
 async def readiness_check(response: Response):
     from app.services.rag_engine import RagDocumentEngine
 
-    # Keep Render's 5s readiness probe non-blocking during heavy background OCR/RAG execution
-    try:
-        db_ok = await asyncio.wait_for(ensure_db_connected(max_retries=1), timeout=2.5)
-    except Exception:
-        db_ok = False
+    global _LAST_READY_DB_OK_MONO
+    active_job = getattr(worker_manager, "_active_job_id", None)
+    now_mono = time.monotonic()
+    # On single-container 0.15 vCPU hosts, avoid flipping Render's proxy into 502 due to a brief SELECT 1
+    # queue delay while a background job is actively crunching pages and Postgres was just verified healthy.
+    if active_job and _LAST_READY_DB_OK_MONO > 0 and (now_mono - _LAST_READY_DB_OK_MONO) < 20.0:
+        db_ok = True
+    else:
+        try:
+            db_ok = await asyncio.wait_for(ensure_db_connected(max_retries=1), timeout=4.2)
+            if db_ok:
+                _LAST_READY_DB_OK_MONO = time.monotonic()
+        except asyncio.TimeoutError:
+            db_ok = bool(active_job and _LAST_READY_DB_OK_MONO > 0 and (time.monotonic() - _LAST_READY_DB_OK_MONO) < 60.0)
+        except Exception:
+            db_ok = False
     rag = await asyncio.to_thread(RagDocumentEngine.get_health, True)
     worker_info = await worker_manager.telemetry(fast=True)
     ready = db_ok and rag.get("status") == "READY"

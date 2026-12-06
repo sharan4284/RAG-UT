@@ -364,6 +364,8 @@ class DocumentProcessor:
                                         )
                                 except Exception as stream_err:
                                     logger.debug(f"Early table stream deferred to final write: {stream_err}")
+                        # Briefly yield control to uvicorn HTTP/WebSocket handlers on 0.15 vCPU containers
+                        await asyncio.sleep(0.05)
                 finally:
                     if fitz_handle is not None:
                         fitz_handle.close()
