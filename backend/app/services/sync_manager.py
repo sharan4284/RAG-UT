@@ -49,8 +49,9 @@ class UnifiedSyncManager:
     @staticmethod
     def build_document_payload(doc: Document, rows: List[ExtractedData]) -> List[Dict[str, Any]]:
         payload: List[Dict[str, Any]] = []
+        include_review_rows = (doc.domain == "academic_attendance")
         for r in rows:
-            if r.validation_status == "needs_review" and r.source_type != "railway_signal_cv":
+            if r.validation_status == "needs_review" and r.source_type != "railway_signal_cv" and not include_review_rows:
                 continue
             item: Dict[str, Any] = {
                 "category": r.category,
@@ -423,8 +424,16 @@ class UnifiedSyncManager:
                 "error": err_msg,
             }
 
+        # Group multi-section reports (e.g. academic attendance sections) into separate worksheets cleanly
+        sheet_buckets: Dict[str, List[Dict[str, Any]]] = {}
+        for item in payload:
+            sr = item.get("structured_row") if isinstance(item.get("structured_row"), dict) else {}
+            ws_hint = str(sr.get("_worksheet") or "").strip() if sr else ""
+            if ws_hint:
+                sheet_buckets.setdefault(ws_hint[:31], []).append(item)
+
         per_doc_sheet = bool(getattr(user_cfg, "separate_worksheet_per_doc", True)) if user_cfg else True
-        tab_name = (
+        default_tab_name = (
             target_worksheet
             or (
                 ExcelAutomationEngine.make_document_worksheet_name(doc.filename, doc.id)
@@ -433,6 +442,9 @@ class UnifiedSyncManager:
             )
             or "Extracted_Data"
         )[:31]
+        is_multi_sheet = len(sheet_buckets) > 1
+        primary_tab_label = (list(sheet_buckets.keys())[0] if sheet_buckets else default_tab_name)[:31]
+
         await self._upsert_status(
             db,
             session_id,
@@ -440,22 +452,55 @@ class UnifiedSyncManager:
             "online",
             status="SYNCING",
             target_workbook=conn.selected_workbook_name,
-            target_worksheet=tab_name,
+            target_worksheet=", ".join(list(sheet_buckets.keys())[:3])[:120] if is_multi_sheet else primary_tab_label,
             last_error=None,
         )
 
         try:
-            res = await self.online_service.sync_records_to_online_workbook(
-                db=db,
-                conn=conn,
-                records_to_insert=payload,
-                worksheet_name=tab_name,
-                duplicate_handling=dup_mode,
-            )
-            verified = bool(res.get("verified"))
-            added = int(res.get("rows_added", 0))
-            updated = int(res.get("rows_updated", 0))
-            skipped = int(res.get("duplicates_skipped", 0))
+            if len(sheet_buckets) >= 1 and not target_worksheet:
+                work_items = list(sheet_buckets.items())
+            elif len(sheet_buckets) > 1:
+                work_items = list(sheet_buckets.items())
+            else:
+                work_items = [(default_tab_name, payload)]
+
+            added = 0
+            updated = 0
+            skipped = 0
+            verified = True
+            details_list: List[str] = []
+            last_range = None
+            synced_tabs: List[str] = []
+
+            for w_tab, w_records in work_items:
+                res = await self.online_service.sync_records_to_online_workbook(
+                    db=db,
+                    conn=conn,
+                    records_to_insert=w_records,
+                    worksheet_name=w_tab,
+                    duplicate_handling=dup_mode,
+                )
+                synced_tabs.append(w_tab)
+                added += int(res.get("rows_added", 0))
+                updated += int(res.get("rows_updated", 0))
+                skipped += int(res.get("duplicates_skipped", 0))
+                if not res.get("verified"):
+                    verified = False
+                if res.get("verification_details"):
+                    details_list.append(f"[{w_tab}] {res['verification_details']}")
+                if res.get("target_range"):
+                    last_range = res.get("target_range")
+
+            tab_name = synced_tabs[0] if len(synced_tabs) == 1 else f"{len(synced_tabs)} sheets ({synced_tabs[0]}...)"[:120]
+            combined_details = " | ".join(details_list)[:1000] if details_list else ""
+            res = {
+                "verified": verified,
+                "rows_added": added,
+                "rows_updated": updated,
+                "duplicates_skipped": skipped,
+                "target_range": last_range,
+                "verification_details": combined_details,
+            }
             final_status = "SYNCED" if verified else "FAILED"
             now = datetime.now(timezone.utc) if verified else None
 

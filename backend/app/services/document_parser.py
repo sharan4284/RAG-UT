@@ -68,6 +68,7 @@ class MultiFormatDocumentParser:
         "ref", "reference", "course", "grade", "department", "budget", "item",
         "location", "indication", "aspect", "station", "remarks", "remark", "equipment",
         "component", "title", "credits", "score", "notes", "category",
+        "register", "student", "sno", "atten", "attendance", "mark", "marks", "subject", "overall",
     }
 
     def __init__(self, preferred_ocr_engine: str = "auto"):
@@ -125,6 +126,7 @@ class MultiFormatDocumentParser:
         page_images: List[Dict[str, Any]] = []
 
         # 1. pdfplumber table extraction (bordered first, then validated text-aligned fallback)
+        page_banner_meta: List[List[str]] = []
         if HAS_PDFPLUMBER:
             own_plumber = None
             try:
@@ -136,16 +138,27 @@ class MultiFormatDocumentParser:
                     p_page = active_plumber.pages[page_index]
                     bordered = p_page.extract_tables() or []
                     for ext_tab in bordered:
-                        cleaned = self._clean_table_matrix(ext_tab)
-                        if cleaned and not self._looks_like_kv_box(cleaned):
-                            headers, rows = cleaned
-                            page_tables.append({
+                        cleaned_info = self._clean_table_with_metadata(ext_tab)
+                        if not cleaned_info:
+                            continue
+                        headers, rows, banner_rows = cleaned_info
+                        if banner_rows:
+                            page_banner_meta.extend(banner_rows)
+                        # Small header-only metadata block (e.g. Regulations / Academic Year / Period box above main table)
+                        if len(rows) <= 6 and len(headers) <= 5 and any(":" in str(c) for r in [headers] + rows for c in r):
+                            page_banner_meta.extend([headers] + rows)
+                            continue
+                        if not self._looks_like_kv_box((headers, rows)):
+                            tbl_dict: Dict[str, Any] = {
                                 "page": page_no,
                                 "headers": headers,
                                 "rows": rows,
-                                "extraction_method": "pdfplumber_lines",
+                                "extraction_method": "pymupdf_pdfplumber" if False else "pdfplumber_lines",
                                 "confidence": 0.95,
-                            })
+                            }
+                            if page_banner_meta:
+                                tbl_dict["report_banner_rows"] = list(page_banner_meta)
+                            page_tables.append(tbl_dict)
 
                     if not page_tables:
                         text_tabs = p_page.extract_tables({
@@ -328,27 +341,45 @@ class MultiFormatDocumentParser:
                 prev_headers = prev.get("headers", [])
                 same_width = len(headers) == len(prev_headers) and len(headers) >= 2
                 consecutive_page = tbl.get("page", 1) == prev.get("page", 1) + 1
+                looks_like_data = any(
+                    re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|-?[$€£₹]\s*\d)", str(c).strip(), re.IGNORECASE)
+                    for c in headers
+                )
+                compatible_narrow_cont = (
+                    consecutive_page
+                    and looks_like_data
+                    and 3 <= len(headers) < len(prev_headers)
+                    and (not tbl.get("report_banner_rows"))
+                )
 
-                if same_width and consecutive_page:
+                if (same_width or compatible_narrow_cont) and consecutive_page:
                     # Case A: identical headers repeated on page N+1 -> merge or keep consistent headers
-                    if [h.lower() for h in headers] == [h.lower() for h in prev_headers]:
+                    if same_width and [h.lower() for h in headers] == [h.lower() for h in prev_headers]:
                         tbl = {**tbl, "table_index": idx + 1}
                         stitched.append(tbl)
                         continue
 
                     # Case B: current 'headers' row looks like data (e.g. contains date/currency/ID-codes/numbers)
-                    looks_like_data = any(
-                        re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|-?[$€£₹]\s*\d)", str(c).strip(), re.IGNORECASE)
-                        for c in headers
-                    )
                     if looks_like_data:
                         # Treat extracted 'headers' as the first data row and inherit prev_headers!
+                        raw_merged = [headers] + rows
+                        padded_rows = [
+                            (r + [""] * (len(prev_headers) - len(r)))[:len(prev_headers)]
+                            for r in raw_merged
+                        ]
+                        filtered_rows = [
+                            r for r in padded_rows
+                            if not self._is_repeated_header_or_footer_row(r, prev_headers)
+                        ]
                         tbl = {
                             **tbl,
                             "headers": prev_headers,
-                            "rows": [headers] + rows,
+                            "rows": filtered_rows,
+                            "continued_from_page": prev.get("page"),
                             "table_index": idx + 1,
                         }
+                        if prev.get("report_banner_rows") and not tbl.get("report_banner_rows"):
+                            tbl["report_banner_rows"] = prev["report_banner_rows"]
                         stitched.append(tbl)
                         continue
 
@@ -418,38 +449,99 @@ class MultiFormatDocumentParser:
         return self._parse_generic_text(file_path, images_dir)
 
     @staticmethod
-    def _clean_table_matrix(raw_matrix: List[List[Any]]) -> Optional[Tuple[List[str], List[List[str]]]]:
+    def _clean_cell_text(val: Any) -> str:
+        """Joins line-wrapped PDF table cell fragments without breaking short wrapped word tails like Fundamental\\ns."""
+        raw = str(val or "").strip()
+        if not raw:
+            return ""
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        out = lines[0]
+        for nxt in lines[1:]:
+            if out and re.search(r"[A-Za-z]{4,}$", out) and re.fullmatch(r"[a-z]{1,2}", nxt):
+                out = f"{out}{nxt}"
+            else:
+                out = f"{out} {nxt}"
+        return " ".join(out.split())
+
+    @classmethod
+    def _is_repeated_header_or_footer_row(cls, row: List[str], headers: List[str]) -> bool:
+        joined = " ".join(c.strip().lower() for c in row if c.strip())
+        if not joined:
+            return True
+        if any(
+            sig in joined
+            for sig in (
+                "signature of the faculty",
+                "signature of the subject handling faculty",
+                "class advisor hod",
+            )
+        ):
+            return True
+        norm_row = [" ".join(c.lower().split()) for c in row]
+        norm_hdr = [" ".join(h.lower().split()) for h in headers]
+        if norm_row[:3] == norm_hdr[:3] and len(norm_hdr) >= 3 and any(norm_row[:3]):
+            return True
+        first_non = next((c for c in norm_row if c), "")
+        if first_non in ("s.no.", "s.no", "sno", "sl.no.", "sl. no.") and any("register" in c or "name" in c for c in norm_row):
+            return True
+        # Sub-header repeat rows like ['', '', '', 'Atten (%)', 'Atten (%)', ...]
+        sub_tokens = [c for c in norm_row if c]
+        if sub_tokens and len(sub_tokens) >= 3 and all(
+            any(tok in c for tok in ("atten", "mark (out", "marks (out", "out of 100", "out off 100")) or c == "mark"
+            for c in sub_tokens
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _clean_table_with_metadata(
+        cls, raw_matrix: List[List[Any]]
+    ) -> Optional[Tuple[List[str], List[List[str]], List[List[str]]]]:
         if not raw_matrix or len(raw_matrix) < 2:
             return None
         cleaned_rows: List[List[str]] = []
         for row in raw_matrix:
             if not row:
                 continue
-            norm_row = [" ".join(str(cell or "").split()) for cell in row]
+            norm_row = [cls._clean_cell_text(cell) for cell in row]
             if any(norm_row):
                 cleaned_rows.append(norm_row)
         if len(cleaned_rows) < 2:
             return None
 
-        # Drop completely empty columns across the whole table
         max_cols = max(len(r) for r in cleaned_rows)
         padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
-        keep_cols = [c for c in range(max_cols) if any(padded[r][c] for r in range(len(padded)))]
-        if len(keep_cols) < 2:
-            return None
 
-        trimmed = [[r[c] for c in keep_cols] for r in padded]
-
-        # Skip any leading document banner/title/metadata lines before the actual table header row
+        # Skip leading banner/title/metadata lines (up to row 14) to locate the actual table header row
         best_hdr_idx = 0
         best_score = -1.0
-        max_scan = min(5, len(trimmed) - 1)
+        max_scan = min(15, len(padded) - 1)
         for r_idx in range(max_scan):
-            row = trimmed[r_idx]
+            row = padded[r_idx]
             non_empty = sum(1 for c in row if c.strip())
             if non_empty < 2:
                 continue
-            # Do not promote a data row (e.g. containing IDs/dates/plain numbers) as header over row 0 unless row 0 was a broken banner
+            # Continuation page starting immediately with data (e.g., row 0 is student #41 or #31)
+            if r_idx == 0:
+                first_c = row[0].strip()
+                second_c = row[1].strip() if len(row) > 1 else ""
+                if (first_c.isdigit() and len(second_c) >= 6 and re.search(r"\d", second_c)) or (
+                    not first_c and re.fullmatch(r"\d{8,}|[\d.]+E\+\d+", second_c, re.IGNORECASE)
+                ):
+                    keep_cols_c = [c for c in range(max_cols) if any(padded[r][c] for r in range(len(padded)))]
+                    if len(keep_cols_c) >= 2:
+                        trimmed_c = [[r[c] for c in keep_cols_c] for r in padded]
+                        clean_tail = [
+                            r for r in trimmed_c[1:]
+                            if not cls._is_repeated_header_or_footer_row(r, trimmed_c[0])
+                        ]
+                        return trimmed_c[0], clean_tail, []
+            # Never promote a sub-header row (leading ID/name cells empty) over a populated parent header row right above it
+            if r_idx > 0 and not row[0].strip() and not row[1].strip():
+                if padded[r_idx - 1][0].strip() or padded[r_idx - 1][1].strip():
+                    continue
             has_data_val = any(
                 re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2})$", c.strip(), re.IGNORECASE)
                 for c in row if c.strip()
@@ -458,33 +550,91 @@ class MultiFormatDocumentParser:
                 continue
             tok_hits = sum(
                 1 for c in row
-                if any(tok in MultiFormatDocumentParser.HEADER_HINT_WORDS for tok in re.findall(r"[a-z]+", c.lower()))
+                if any(tok in cls.HEADER_HINT_WORDS for tok in re.findall(r"[a-z]+", c.lower()))
             )
-            # Detect broken title text split across column boundaries (e.g. "RAILWAY INT" | "ERLOCKING SIGNA")
+            leading_hdr_bonus = 3.0 if (row[0].strip() and row[1].strip()) else 0.0
             broken_split = any(
                 row[c_i] and row[c_i + 1] and row[c_i][-1].isalpha() and row[c_i + 1][0].isalpha()
                 and len(row[c_i].split()[-1]) <= 4 and len(row[c_i + 1].split()[0]) <= 12
                 and row[c_i].isupper() and row[c_i + 1].isupper()
                 for c_i in range(len(row) - 1)
             )
-            score = (tok_hits * 3.0) + (non_empty / max(len(keep_cols), 1)) * 2.0 - (4.0 if broken_split else 0.0)
+            score = (tok_hits * 3.0) + leading_hdr_bonus + (non_empty / max(max_cols, 1)) * 2.0 - (4.0 if broken_split else 0.0)
             if tok_hits >= 2 and score > best_score:
                 best_score = score
                 best_hdr_idx = r_idx
 
-        if best_hdr_idx > 0:
-            trimmed = trimmed[best_hdr_idx:]
-            # Re-prune columns in case skipped banner spanned an unused column
-            k_cols = [c for c in range(len(trimmed[0])) if any(trimmed[r][c] for r in range(len(trimmed)))]
-            if len(k_cols) >= 2:
-                trimmed = [[r[c] for c in k_cols] for r in trimmed]
+        banner_rows = padded[:best_hdr_idx] if best_hdr_idx > 0 else []
+        working = padded[best_hdr_idx:]
 
-        if len(trimmed) < 2:
+        # Merge optional 2nd sub-header row (e.g. merged course headers + Atten (%) / Marks (out of 100))
+        data_start = 1
+        if len(working) >= 3:
+            hdr_r = list(working[0])
+            sub_r = list(working[1])
+            sub_non_empty = [c for c in sub_r if c.strip()]
+            has_sub_cues = bool(sub_non_empty) and (
+                not sub_r[0].strip()
+                or all(
+                    any(k in c.lower() for k in ("atten", "mark", "%", "out of", "out off", "unit", "theory", "practical", "debit", "credit"))
+                    for c in sub_non_empty
+                )
+            ) and not any(re.fullmatch(r"\d{8,}", c.strip()) for c in sub_r[:3] if c.strip())
+            if has_sub_cues:
+                # Forward-fill merged horizontal parent headers onto columns that carry non-empty subheaders
+                filled_parent = list(hdr_r)
+                last_p = ""
+                for c_i in range(max_cols):
+                    if filled_parent[c_i].strip():
+                        last_p = filled_parent[c_i].strip()
+                    elif sub_r[c_i].strip() and last_p:
+                        filled_parent[c_i] = last_p
+                merged_hdrs: List[str] = []
+                for c_i in range(max_cols):
+                    p_txt = filled_parent[c_i].strip()
+                    s_txt = sub_r[c_i].strip()
+                    if p_txt and s_txt and s_txt.lower() not in p_txt.lower():
+                        merged_hdrs.append(f"{p_txt} - {s_txt}")
+                    else:
+                        merged_hdrs.append(p_txt or s_txt)
+                working = [merged_hdrs] + working[2:]
+                data_start = 1
+
+        # Prune completely empty columns AFTER banner removal so header + data alignment matches continuation pages
+        keep_cols = [c for c in range(max_cols) if any(working[r][c] for r in range(len(working)))]
+        if len(keep_cols) < 2 or len(working) < 2:
             return None
 
+        trimmed = [[r[c] for c in keep_cols] for r in working]
         headers = [h if h else f"Col_{i+1}" for i, h in enumerate(trimmed[0])]
-        rows = trimmed[1:]
-        return headers, rows
+        raw_data_rows = trimmed[data_start:]
+
+        # Enrich abbreviated initial headers if an internal repeated mid-table header carries full subject/course codes
+        subj_rx = re.compile(r"\b\d{2}[A-Z]{2,5}\d{2,4}[A-Z]?\b")
+        curr_code_cnt = sum(1 for h in headers if subj_rx.search(h))
+        for cand_r in raw_data_rows:
+            c0 = cand_r[0].strip().lower() if cand_r else ""
+            if c0 in ("s.no.", "s.no", "sno") and len(cand_r) == len(headers):
+                cand_codes = sum(1 for c in cand_r if subj_rx.search(c))
+                if cand_codes > curr_code_cnt:
+                    for ci in range(3, len(headers)):
+                        rc = " ".join(cand_r[ci].split()).strip()
+                        if rc:
+                            suffix = (" - " + headers[ci].split(" - ", 1)[1]) if " - " in headers[ci] else ""
+                            headers[ci] = f"{rc}{suffix}" if (suffix and suffix.lower() not in rc.lower()) else rc
+                    curr_code_cnt = cand_codes
+
+        clean_data = [r for r in raw_data_rows if not cls._is_repeated_header_or_footer_row(r, headers)]
+        if not clean_data:
+            return None
+        return headers, clean_data, banner_rows
+
+    @staticmethod
+    def _clean_table_matrix(raw_matrix: List[List[Any]]) -> Optional[Tuple[List[str], List[List[str]]]]:
+        res = MultiFormatDocumentParser._clean_table_with_metadata(raw_matrix)
+        if not res:
+            return None
+        return res[0], res[1]
 
     @staticmethod
     def _looks_like_kv_box(cleaned: Tuple[List[str], List[List[str]]]) -> bool:

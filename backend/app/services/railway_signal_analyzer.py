@@ -28,9 +28,17 @@ from app.services.vision_service import VisionService
 logger = logging.getLogger(__name__)
 
 RAILWAY_CONTEXT_KEYWORDS = (
-    "signal", "railway", "rail", "signalling", "signaling", "aspect",
-    "mast", "interlock", "semaphor", "shunt", "starter", "home_signal",
-    "calling-on", "calling_on", "track", "canton",
+    "railway signal", "rail signal", "signalling", "signaling", "interlock",
+    "semaphor", "shunt signal", "starter signal", "home signal",
+    "calling-on", "calling_on", "track circuit", "point machine", "axle counter",
+    "signal mast", "signal head", "signal aspect",
+)
+
+NON_RAILWAY_SUPPRESSION_KEYWORDS = (
+    "attendance", "atten (%)", "assessment report", "register no", "name of the student",
+    "semester", "academic year", "class advisor", "mark details", "marks (out of",
+    "invoice", "gstin", "subtotal", "grand total", "balance", "debit", "credit",
+    "expense", "reimbursement", "payroll", "inventory", "warehouse",
 )
 
 SAFETY_NOTICE = (
@@ -545,12 +553,38 @@ class RailwaySignalAnalyzer:
         domain: str = "",
         text_hint: str = "",
         image_path: Optional[Path] = None,
+        has_tables: bool = False,
+        is_image_file: Optional[bool] = None,
     ) -> bool:
         """Determines whether an image or diagram page warrants full Railway Signal CV/Vision inspection."""
+        non_rail_domains = {
+            "academic_attendance",
+            "spreadsheet_tabular",
+            "financial_invoice",
+            "banking_statement",
+            "expense_report",
+            "inventory_stock",
+        }
+        if domain in non_rail_domains:
+            return False
         if domain == "railway_signalling":
             return True
-        low_meta = f"{filename} {text_hint[:400]}".lower()
-        if any(kw in low_meta for kw in RAILWAY_CONTEXT_KEYWORDS):
+
+        low_meta = re.sub(r"[_\-]+", " ", f"{filename} {text_hint[:1500]}").lower()
+        has_explicit_railway = (
+            any(kw in low_meta for kw in RAILWAY_CONTEXT_KEYWORDS)
+            or ("railway" in low_meta and "signal" in low_meta)
+            or (is_image_file is True and any(w in filename.lower() for w in ("signal", "railway", "mast", "semaphor")))
+        )
+        # Never activate Railway Signal CV on tabular/business/academic PDF logos or non-signal documents
+        if any(kw in low_meta for kw in NON_RAILWAY_SUPPRESSION_KEYWORDS) and not has_explicit_railway:
+            return False
+        if has_tables and not has_explicit_railway:
+            return False
+        if is_image_file is False and not has_explicit_railway:
+            return False
+
+        if has_explicit_railway:
             return True
         if image_path and image_path.exists():
             bgr = cls._load_bgr(image_path)

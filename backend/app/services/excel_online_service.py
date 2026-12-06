@@ -923,14 +923,29 @@ class ExcelOnlineService:
         if resp.status_code >= 400:
             return {"worksheet_name": sheet, "headers": [], "row_count": 0, "preview_rows": [], "values": []}
         values = resp.json().get("values") or []
-        headers = [str(c).strip() for c in values[0] if str(c or "").strip()] if values else []
-        data_rows = [r for r in values[1:] if any(str(c or "").strip() for c in r)] if len(values) > 1 else []
+        hdr_idx = 0
+        if values:
+            r0_non = sum(1 for c in values[0] if str(c or "").strip())
+            if r0_non <= 6 and len(values) > 2:
+                best_non = r0_non
+                for pi in range(1, min(10, len(values))):
+                    pr = values[pi] or []
+                    pr_non = sum(1 for c in pr if str(c or "").strip())
+                    v0 = str(pr[0] if pr else "").strip().lower()
+                    if v0 in ("s.no.", "s.no", "sno", "sl.no."):
+                        hdr_idx = pi
+                        break
+                    if pr_non > best_non and pr_non >= 6:
+                        best_non = pr_non
+                        hdr_idx = pi
+        headers = [str(c).strip() for c in values[hdr_idx] if str(c or "").strip()] if values else []
+        data_rows = [r for r in values[hdr_idx + 1 :] if any(str(c or "").strip() for c in r)] if len(values) > hdr_idx + 1 else []
         return {
             "worksheet_name": sheet,
             "headers": headers,
             "row_count": len(data_rows),
             "preview_rows": data_rows[:8],
-            "values": values,
+            "values": values[hdr_idx:] if hdr_idx > 0 else values,
         }
 
     async def create_worksheet(
@@ -1013,17 +1028,20 @@ class ExcelOnlineService:
 
         target_sheet = (worksheet_name or conn.selected_worksheet_name or "Extracted_Data")[:31]
 
-        # Normalize payloads into dict rows
+        # Normalize payloads into dict rows (strip internal '_' grouping keys)
         dict_rows: List[Dict[str, Any]] = []
         ordered_headers: List[str] = []
+        report_meta: Optional[Dict[str, Any]] = None
         for rec in records_to_insert:
             sr = rec.get("structured_row") if isinstance(rec.get("structured_row"), dict) else rec
             if not isinstance(sr, dict):
                 continue
+            if report_meta is None and isinstance(sr.get("_report_metadata"), dict) and sr["_report_metadata"]:
+                report_meta = sr["_report_metadata"]
             dict_rows.append(sr)
             for k in sr.keys():
                 ks = str(k).strip()
-                if ks and ks not in ordered_headers:
+                if ks and not ks.startswith("_") and ks not in ordered_headers:
                     ordered_headers.append(ks)
         if not dict_rows or not ordered_headers:
             return {
@@ -1093,10 +1111,17 @@ class ExcelOnlineService:
                 used_row_index = int(u_json.get("rowIndex") or 0)
 
             header_offset = -1
-            for idx_r, row_arr in enumerate(existing_values):
+            for idx_r, row_arr in enumerate(existing_values[:12]):
                 if isinstance(row_arr, list) and any(str(c or "").strip() for c in row_arr):
-                    header_offset = idx_r
-                    break
+                    v0 = str(row_arr[0] if row_arr else "").strip().lower()
+                    if v0 in ("s.no.", "s.no", "sno", "sl.no."):
+                        header_offset = idx_r
+                        break
+            if header_offset < 0:
+                for idx_r, row_arr in enumerate(existing_values):
+                    if isinstance(row_arr, list) and any(str(c or "").strip() for c in row_arr):
+                        header_offset = idx_r
+                        break
 
             existing_headers: List[str] = []
             header_row_1based = 1
@@ -1120,7 +1145,33 @@ class ExcelOnlineService:
                 final_headers = list(ordered_headers)
                 effective_mapping = {h: h for h in final_headers}
                 write_headers = True
-                next_row_1based = 2
+                if report_meta:
+                    meta_rows_mat: List[List[str]] = []
+                    title_parts = [p for p in (report_meta.get("Institution"), report_meta.get("Report Title")) if p]
+                    meta_w = max(4, min(len(final_headers), 6))
+                    title_r = [""] * meta_w
+                    title_r[0] = " — ".join(title_parts) if title_parts else "Academic Assessment Report"
+                    meta_rows_mat.append(title_r)
+                    meta_keys = [k for k in ("Academic Year", "Regulations", "Semester / Dept / Sec", "Class Advisor", "Assessment Report No.", "Assessment Report Period") if report_meta.get(k)]
+                    for mi in range(0, len(meta_keys), 2):
+                        mr = [""] * meta_w
+                        mr[0] = meta_keys[mi]
+                        mr[1] = str(report_meta[meta_keys[mi]])
+                        if mi + 1 < len(meta_keys):
+                            mr[2] = meta_keys[mi + 1]
+                            mr[3] = str(report_meta[meta_keys[mi + 1]])
+                        meta_rows_mat.append(mr)
+                    meta_end_col = _col_index_to_letter(meta_w)
+                    await self._graph_request(
+                        db,
+                        conn,
+                        "PATCH",
+                        f"{base}/workbook/worksheets('{esc_sheet}')/range(address='A1:{meta_end_col}{len(meta_rows_mat)}')",
+                        json_body={"values": meta_rows_mat},
+                        extra_headers=sess_headers,
+                    )
+                    header_row_1based = len(meta_rows_mat) + 2
+                next_row_1based = header_row_1based + 1
                 existing_sigs = set()
                 pk_to_row: Dict[str, Tuple[int, str, List[str]]] = {}
             else:
@@ -1171,7 +1222,7 @@ class ExcelOnlineService:
                 if len(s) > 32000:
                     s = s[:32000]
                 h_low = (header_name or "").strip().lower()
-                is_id_col = any(tok in h_low for tok in ("id", "code", "phone", "zip", "pin", "account", "reference", "timestamp", "date"))
+                is_id_col = any(tok in h_low for tok in ("id", "code", "phone", "zip", "pin", "account", "reference", "timestamp", "date", "register", "roll no"))
                 cleaned_num = s.replace(",", "").strip("$€£₹ ")
                 if not is_id_col and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned_num):
                     # Preserve leading-zero codes (e.g. "0045") as text
@@ -1266,7 +1317,7 @@ class ExcelOnlineService:
             active_table_name: Optional[str] = None
             table_api_base = base if conn.selected_drive_id else f"{self.GRAPH_BASE}/me/drive/items/{item_id}"
 
-            if rows_added > 0 and header_row_1based == 1:
+            if rows_added > 0:
                 tbl_list_resp = await self._graph_request(
                     db,
                     conn,
@@ -1367,11 +1418,11 @@ class ExcelOnlineService:
                         json_body={"bold": True, "color": "#FFFFFF", "size": 11},
                         extra_headers=sess_headers,
                     )
-                    if header_row_1based == 1:
+                    if header_row_1based >= 1:
                         await self._graph_request(
                             db, conn, "POST",
                             f"{base}/workbook/worksheets('{esc_sheet}')/freezePanes/freezeRows",
-                            json_body={"count": 1},
+                            json_body={"count": header_row_1based},
                             extra_headers=sess_headers,
                         )
                 if rows_added > 0 or rows_updated > 0:

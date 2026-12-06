@@ -413,12 +413,14 @@ class InformationExtractor:
 
     @staticmethod
     def _deduplicate_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        seen: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        seen: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         for r in records:
             cat = (r.get("category") or "general").strip().lower()
+            sr = r.get("structured_row")
+            ws_tag = str(sr.get("_worksheet") or "").strip().lower() if isinstance(sr, dict) else ""
             field = (r.get("field_name") or "").strip().lower()
             val = str(r.get("value") or "").strip().lower()
-            key = (cat, field, val)
+            key = (cat, ws_tag, field, val)
             if key not in seen or r.get("confidence", 0.0) > seen[key].get("confidence", 0.0):
                 seen[key] = r
         return list(seen.values())

@@ -308,11 +308,16 @@ class DocumentProcessor:
                                 f"Page {p_idx + 1}/{page_count}: {mode_tag} ({len(p_res['tables'])} table(s))",
                             )
 
-                        # Incremental batch flush during multi-page processing if standalone table batch is ready & workbook connected!
+                        # Skip un-stitched mid-page streaming for multi-report academic/assessment docs (wait until stitch + classification)
+                        first_txt_low = f"{document.filename} {tp.get('text', '')[:600]}".lower()
+                        looks_sectioned_report = any(
+                            k in first_txt_low for k in ("attendance", "attendence", "assessment report", "register no", "cia ", "mark details")
+                        )
                         if (
                             eff_mode == "auto"
                             and dest_path
                             and not sep_mode
+                            and not looks_sectioned_report
                             and page_count >= 2
                             and p_res["tables"]
                         ):
@@ -413,156 +418,187 @@ class DocumentProcessor:
             document.page_texts_json = json.dumps(page_texts_payload, ensure_ascii=False)
             await self._step(db_session, job, document_id, "ocr", "completed", 34, f"OCR & text extraction finished across {page_count} page(s)")
 
-            # 5 & 6. TABLE EXTRACTION & VISION ANALYSIS
+            # 5. INTELLIGENT DOCUMENT CLASSIFICATION BEFORE ANY SPECIALIZED VISION/RAILWAY PIPELINE
             await self._check_cancelled(db_session, job)
+            all_scanned_pages = bool(text_pages) and all(bool(tp.get("is_scanned")) for tp in text_pages)
+            classification = self.classifier.classify(
+                full_text,
+                document.filename,
+                tables=tables,
+                is_scanned_doc=all_scanned_pages,
+            )
+            domain = classification["domain"]
+            document.domain = domain
+            document.domain_confidence = classification["confidence"]
+
+            # 6. VISION & DIAGRAM ANALYSIS (Strictly routed by Document Classification; NEVER runs Railway CV on Academic/Tabular/Financial logos)
             vision_health = self.vision_service.get_health()
             await self._step(
                 db_session, job, document_id, "vision_analysis", "running", 38,
-                f"Analyzing visual diagrams, symbols & schematics ({vision_health['provider']})",
+                f"Classified as {classification['domain_label']} ({round(classification['confidence']*100)}%) — analyzing visual regions ({vision_health['provider']})",
             )
 
             diagram_analyses: List[Dict[str, Any]] = []
             vision_signals: List[Dict[str, Any]] = []
             detected_railway_signals: List[Dict[str, Any]] = []
             seen_pages_vision = set()
+            is_standalone_image = (
+                (document.file_type or "").lower() in ("image", "png", "jpg", "jpeg", "bmp", "webp", "tiff", "tif", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff", ".tif")
+                or file_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff", ".tif")
+            )
 
             from app.services.railway_signal_analyzer import RailwaySignalAnalyzer, SAFETY_NOTICE
 
-            for idx, img_info in enumerate(extracted_images, start=1):
-                await self._check_cancelled(db_session, job)
-                pno = int(img_info.get("page_number", 1))
-                seen_pages_vision.add(pno)
-                img_p = Path(img_info["image_path"])
-                orig_img_p = Path(img_info.get("original_image_path") or img_info["image_path"])
-                cv_res = await asyncio.to_thread(
-                    self.diagram_analyzer.analyze_image,
-                    str(img_p),
-                    img_info.get("ocr_boxes"),
-                    bool(img_info.get("ocr_already_run")),
-                )
-                page_txt_hint = next((tp["text"] for tp in text_pages if tp.get("page") == pno), "")
+            # On multi-page academic/spreadsheet PDFs with extracted tables, skip running OpenCV diagram detection over repeated institution logos
+            skip_embedded_logo_cv = (not is_standalone_image) and domain in (
+                "academic_attendance", "spreadsheet_tabular", "financial_invoice", "banking_statement", "expense_report", "inventory_stock"
+            ) and bool(tables)
 
-                vision_res = await self.vision_service.analyze_page_or_diagram(
-                    orig_img_p, ocr_context=page_txt_hint, page_number=pno
-                )
-                provider = vision_res.get("provider", "local_cv_ocr")
-
-                if vision_res.get("raw_vision_output"):
-                    structured = vision_res.get("structured") or {}
-                    cv_res["description"] = vision_res.get("description") or cv_res["description"]
-                    cv_res["confidence"] = max(cv_res.get("confidence", 0.7), float(vision_res.get("confidence", 0.9)))
-                    if structured.get("diagram_type"):
-                        cv_res["diagram_type"] = structured["diagram_type"]
-                    cv_res["needs_review"] = cv_res["confidence"] < 0.72 or bool(structured.get("uncertain_fields"))
-                    self._merge_vision_structured_findings(structured, pno, tables, vision_signals)
-
-                fname = img_info.get("filename") or orig_img_p.name
-                image_url = f"/outputs/doc_{document_id}/images/{fname}"
-
-                # Dedicated Railway Signal CV analysis on UNALTERED original RGB image (preserves true HSV colors)
-                if await asyncio.to_thread(
-                    RailwaySignalAnalyzer.should_analyze,
-                    document.filename,
-                    "",
-                    page_txt_hint or full_text,
-                    orig_img_p,
-                ):
-                    sig_records = await RailwaySignalAnalyzer.analyze_image(
-                        image_path=orig_img_p,
-                        document_id=document_id,
-                        image_filename=document.filename,
-                        image_reference=image_url,
-                        vision_service=self.vision_service,
-                        ocr_hint=page_txt_hint,
-                        skip_redundant_ocr=bool(img_info.get("ocr_already_run") and page_txt_hint.strip()),
+            if not skip_embedded_logo_cv:
+                for idx, img_info in enumerate(extracted_images, start=1):
+                    await self._check_cancelled(db_session, job)
+                    pno = int(img_info.get("page_number", 1))
+                    seen_pages_vision.add(pno)
+                    img_p = Path(img_info["image_path"])
+                    orig_img_p = Path(img_info.get("original_image_path") or img_info["image_path"])
+                    cv_res = await asyncio.to_thread(
+                        self.diagram_analyzer.analyze_image,
+                        str(img_p),
+                        img_info.get("ocr_boxes"),
+                        bool(img_info.get("ocr_already_run")),
                     )
-                    for sr in sig_records:
-                        detected_railway_signals.append(sr)
-                        meta_blob = sr.get("metadata") or {}
-                        db_session.add(RailwaySignalRecord(
+                    page_txt_hint = next((tp["text"] for tp in text_pages if tp.get("page") == pno), "")
+
+                    vision_res = await self.vision_service.analyze_page_or_diagram(
+                        orig_img_p, ocr_context=page_txt_hint, page_number=pno
+                    )
+                    provider = vision_res.get("provider", "local_cv_ocr")
+
+                    if vision_res.get("raw_vision_output"):
+                        structured = vision_res.get("structured") or {}
+                        cv_res["description"] = vision_res.get("description") or cv_res["description"]
+                        cv_res["confidence"] = max(cv_res.get("confidence", 0.7), float(vision_res.get("confidence", 0.9)))
+                        if structured.get("diagram_type"):
+                            cv_res["diagram_type"] = structured["diagram_type"]
+                        cv_res["needs_review"] = cv_res["confidence"] < 0.72 or bool(structured.get("uncertain_fields"))
+                        self._merge_vision_structured_findings(structured, pno, tables, vision_signals)
+
+                    fname = img_info.get("filename") or orig_img_p.name
+                    image_url = f"/outputs/doc_{document_id}/images/{fname}"
+
+                    # Dedicated Railway Signal CV analysis ONLY when genuinely signal-relevant (never on academic/business PDFs)
+                    if await asyncio.to_thread(
+                        RailwaySignalAnalyzer.should_analyze,
+                        document.filename,
+                        domain,
+                        page_txt_hint or full_text,
+                        orig_img_p,
+                        bool(tables),
+                        is_standalone_image,
+                    ):
+                        sig_records = await RailwaySignalAnalyzer.analyze_image(
+                            image_path=orig_img_p,
                             document_id=document_id,
-                            session_id=sid_scope,
-                            image_filename=sr["image_filename"],
-                            signal_id=sr.get("signal_id"),
-                            signal_type=sr.get("signal_type"),
-                            signal_head_number=sr.get("signal_head_number"),
-                            visible_light_color_json=json.dumps([sr.get("visible_light_color")], ensure_ascii=False),
-                            illumination_status=sr.get("illumination_status") or "UNKNOWN",
-                            light_positions_json=json.dumps([sr.get("light_position")], ensure_ascii=False),
-                            visible_aspect_count=sr.get("number_of_visible_aspects"),
-                            extracted_text_json=json.dumps([sr.get("extracted_text") or ""], ensure_ascii=False),
-                            confidence_score=sr.get("confidence_score"),
-                            verification_status="REVIEW_REQUIRED",
-                            image_reference=sr.get("image_reference") or image_url,
-                            bbox_json=json.dumps(meta_blob.get("lenses", []), ensure_ascii=False),
-                            analysis_notes=meta_blob.get("notes") or SAFETY_NOTICE,
-                            extraction_timestamp=sr["extraction_timestamp"],
-                        ))
-                        row_map = RailwaySignalAnalyzer.to_excel_structured_row(sr)
-                        vision_signals.append({
-                            "category": "Railway Signal Inspection",
-                            "field_name": sr.get("signal_id") or f"Signal Head #{sr.get('signal_head_number', 1)}",
-                            "value": f"{sr.get('visible_light_color')} ({sr.get('illumination_status')})",
-                            "unit": f"{sr.get('number_of_visible_aspects', 0)} aspects",
-                            "confidence": float(sr.get("confidence_score") or 0.5),
-                            "page_number": pno,
-                            "source_type": "railway_signal_cv",
-                            "validation_status": "needs_review",
-                            "validation_note": SAFETY_NOTICE,
-                            "structured_row": row_map,
-                        })
-                    cv_res["diagram_type"] = "railway_signal_image"
-                    cv_res["needs_review"] = True
-                    sig_desc = "; ".join(
-                        f"Head#{r['signal_head_number']}: {r['visible_light_color']} [{r['illumination_status']}]"
-                        for r in sig_records
-                    )
-                    if sig_desc:
-                        cv_res["description"] = f"Railway Signal Inspection (REVIEW_REQUIRED): {sig_desc}"
-                db_session.add(ExtractedDiagram(
-                    document_id=document_id,
-                    page_number=pno,
-                    diagram_index=idx,
-                    filename=fname,
-                    image_path=str(img_p),
-                    image_url=image_url,
-                    diagram_type=cv_res.get("diagram_type", "technical_diagram"),
-                    provider=provider,
-                    description=cv_res.get("description", ""),
-                    components_json=json.dumps(cv_res.get("components", []), ensure_ascii=False),
-                    connections_json=json.dumps(cv_res.get("connections", []), ensure_ascii=False),
-                    symbols_json=json.dumps(cv_res.get("symbols", []), ensure_ascii=False),
-                    labels_json=json.dumps(cv_res.get("labels", []), ensure_ascii=False),
-                    measurements_json=json.dumps(cv_res.get("measurements", []), ensure_ascii=False),
-                    confidence=float(cv_res.get("confidence", 0.7)),
-                    needs_review=bool(cv_res.get("needs_review", False)),
-                ))
-                diagram_analyses.append({
-                    "page_number": pno,
-                    "filename": fname,
-                    "image_path": str(img_p),
-                    "image_url": image_url,
-                    "provider": provider,
-                    **cv_res,
-                })
-
-            if self.vision_service.is_configured():
-                for tp in text_pages:
-                    pno = int(tp.get("page", 1))
-                    if pno in seen_pages_vision:
-                        continue
-                    # Skip redundant OpenCV pass on digital text/spreadsheet/tabular pages already parsed
-                    if tp.get("ocr_engine") in ("text", "pandas_excel"):
-                        continue
-                    if not tp.get("is_scanned") and any(t.get("page") == pno for t in tables):
-                        continue
-                    prev_p = Path(tp.get("preview_path", ""))
-                    if prev_p.exists():
-                        v_res = await self.vision_service.analyze_page_or_diagram(
-                            prev_p, ocr_context=tp.get("text", ""), page_number=pno
+                            image_filename=document.filename,
+                            image_reference=image_url,
+                            vision_service=self.vision_service,
+                            ocr_hint=page_txt_hint,
+                            skip_redundant_ocr=bool(img_info.get("ocr_already_run") and page_txt_hint.strip()),
                         )
-                        if v_res.get("structured"):
-                            self._merge_vision_structured_findings(v_res["structured"], pno, tables, vision_signals)
+                        for sr in sig_records:
+                            detected_railway_signals.append(sr)
+                            meta_blob = sr.get("metadata") or {}
+                            db_session.add(RailwaySignalRecord(
+                                document_id=document_id,
+                                session_id=sid_scope,
+                                image_filename=sr["image_filename"],
+                                signal_id=sr.get("signal_id"),
+                                signal_type=sr.get("signal_type"),
+                                signal_head_number=sr.get("signal_head_number"),
+                                visible_light_color_json=json.dumps([sr.get("visible_light_color")], ensure_ascii=False),
+                                illumination_status=sr.get("illumination_status") or "UNKNOWN",
+                                light_positions_json=json.dumps([sr.get("light_position")], ensure_ascii=False),
+                                visible_aspect_count=sr.get("number_of_visible_aspects"),
+                                extracted_text_json=json.dumps([sr.get("extracted_text") or ""], ensure_ascii=False),
+                                confidence_score=sr.get("confidence_score"),
+                                verification_status="REVIEW_REQUIRED",
+                                image_reference=sr.get("image_reference") or image_url,
+                                bbox_json=json.dumps(meta_blob.get("lenses", []), ensure_ascii=False),
+                                analysis_notes=meta_blob.get("notes") or SAFETY_NOTICE,
+                                extraction_timestamp=sr["extraction_timestamp"],
+                            ))
+                            row_map = RailwaySignalAnalyzer.to_excel_structured_row(sr)
+                            vision_signals.append({
+                                "category": "Railway Signal Inspection",
+                                "field_name": sr.get("signal_id") or f"Signal Head #{sr.get('signal_head_number', 1)}",
+                                "value": f"{sr.get('visible_light_color')} ({sr.get('illumination_status')})",
+                                "unit": f"{sr.get('number_of_visible_aspects', 0)} aspects",
+                                "confidence": float(sr.get("confidence_score") or 0.5),
+                                "page_number": pno,
+                                "source_type": "railway_signal_cv",
+                                "validation_status": "needs_review",
+                                "validation_note": SAFETY_NOTICE,
+                                "structured_row": row_map,
+                            })
+                        cv_res["diagram_type"] = "railway_signal_image"
+                        cv_res["needs_review"] = True
+                        sig_desc = "; ".join(
+                            f"Head#{r['signal_head_number']}: {r['visible_light_color']} [{r['illumination_status']}]"
+                            for r in sig_records
+                        )
+                        if sig_desc:
+                            cv_res["description"] = f"Railway Signal Inspection (REVIEW_REQUIRED): {sig_desc}"
+                    db_session.add(ExtractedDiagram(
+                        document_id=document_id,
+                        page_number=pno,
+                        diagram_index=idx,
+                        filename=fname,
+                        image_path=str(img_p),
+                        image_url=image_url,
+                        diagram_type=cv_res.get("diagram_type", "technical_diagram"),
+                        provider=provider,
+                        description=cv_res.get("description", ""),
+                        components_json=json.dumps(cv_res.get("components", []), ensure_ascii=False),
+                        connections_json=json.dumps(cv_res.get("connections", []), ensure_ascii=False),
+                        symbols_json=json.dumps(cv_res.get("symbols", []), ensure_ascii=False),
+                        labels_json=json.dumps(cv_res.get("labels", []), ensure_ascii=False),
+                        measurements_json=json.dumps(cv_res.get("measurements", []), ensure_ascii=False),
+                        confidence=float(cv_res.get("confidence", 0.7)),
+                        needs_review=bool(cv_res.get("needs_review", False)),
+                    ))
+                    diagram_analyses.append({
+                        "page_number": pno,
+                        "filename": fname,
+                        "image_path": str(img_p),
+                        "image_url": image_url,
+                        "provider": provider,
+                        **cv_res,
+                    })
+
+                if self.vision_service.is_configured():
+                    for tp in text_pages:
+                        pno = int(tp.get("page", 1))
+                        if pno in seen_pages_vision:
+                            continue
+                        if tp.get("ocr_engine") in ("text", "pandas_excel"):
+                            continue
+                        if not tp.get("is_scanned") and any(t.get("page") == pno for t in tables):
+                            continue
+                        prev_p = Path(tp.get("preview_path", ""))
+                        if prev_p.exists():
+                            v_res = await self.vision_service.analyze_page_or_diagram(
+                                prev_p, ocr_context=tp.get("text", ""), page_number=pno
+                            )
+                            if v_res.get("structured"):
+                                self._merge_vision_structured_findings(v_res["structured"], pno, tables, vision_signals)
+
+            if detected_railway_signals and domain in ("general_technical", "scanned_document", "general"):
+                classification["domain"] = "railway_signalling"
+                classification["domain_label"] = "Railway Signalling & Technical Control"
+                classification["confidence"] = max(float(classification.get("confidence", 0.5)), 0.90)
+                domain = classification["domain"]
+                document.domain = domain
+                document.domain_confidence = classification["confidence"]
 
             persisted_tables = []
             for idx_t, tbl in enumerate(tables, start=1):
@@ -594,15 +630,6 @@ class DocumentProcessor:
                 db_session, job, document_id, "vision_analysis", "completed", 50,
                 f"Analyzed {len(diagram_analyses)} diagram/visual region(s) ({vision_health['provider']})",
             )
-
-            classification = self.classifier.classify(full_text, document.filename)
-            if detected_railway_signals and classification["domain"] == "general":
-                classification["domain"] = "railway_signalling"
-                classification["domain_label"] = "Railway Signalling & Technical Control"
-                classification["confidence"] = max(float(classification.get("confidence", 0.5)), 0.90)
-            domain = classification["domain"]
-            document.domain = domain
-            document.domain_confidence = classification["confidence"]
 
             # 7. CHUNKING
             await self._check_cancelled(db_session, job)
@@ -657,7 +684,11 @@ class DocumentProcessor:
             raw_records.extend(vision_signals)
 
             specialized_recs: List[Dict[str, Any]] = []
-            if domain == "banking_statement":
+            if domain == "academic_attendance":
+                from app.services.academic_extractor import AcademicReportExtractor
+                acad_res = AcademicReportExtractor.extract_reports(text_pages, persisted_tables)
+                specialized_recs = acad_res.get("records", [])
+            elif domain == "banking_statement":
                 specialized_recs = self.specialized_extractor.extract_banking_records(text_pages, persisted_tables)
             elif domain == "railway_signalling":
                 specialized_recs = self.specialized_extractor.extract_railway_records(text_pages, persisted_tables, diagram_analyses)
@@ -670,7 +701,7 @@ class DocumentProcessor:
 
             has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
             skip_gen_tables = has_specialized_rows or bool(vision_signals)
-            skip_gen_text = bool(vision_signals) or (domain in ("banking_statement", "financial_invoice", "inventory_stock", "expense_report") and has_specialized_rows)
+            skip_gen_text = bool(vision_signals) or (domain in ("academic_attendance", "banking_statement", "financial_invoice", "inventory_stock", "expense_report") and has_specialized_rows)
             eff_diagrams = [] if vision_signals else diagram_analyses
 
             general_records = await self.extractor.extract_structured_data(
@@ -748,10 +779,12 @@ class DocumentProcessor:
             )
 
             # 13, 14, 15 & 16. EXCEL MAPPING, WRITING, SAVING & CELL VERIFICATION
-            # Include railway signal CV observations so Phase 6 spreadsheets explicitly carry Verification Status = REVIEW_REQUIRED
+            # Include railway signal CV and flagged academic rows (e.g. scientific-notation IDs) with explicit NEEDS_REVIEW status
             approved_recs = [
                 r for r in validated
-                if r.get("validation_status") != "needs_review" or r.get("source_type") == "railway_signal_cv"
+                if r.get("validation_status") != "needs_review"
+                or r.get("source_type") == "railway_signal_cv"
+                or domain == "academic_attendance"
             ]
             payload = self._to_excel_payload(approved_recs, document.filename)
             struct_rows = [p for p in payload if "structured_row" in p]
@@ -892,29 +925,94 @@ class DocumentProcessor:
                             except Exception:
                                 saved_map = None
 
-                        excel_result = await excel_dispatch(
-                            sid_scope,
-                            "update_workbook",
-                            {
-                                "file_path": dest_path,
+                        # Group multi-section reports (e.g. 9 separate CIA attendance/marksheets) into per-report worksheets
+                        sheet_buckets: Dict[str, List[Dict[str, Any]]] = {}
+                        for item_p in to_insert:
+                            sr_p = item_p.get("structured_row") if isinstance(item_p.get("structured_row"), dict) else {}
+                            ws_hint = str(sr_p.get("_worksheet") or "").strip() if sr_p else ""
+                            if ws_hint:
+                                sheet_buckets.setdefault(ws_hint[:31], []).append(item_p)
+
+                        if len(sheet_buckets) > 1 or (len(sheet_buckets) == 1 and not worksheet_name):
+                            agg_added = 0
+                            agg_updated = 0
+                            agg_skipped = 0
+                            agg_cols_added = 0
+                            agg_verified = True
+                            agg_details: List[str] = []
+                            last_res: Dict[str, Any] = {}
+                            written_tabs: List[str] = []
+                            for b_tab, b_rows in sheet_buckets.items():
+                                part_res = await excel_dispatch(
+                                    sid_scope,
+                                    "update_workbook",
+                                    {
+                                        "file_path": dest_path,
+                                        "worksheet_name": b_tab,
+                                        "records": b_rows,
+                                        "column_mapping": None,
+                                        "duplicate_handling": dup_mode,
+                                        "create_missing_columns": True,
+                                        "force_incompatible_columns": False,
+                                        "approved_paths": all_approved_paths,
+                                    },
+                                    ExcelAutomationEngine.update_workbook_records,
+                                    file_path_str=dest_path,
+                                    worksheet_name=b_tab,
+                                    records_to_insert=b_rows,
+                                    column_mapping=None,
+                                    duplicate_handling=dup_mode,
+                                    create_missing_columns=True,
+                                    force_incompatible_columns=False,
+                                    approved_paths=all_approved_paths,
+                                )
+                                written_tabs.append(b_tab)
+                                agg_added += int(part_res.get("rows_added", 0))
+                                agg_updated += int(part_res.get("rows_updated", 0))
+                                agg_skipped += int(part_res.get("duplicates_skipped", 0))
+                                agg_cols_added += int(part_res.get("columns_added", 0))
+                                if not part_res.get("verified"):
+                                    agg_verified = False
+                                if part_res.get("verification_details"):
+                                    agg_details.append(f"[{b_tab}] {part_res['verification_details']}")
+                                last_res = part_res
+                            dest_tab = written_tabs[0] if len(written_tabs) == 1 else ", ".join(written_tabs)[:120]
+                            job.target_worksheet_name = dest_tab
+                            excel_result = {
+                                **last_res,
                                 "worksheet_name": dest_tab,
-                                "records": to_insert,
-                                "column_mapping": saved_map,
-                                "duplicate_handling": dup_mode,
-                                "create_missing_columns": create_cols,
-                                "force_incompatible_columns": False,
-                                "approved_paths": all_approved_paths,
-                            },
-                            ExcelAutomationEngine.update_workbook_records,
-                            file_path_str=dest_path,
-                            worksheet_name=dest_tab,
-                            records_to_insert=to_insert,
-                            column_mapping=saved_map,
-                            duplicate_handling=dup_mode,
-                            create_missing_columns=create_cols,
-                            force_incompatible_columns=False,
-                            approved_paths=all_approved_paths,
-                        )
+                                "rows_added": agg_added,
+                                "rows_updated": agg_updated,
+                                "duplicates_skipped": agg_skipped,
+                                "columns_added": agg_cols_added,
+                                "verified": agg_verified,
+                                "verification_details": " | ".join(agg_details)[:1000],
+                                "status": "Synchronized" if agg_verified else "Failed",
+                            }
+                        else:
+                            excel_result = await excel_dispatch(
+                                sid_scope,
+                                "update_workbook",
+                                {
+                                    "file_path": dest_path,
+                                    "worksheet_name": dest_tab,
+                                    "records": to_insert,
+                                    "column_mapping": saved_map,
+                                    "duplicate_handling": dup_mode,
+                                    "create_missing_columns": create_cols,
+                                    "force_incompatible_columns": False,
+                                    "approved_paths": all_approved_paths,
+                                },
+                                ExcelAutomationEngine.update_workbook_records,
+                                file_path_str=dest_path,
+                                worksheet_name=dest_tab,
+                                records_to_insert=to_insert,
+                                column_mapping=saved_map,
+                                duplicate_handling=dup_mode,
+                                create_missing_columns=create_cols,
+                                force_incompatible_columns=False,
+                                approved_paths=all_approved_paths,
+                            )
                         is_system_auto_book = auto_provisioned or (
                             Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx" and not sep_mode
                         )

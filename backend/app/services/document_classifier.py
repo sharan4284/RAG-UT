@@ -23,15 +23,14 @@ class DocumentClassifier:
 
     RAILWAY_KEYWORDS = [
         "signalling", "signaling", "interlocking", "track circuit", "point machine",
-        "axle counter", "aspect", "route", "block section", "shunt signal",
-        "relay", "fail-safe", "overlap", "station master", "route setting",
-        "signal number", "calling-on", "track clearance", "home signal", "starter signal",
-        "cenelec", "sil-4"
+        "axle counter", "block section", "shunt signal", "fail-safe", "station master",
+        "route setting", "signal number", "calling-on", "track clearance", "home signal",
+        "starter signal", "cenelec", "sil-4", "railway signal", "signal aspect", "semaphor",
     ]
 
     ENGINEERING_KEYWORDS = [
         "schematic", "tolerance", "drawing", "dimension", "bom", "bill of materials",
-        "voltage", "quiescent", "current", "resistor", "capacitor", "operating temperature",
+        "voltage", "quiescent", "resistor", "capacitor", "operating temperature",
         "pinout", "dielectric", "chassis", "torque", "cad", "assembly", "microcontroller"
     ]
 
@@ -50,13 +49,33 @@ class DocumentClassifier:
         "employee", "payment method", "approval status", "per diem", "corporate card"
     ]
 
-    GOVERNMENT_ACADEMIC_KEYWORDS = [
-        "ministry", "department of", "government", "university", "college",
-        "syllabus", "curriculum", "semester", "transcript", "ordinance", "circular", "gazette"
+    ACADEMIC_KEYWORDS = [
+        "attendance", "attendence", "atten (%)", "atten %", "assessment report",
+        "internal assessment", "register no", "name of the student", "student",
+        "academic year", "semester", "regulations", "class advisor",
+        "cia attendance", "cia i", "cia ii", "mark details", "marks (out of",
+        "mark (out off", "subject code", "subject name", "overall attendance",
+        "controller of examinations", "autonomous institution", "marksheet", "cgpa", "gpa",
     ]
 
-    def classify(self, text: str, filename: str = "") -> Dict[str, Any]:
-        combined = f"{filename.lower()} {text.lower()}"
+    GOVERNMENT_ACADEMIC_KEYWORDS = [
+        "ministry", "department of", "government", "university", "college",
+        "syllabus", "curriculum", "transcript", "ordinance", "circular", "gazette"
+    ]
+
+    def classify(
+        self,
+        text: str,
+        filename: str = "",
+        tables: Optional[List[Dict[str, Any]]] = None,
+        is_scanned_doc: bool = False,
+    ) -> Dict[str, Any]:
+        top_text = text[:2000].lower()
+        table_header_text = " ".join(
+            " ".join(str(h or "") for h in (t.get("headers") or []))
+            for t in (tables or [])[:12]
+        ).lower()
+        combined = f"{filename.lower()} {top_text} {table_header_text} {text.lower()}"
 
         banking_score = sum(1 for kw in self.BANKING_KEYWORDS if kw in combined)
         railway_score = sum(1 for kw in self.RAILWAY_KEYWORDS if kw in combined)
@@ -64,23 +83,50 @@ class DocumentClassifier:
         invoice_score = sum(1 for kw in self.INVOICE_KEYWORDS if kw in combined)
         inventory_score = sum(1 for kw in self.INVENTORY_KEYWORDS if kw in combined)
         expense_score = sum(1 for kw in self.EXPENSE_KEYWORDS if kw in combined)
+        academic_score = sum(1 for kw in self.ACADEMIC_KEYWORDS if kw in combined)
         gov_acad_score = sum(1 for kw in self.GOVERNMENT_ACADEMIC_KEYWORDS if kw in combined)
 
+        # Strong structural boosts from title + actual extracted table headers
+        title_boost_acad = sum(
+            1.2 for kw in ("assessment report", "attendance details", "attendence details", "mark details", "cia ")
+            if kw in top_text or kw in filename.lower()
+        )
+        hdr_boost_acad = sum(
+            1.2 for kw in ("register", "name of the student", "atten", "mark", "subject")
+            if kw in table_header_text
+        )
+        hdr_boost_bank = sum(1.0 for kw in ("debit", "credit", "balance") if kw in table_header_text)
+        hdr_boost_inv = sum(1.0 for kw in ("qty", "unit price", "invoice") if kw in table_header_text)
+
         scores = {
-            "banking_statement": banking_score * 1.5,
-            "railway_signalling": railway_score * 1.8,
-            "financial_invoice": invoice_score * 1.4,
+            "academic_attendance": academic_score * 1.6 + title_boost_acad + hdr_boost_acad + (gov_acad_score * 0.4 if academic_score >= 2 else 0.0),
+            "banking_statement": banking_score * 1.5 + hdr_boost_bank,
+            "financial_invoice": invoice_score * 1.45 + hdr_boost_inv,
             "expense_report": expense_score * 1.45,
             "inventory_stock": inventory_score * 1.45,
+            "railway_signalling": railway_score * 1.8,
             "engineering_spec": eng_score * 1.2,
-            "government_academic": gov_acad_score * 1.3,
+            "government_academic": gov_acad_score * 1.2,
         }
 
+        # Guard: Do not let minor stray railway words hijack strongly academic/financial/invoice documents
+        if scores["academic_attendance"] >= 4.0 or scores["financial_invoice"] >= 4.0 or scores["banking_statement"] >= 4.0:
+            if scores["railway_signalling"] < 5.0:
+                scores["railway_signalling"] = 0.0
+
         top_domain, top_score = max(scores.items(), key=lambda x: x[1])
+        total_table_rows = sum(len(t.get("rows") or []) for t in (tables or []))
 
         if top_score < 2.5:
-            domain = "general_technical"
-            confidence = 0.72
+            if total_table_rows >= 4:
+                domain = "spreadsheet_tabular"
+                confidence = min(0.92, round(0.76 + min(total_table_rows, 50) * 0.003, 2))
+            elif is_scanned_doc:
+                domain = "scanned_document"
+                confidence = 0.74
+            else:
+                domain = "general_technical"
+                confidence = 0.72
         else:
             domain = top_domain
             confidence = min(0.98, round(0.70 + (top_score * 0.03), 2))
@@ -127,6 +173,16 @@ class DocumentClassifier:
                 "Component ID", "Description", "Value / Rating",
                 "Tolerance", "Unit", "Physical Dimensions", "Connection / Pinout",
                 "Source Document", "Page Reference"
+            ]
+        if domain == "academic_attendance":
+            return [
+                "S.NO.", "REGISTER NO.", "NAME OF THE STUDENT",
+                "Assessment Report No.", "Assessment Report Period",
+                "Subject / Component Metrics", "Validation Status",
+            ]
+        if domain == "spreadsheet_tabular":
+            return [
+                "Row No.", "Table Section", "Structured Columns", "Validation Status",
             ]
         return [
             "Record ID", "Category", "Field Name", "Extracted Value",

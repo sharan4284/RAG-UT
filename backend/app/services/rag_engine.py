@@ -818,7 +818,8 @@ class RagDocumentEngine:
             target_fields=cleaned_targets,
         )
 
-        if llm_records:
+        has_structured_domain_rows = any(r.get("structured_row") is not None for r in enriched_records)
+        if llm_records and not (domain == "academic_attendance" and has_structured_domain_rows and not cleaned_targets):
             existing_sigs = {
                 (str(r.get("field_name") or "").strip().lower(), str(r.get("value") or "").strip().lower())
                 for r in enriched_records

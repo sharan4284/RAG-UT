@@ -865,19 +865,49 @@ class ExcelAutomationEngine:
             ws.views.sheetView[0].showGridLines = True
 
         existing_headers: List[str] = []
+        header_row = 1
+        meta_banner = None
+        for r_rec in records:
+            sr = r_rec.get("structured_row")
+            if isinstance(sr, dict) and isinstance(sr.get("_report_metadata"), dict) and sr["_report_metadata"]:
+                meta_banner = sr["_report_metadata"]
+                break
+
+        # Detect existing header row (either Row 1 or below a Report Metadata Banner on rows 1..10)
         if ws.max_row >= 1:
+            if ws.tables:
+                try:
+                    first_tbl = next(iter(ws.tables.values()))
+                    m_hr = re.match(r"^[A-Z]+(\d+):", str(first_tbl.ref or ""))
+                    if m_hr:
+                        header_row = int(m_hr.group(1))
+                except Exception:
+                    header_row = 1
+            elif ws.max_row > 1:
+                for probe_r in range(1, min(11, ws.max_row + 1)):
+                    v0 = str(ws.cell(row=probe_r, column=1).value or "").strip().lower()
+                    if v0 in ("s.no.", "s.no", "sno", "sl.no.", "invoice number", "transaction date"):
+                        header_row = probe_r
+                        break
             for c in range(1, ws.max_column + 1):
-                v = ws.cell(row=1, column=c).value
+                v = ws.cell(row=header_row, column=c).value
                 if v is not None and str(v).strip():
                     existing_headers.append(str(v).strip())
+
+        is_academic_sheet = any(
+            isinstance(r.get("structured_row"), dict) and r["structured_row"].get("_sheet_kind") == "academic_report"
+            for r in records
+        )
 
         columns_added = 0
         if not existing_headers:
             suggestion = cls.suggest_column_mapping(records, None)
             existing_headers = suggestion["target_headers"]
             effective_mapping = column_mapping or suggestion["suggested_mapping"]
-            cls._write_styled_headers_openpyxl(ws, existing_headers)
-            ws.freeze_panes = "A2"
+            if meta_banner and ws.max_row <= 1:
+                header_row = cls._write_report_metadata_banner_openpyxl(ws, meta_banner, max(len(existing_headers), 6))
+            cls._write_styled_headers_openpyxl(ws, existing_headers, header_row=header_row)
+            ws.freeze_panes = f"A{header_row + 1}"
             columns_added = len(existing_headers)
         else:
             if column_mapping:
@@ -915,7 +945,7 @@ class ExcelAutomationEngine:
                 for tgt_col in list(effective_mapping.keys()):
                     if tgt_col and tgt_col not in existing_headers:
                         existing_headers.append(tgt_col)
-                        c = ws.cell(row=1, column=len(existing_headers), value=tgt_col)
+                        c = ws.cell(row=header_row, column=len(existing_headers), value=tgt_col)
                         cls._style_single_header(c)
                         columns_added += 1
                 if not column_mapping and unmapped_srcs:
@@ -923,7 +953,7 @@ class ExcelAutomationEngine:
                         if src_col not in existing_headers:
                             existing_headers.append(src_col)
                             effective_mapping[src_col] = src_col
-                            c = ws.cell(row=1, column=len(existing_headers), value=src_col)
+                            c = ws.cell(row=header_row, column=len(existing_headers), value=src_col)
                             cls._style_single_header(c)
                             columns_added += 1
 
@@ -932,9 +962,9 @@ class ExcelAutomationEngine:
         pk_col_idx = cls._find_primary_key_col(existing_headers)
         pk_to_row: Dict[str, Tuple[int, Tuple[str, ...]]] = {}
         summary_formula_row: Optional[int] = None
-        last_data_row = 1
+        last_data_row = header_row
 
-        for r in range(2, ws.max_row + 1):
+        for r in range(header_row + 1, ws.max_row + 1):
             row_vals = [ws.cell(row=r, column=c).value for c in range(1, len(existing_headers) + 1)]
             if not any(v is not None and str(v).strip() != "" for v in row_vals):
                 continue
@@ -1012,7 +1042,7 @@ class ExcelAutomationEngine:
         inserted_row_numbers: List[int] = []
         inserted_count = len(new_rows)
         if inserted_count > 0:
-            insert_start = (last_data_row + 1) if summary_formula_row is not None else (last_data_row + 1 if last_data_row >= 2 else 2)
+            insert_start = last_data_row + 1
             if summary_formula_row is not None and insert_start <= summary_formula_row:
                 ws.insert_rows(summary_formula_row, amount=inserted_count)
                 cls._shift_summary_formulas(ws, summary_formula_row + inserted_count, insert_start - 1 + inserted_count)
@@ -1025,19 +1055,22 @@ class ExcelAutomationEngine:
 
             final_data_end = inserted_row_numbers[-1]
         else:
-            final_data_end = max(last_data_row, 2)
+            final_data_end = max(last_data_row, header_row + 1)
 
         # Keep AutoFilter & Excel ListObject table bounds + autoFilter.ref + TableColumns synchronized
-        cls._sync_worksheet_table_bounds(ws, sheet_name, existing_headers, final_data_end, is_xlsx=(path.suffix.lower() == ".xlsx"))
+        cls._sync_worksheet_table_bounds(
+            ws, sheet_name, existing_headers, final_data_end,
+            is_xlsx=(path.suffix.lower() == ".xlsx"), header_row=header_row,
+        )
 
-        # Add automatic Subtotal row for multi-row numeric/currency sheets when no summary row exists yet
-        if summary_formula_row is None and len(new_rows) >= 2 and final_data_end >= 3:
-            cls._append_totals_row_openpyxl(ws, existing_headers, final_data_end, new_rows)
+        # Add automatic Subtotal row for multi-row numeric/currency sheets (skip academic attendance/mark sheets)
+        if not is_academic_sheet and summary_formula_row is None and len(new_rows) >= 2 and final_data_end >= header_row + 2:
+            cls._append_totals_row_openpyxl(ws, existing_headers, final_data_end, new_rows, start_row=header_row + 1)
 
-        # Conditional formatting for review/verified statuses
-        cls._apply_status_conditional_formatting(ws, existing_headers, max(final_data_end, 2))
+        # Conditional formatting for review/verified statuses + attendance % thresholds
+        cls._apply_status_conditional_formatting(ws, existing_headers, max(final_data_end, header_row + 1), start_row=header_row + 1)
 
-        ws.freeze_panes = "A2"
+        ws.freeze_panes = f"A{header_row + 1}"
         cls._autofit_columns(ws)
         total_rows_after = ws.max_row
 
@@ -1276,13 +1309,13 @@ class ExcelAutomationEngine:
 
     @classmethod
     def _sync_worksheet_table_bounds(
-        cls, ws, sheet_name: str, existing_headers: List[str], final_data_end: int, is_xlsx: bool = True
+        cls, ws, sheet_name: str, existing_headers: List[str], final_data_end: int, is_xlsx: bool = True, header_row: int = 1
     ) -> None:
         """Keeps worksheet auto_filter, ListObject Table ref, inner table.autoFilter, and tableColumns in strict sync."""
         if not existing_headers:
             return
         last_col_let = get_column_letter(len(existing_headers))
-        target_ref = f"A1:{last_col_let}{max(final_data_end, 2)}"
+        target_ref = f"A{header_row}:{last_col_let}{max(final_data_end, header_row + 1)}"
         ws.auto_filter.ref = target_ref
 
         # Build deduplicated unique column names required by Excel ListObject XML schema
@@ -1301,7 +1334,7 @@ class ExcelAutomationEngine:
                 tbl.ref = target_ref
                 tbl.autoFilter = AutoFilter(ref=target_ref)
                 tbl.tableColumns = [TableColumn(id=i + 1, name=cname) for i, cname in enumerate(unique_col_names)]
-        elif is_xlsx and final_data_end >= 2:
+        elif is_xlsx and final_data_end >= header_row + 1:
             try:
                 t_name = f"Tbl_{re.sub(r'[^A-Za-z0-9]', '', sheet_name)[:20] or 'Data'}"
                 if t_name not in ws.tables:
@@ -1458,11 +1491,53 @@ class ExcelAutomationEngine:
             raise
 
     @classmethod
-    def _write_styled_headers_openpyxl(cls, ws, headers: List[str]):
+    def _write_report_metadata_banner_openpyxl(cls, ws, meta: Dict[str, str], span_cols: int) -> int:
+        """Writes an executive metadata banner at the top of an academic/report worksheet and returns the 1-based table header row."""
+        banner_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+        banner_font = Font(bold=True, color="FFFFFF", size=11)
+        key_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+        key_font = Font(bold=True, color="0F172A", size=10)
+        val_font = Font(color="0F172A", size=10)
+
+        title_parts = [p for p in (meta.get("Institution"), meta.get("Report Title")) if p]
+        title_text = " — ".join(title_parts) if title_parts else "Academic Assessment Report"
+        r_idx = 1
+        end_span = max(min(span_cols, 8), 4)
+        for c_i in range(1, end_span + 1):
+            c = ws.cell(row=r_idx, column=c_i)
+            c.fill = banner_fill
+            c.font = banner_font
+            c.border = cls.THIN_BORDER
+            if c_i == 1:
+                c.value = title_text
+                c.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[r_idx].height = 24
+        r_idx += 1
+
+        meta_order = [k for k in ("Academic Year", "Regulations", "Semester / Dept / Sec", "Class Advisor", "Assessment Report No.", "Assessment Report Period") if meta.get(k)]
+        for i in range(0, len(meta_order), 2):
+            k1 = meta_order[i]
+            c_k1 = ws.cell(row=r_idx, column=1, value=k1)
+            c_k1.fill, c_k1.font, c_k1.border = key_fill, key_font, cls.THIN_BORDER
+            c_v1 = ws.cell(row=r_idx, column=2, value=meta[k1])
+            c_v1.font, c_v1.border = val_font, cls.THIN_BORDER
+            if i + 1 < len(meta_order):
+                k2 = meta_order[i + 1]
+                c_k2 = ws.cell(row=r_idx, column=3, value=k2)
+                c_k2.fill, c_k2.font, c_k2.border = key_fill, key_font, cls.THIN_BORDER
+                c_v2 = ws.cell(row=r_idx, column=4, value=meta[k2])
+                c_v2.font, c_v2.border = val_font, cls.THIN_BORDER
+            ws.row_dimensions[r_idx].height = 20
+            r_idx += 1
+
+        return r_idx + 1  # Leave 1 clean visual separator row before Table Headers
+
+    @classmethod
+    def _write_styled_headers_openpyxl(cls, ws, headers: List[str], header_row: int = 1):
         for c_idx, h in enumerate(headers, start=1):
-            c = ws.cell(row=1, column=c_idx, value=h)
+            c = ws.cell(row=header_row, column=c_idx, value=h)
             cls._style_single_header(c)
-        ws.row_dimensions[1].height = 24
+        ws.row_dimensions[header_row].height = 26
 
     @classmethod
     def _style_single_header(cls, cell):
@@ -1494,11 +1569,14 @@ class ExcelAutomationEngine:
                 cell.fill = cls.ALT_FILL
 
             h_low = cls._norm_name(h)
+            is_pct_col = ("atten" in h_low or "(%)" in h_low or "pass %" in h_low or "percentage" in h_low)
             if isinstance(val, date):
                 cell.number_format = "YYYY-MM-DD"
                 cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             elif isinstance(val, (int, float)):
-                if h_low in cls.CURRENCY_COL_HINTS:
+                if is_pct_col and 0.0 <= float(val) <= 1.0:
+                    cell.number_format = "0%"
+                elif h_low in cls.CURRENCY_COL_HINTS:
                     cell.number_format = "#,##0.00"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
@@ -1508,12 +1586,12 @@ class ExcelAutomationEngine:
         ws.row_dimensions[row_idx].height = max(21, min(64, max_lines * 16 + 5))
 
     @classmethod
-    def _append_totals_row_openpyxl(cls, ws, headers: List[str], final_data_end: int, new_rows: List[Tuple[Dict[str, Any], List[Any]]]):
+    def _append_totals_row_openpyxl(cls, ws, headers: List[str], final_data_end: int, new_rows: List[Tuple[Dict[str, Any], List[Any]]], start_row: int = 2):
         num_cols = []
         sample_vals = new_rows[0][1] if new_rows else []
         for c_idx, h in enumerate(headers, start=1):
             hl = cls._norm_name(h)
-            if any(tok in hl for tok in ("id", "code", "number", "head", "aspect", "confidence", "zip", "phone")):
+            if any(tok in hl for tok in ("id", "code", "number", "head", "aspect", "confidence", "zip", "phone", "atten", "mark", "register", "sno", "pass %", "percentage")):
                 continue
             if hl in cls.CURRENCY_COL_HINTS or any(k in hl for k in ("qty", "quantity", "amount", "total", "price", "cost", "debit", "credit", "tax", "value")):
                 if any(isinstance(r[1][c_idx - 1], (int, float)) for r in new_rows if c_idx - 1 < len(r[1])):
@@ -1533,21 +1611,23 @@ class ExcelAutomationEngine:
                 c.alignment = Alignment(horizontal="left", vertical="center")
         for c_idx, hl in num_cols:
             col_let = get_column_letter(c_idx)
-            c = ws.cell(row=tot_r, column=c_idx, value=f"=IFERROR(SUBTOTAL(109,{col_let}2:{col_let}{final_data_end}),0)")
+            c = ws.cell(row=tot_r, column=c_idx, value=f"=IFERROR(SUBTOTAL(109,{col_let}{start_row}:{col_let}{final_data_end}),0)")
             if hl in cls.CURRENCY_COL_HINTS:
                 c.number_format = "#,##0.00"
             c.alignment = Alignment(horizontal="right", vertical="center")
         ws.row_dimensions[tot_r].height = 22
 
     @classmethod
-    def _apply_status_conditional_formatting(cls, ws, headers: List[str], end_row: int):
+    def _apply_status_conditional_formatting(cls, ws, headers: List[str], end_row: int, start_row: int = 2):
         warn_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
         ok_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+        low_atten_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+        low_atten_font = Font(bold=True, color="991B1B")
         for c_idx, h in enumerate(headers, start=1):
             hl = cls._norm_name(h)
+            col_let = get_column_letter(c_idx)
+            rng = f"{col_let}{start_row}:{col_let}{end_row}"
             if "status" in hl or "verification" in hl or "approval" in hl:
-                col_let = get_column_letter(c_idx)
-                rng = f"{col_let}2:{col_let}{end_row}"
                 try:
                     ws.conditional_formatting.add(
                         rng, CellIsRule(operator="equal", formula=['"REVIEW_REQUIRED"'], fill=warn_fill)
@@ -1560,6 +1640,19 @@ class ExcelAutomationEngine:
                     )
                     ws.conditional_formatting.add(
                         rng, CellIsRule(operator="equal", formula=['"APPROVED"'], fill=ok_fill)
+                    )
+                except Exception:
+                    pass
+            elif "atten" in hl or "pass %" in hl or "percentage" in hl:
+                try:
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="lessThan", formula=["0.75"], fill=low_atten_fill, font=low_atten_font)
+                    )
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="between", formula=["0.75", "0.8499"], fill=warn_fill)
+                    )
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="greaterThanOrEqual", formula=["0.85"], fill=ok_fill)
                     )
                 except Exception:
                     pass
@@ -1628,7 +1721,19 @@ class ExcelAutomationEngine:
         if not s:
             return ""
 
-        if cls._norm_name(header) in cls.DATE_COL_HINTS:
+        h_low = cls._norm_name(header)
+        # Preserve long numeric identifiers (Register No., Phone, Roll No.) as strings so Excel doesn't render 7.14E+11
+        if any(tok in h_low for tok in ("register", "roll no", "account", "reference", "phone", "invoice number")):
+            return s
+
+        m_pct = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", s)
+        if m_pct:
+            try:
+                return round(float(m_pct.group(1)) / 100.0, 4)
+            except ValueError:
+                pass
+
+        if h_low in cls.DATE_COL_HINTS:
             for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y"):
                 try:
                     return datetime.strptime(s, fmt).date()
@@ -1687,7 +1792,7 @@ class ExcelAutomationEngine:
         if isinstance(struct, dict) and struct:
             for k, v in struct.items():
                 k_str = str(k).strip()
-                if not k_str or cls._norm_name(k_str).replace(" ", "_") in cls._INTERNAL_META_KEYS:
+                if not k_str or k_str.startswith("_") or cls._norm_name(k_str).replace(" ", "_") in cls._INTERNAL_META_KEYS:
                     continue
                 if v is not None:
                     flat[k_str] = cls._sanitize_export_val(v, k_str)
@@ -1901,15 +2006,51 @@ class ExcelAutomationEngine:
             rows_out: List[List[str]] = []
             row_indices_1based: List[int] = []
             total_data = 0
-            for idx, r in enumerate(ws.iter_rows(values_only=True)):
-                if idx == 0:
-                    headers = [str(c).strip() if c is not None and str(c).strip() else f"Col_{i + 1}" for i, c in enumerate(r)]
-                    continue
-                if any(c is not None and str(c).strip() != "" for c in r):
-                    total_data += 1
-                    if len(rows_out) < max_rows:
-                        rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
-                        row_indices_1based.append(idx + 1)
+            all_raw = list(ws.iter_rows(values_only=True))
+            header_idx = 0
+            if all_raw:
+                r0_non = sum(1 for c in all_raw[0] if c is not None and str(c).strip())
+                if r0_non <= 6 and len(all_raw) > 2:
+                    best_non = r0_non
+                    for probe_i in range(1, min(10, len(all_raw))):
+                        pr = all_raw[probe_i]
+                        pr_non = sum(1 for c in pr if c is not None and str(c).strip())
+                        v0 = str(pr[0] if pr and pr[0] is not None else "").strip().lower()
+                        if v0 in ("s.no.", "s.no", "sno", "sl.no."):
+                            header_idx = probe_i
+                            break
+                        if pr_non > best_non and pr_non >= 6:
+                            best_non = pr_non
+                            header_idx = probe_i
+                raw_hdr_row = all_raw[header_idx]
+                last_col_h = len(raw_hdr_row)
+                while last_col_h > 0 and (raw_hdr_row[last_col_h - 1] is None or not str(raw_hdr_row[last_col_h - 1]).strip()):
+                    last_col_h -= 1
+                headers = [
+                    str(c).strip() if c is not None and str(c).strip() else f"Col_{i + 1}"
+                    for i, c in enumerate(raw_hdr_row[:max(last_col_h, 1)])
+                ]
+                pct_flags = [
+                    any(k in h.lower() for k in ("atten", "(%)", "pass %", "percentage"))
+                    for h in headers
+                ]
+                for idx in range(header_idx + 1, len(all_raw)):
+                    r = all_raw[idx]
+                    if any(c is not None and str(c).strip() != "" for c in r):
+                        total_data += 1
+                        if len(rows_out) < max_rows:
+                            formatted_r = []
+                            for c_i in range(len(headers)):
+                                cell_v = r[c_i] if c_i < len(r) else None
+                                if cell_v is None:
+                                    formatted_r.append("")
+                                elif pct_flags[c_i] and isinstance(cell_v, (int, float)) and 0.0 <= float(cell_v) <= 1.0:
+                                    pv = float(cell_v) * 100.0
+                                    formatted_r.append(f"{int(round(pv))}%" if abs(pv - round(pv)) < 1e-4 else f"{round(pv, 1)}%")
+                                else:
+                                    formatted_r.append(str(cell_v))
+                            rows_out.append(formatted_r)
+                            row_indices_1based.append(idx + 1)
 
             # Evaluate cached-empty summary formulas (e.g. SUBTOTAL(109,...)/SUM(...)) so previews show totals before Excel opens the file
             needs_formula_eval = [
