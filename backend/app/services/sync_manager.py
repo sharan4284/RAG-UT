@@ -486,7 +486,9 @@ class UnifiedSyncManager:
                 rows_updated=updated,
                 duplicates_skipped=skipped,
                 verified=verified,
+                verification_details=res.get("verification_details", ""),
                 status="Synchronized" if verified else "Failed",
+                error_message=None if verified else (res.get("verification_details") or "Excel Online sync did not confirm commit."),
             ))
             await db.commit()
             return {
@@ -501,6 +503,7 @@ class UnifiedSyncManager:
                 "target_worksheet": tab_name,
                 "target_range": res.get("target_range"),
                 "verification_details": res.get("verification_details"),
+                "error": None if verified else (res.get("verification_details") or "Excel Online sync did not confirm commit."),
             }
         except Exception as exc:
             logger.warning(f"Excel Online sync failed for doc #{doc.id}: {exc}")

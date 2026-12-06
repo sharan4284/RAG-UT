@@ -203,8 +203,26 @@ def _col_index_to_letter(idx_1based: int) -> str:
     return res or "A"
 
 
+def _sig_cell(v: Any) -> str:
+    s = " ".join(str(v if v is not None else "").split()).strip()
+    if not s:
+        return ""
+    m_pct = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", s)
+    if m_pct:
+        f = round(float(m_pct.group(1)) / 100.0, 6)
+        return str(int(f)) if f.is_integer() else f"{f:.6f}".rstrip("0").rstrip(".")
+    cleaned = s.replace(",", "").strip("$€£₹ ")
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned):
+        try:
+            f = round(float(cleaned), 6)
+            return str(int(f)) if f.is_integer() else f"{f:.6f}".rstrip("0").rstrip(".")
+        except Exception:
+            pass
+    return s.lower()
+
+
 def _row_signature(values: List[Any]) -> str:
-    norm = "|".join(str(v if v is not None else "").strip().lower() for v in values)
+    norm = "|".join(_sig_cell(v) for v in values)
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
 
 
@@ -1392,13 +1410,41 @@ class ExcelOnlineService:
                 na, ne = _norm_cell(act_v), _norm_cell(exp_v)
                 if na == ne:
                     return True
-                # Excel Online auto-converts ISO YYYY-MM-DD strings into 1900-epoch serial numbers (e.g. 46362)
-                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ne) or re.fullmatch(r"\d{4}/\d{2}/\d{2}", ne):
+                # Collapse internal whitespace/newlines and compare case-insensitively for booleans
+                na_ws = " ".join(na.split())
+                ne_ws = " ".join(ne.split())
+                if na_ws == ne_ws:
+                    return True
+                if na_ws.lower() in ("true", "false") and na_ws.lower() == ne_ws.lower():
+                    return True
+                # Currency / comma-formatted numbers (e.g. '$1,250.00' -> 1250) & float precision tolerance
+                try:
+                    fa = float(na_ws.replace(",", "").strip("$€£₹ "))
+                    # Percentage string auto-parsed by Excel into decimal fraction (e.g. '1%' -> 0.01, '12.5%' -> 0.125)
+                    m_pct = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", ne_ws)
+                    if m_pct and abs(fa - (float(m_pct.group(1)) / 100.0)) <= 1e-6:
+                        return True
+                    m_pct_act = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", na_ws)
+                    if m_pct_act:
+                        fe_only = float(ne_ws.replace(",", "").strip("$€£₹ "))
+                        if abs(fe_only - (float(m_pct_act.group(1)) / 100.0)) <= 1e-6:
+                            return True
+                    fe = float(ne_ws.replace(",", "").strip("$€£₹ "))
+                    if abs(fa - fe) <= 1e-4:
+                        return True
+                except Exception:
+                    pass
+                # Leading-zero numeric string parsed by Excel as integer (e.g. '0045' -> 45)
+                if na_ws.isdigit() and ne_ws.isdigit() and na_ws.lstrip("0") == ne_ws.lstrip("0"):
+                    return True
+                # Excel Online auto-converts ISO / slash dates into 1900-epoch serial numbers (e.g. 46362)
+                for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
                     try:
-                        ser = float(na)
+                        parsed_dt = datetime.strptime(ne_ws, fmt).strftime("%Y-%m-%d")
+                        ser = float(na_ws)
                         if 20000 <= ser <= 80000:
                             iso_dt = (datetime(1899, 12, 30) + timedelta(days=int(round(ser)))).strftime("%Y-%m-%d")
-                            if iso_dt == ne.replace("/", "-"):
+                            if iso_dt == parsed_dt:
                                 return True
                     except Exception:
                         pass
