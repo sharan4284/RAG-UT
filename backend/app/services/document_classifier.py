@@ -317,9 +317,10 @@ class SpecializedDomainExtractor:
         else:
             text_pages = text_pages_or_str or []
 
-        # 1. Extract transaction rows from parsed tables (deterministic)
+        # 1. Extract transaction rows from parsed tables (deterministic, preserving real PDF column headers)
         for tbl in tables:
-            headers = [h.lower() for h in tbl.get("headers", [])]
+            orig_headers = [str(h).strip() or f"Column_{i + 1}" for i, h in enumerate(tbl.get("headers", []))]
+            headers = [h.lower() for h in orig_headers]
             rows = tbl.get("rows", [])
             tbl_page = tbl.get("page", page_no)
 
@@ -382,24 +383,21 @@ class SpecializedDomainExtractor:
                         continue
 
                     if tx_date and (tx_debit or tx_credit or tx_bal):
+                        row_map = {
+                            orig_headers[i]: (str(row[i]).strip() if i < len(row) and row[i] is not None else "")
+                            for i in range(len(orig_headers))
+                        }
                         records.append({
                             "category": "Banking Transactions",
                             "field_name": f"{tx_date} - {tx_desc[:40]}",
-                            "value": f"Ref: {tx_ref or '-'} | Debit: {tx_debit or '0.00'} | Credit: {tx_credit or '0.00'} | Balance: {tx_bal}",
+                            "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
                             "unit": "Currency",
                             "confidence": 0.96,
                             "page_number": tbl_page,
                             "source_type": "table",
                             "validation_status": "valid",
-                            "structured_row": {
-                                "Transaction Date": tx_date,
-                                "Value Date": tx_val_date,
-                                "Reference / Cheque No": tx_ref,
-                                "Transaction Description": tx_desc,
-                                "Debit": tx_debit,
-                                "Credit": tx_credit,
-                                "Balance": tx_bal,
-                            },
+                            "_bal_nums": (tx_debit, tx_credit, tx_bal),
+                            "structured_row": row_map,
                         })
 
         # 1b. OCR / unbordered banking text line fallback when tables missed rows
@@ -453,14 +451,21 @@ class SpecializedDomainExtractor:
             if r.get("category") != "Banking Transactions":
                 continue
             sr = r.get("structured_row") or {}
+            bal_nums = r.pop("_bal_nums", None)
+            if bal_nums:
+                raw_dr, raw_cr, raw_bal = bal_nums
+            else:
+                raw_dr = sr.get("Debit") or "0"
+                raw_cr = sr.get("Credit") or "0"
+                raw_bal = sr.get("Balance") or ""
             try:
-                cur_bal = float(str(sr.get("Balance") or "").replace(",", "").strip("$€£₹ "))
+                cur_bal = float(str(raw_bal or "").replace(",", "").strip("$€£₹ "))
             except ValueError:
                 prev_bal = None
                 continue
             try:
-                dr_v = float(str(sr.get("Debit") or "0").replace(",", "").strip("$€£₹ ") or "0")
-                cr_v = float(str(sr.get("Credit") or "0").replace(",", "").strip("$€£₹ ") or "0")
+                dr_v = float(str(raw_dr or "0").replace(",", "").strip("$€£₹ ") or "0")
+                cr_v = float(str(raw_cr or "0").replace(",", "").strip("$€£₹ ") or "0")
                 if prev_bal is not None and (dr_v > 0 or cr_v > 0):
                     expected = round(prev_bal - dr_v + cr_v, 2)
                     if abs(expected - cur_bal) > 0.05:
