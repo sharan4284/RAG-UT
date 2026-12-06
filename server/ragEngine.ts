@@ -1,4 +1,10 @@
 import crypto from 'node:crypto';
+import {
+  buildEnterpriseRecords,
+  classifyEnterpriseCategory,
+  isForbiddenCellArtifact as isForbiddenArtifactStrict,
+  type DataCleaningTelemetry,
+} from './dataCleaner.ts';
 import type {
   DocumentPage,
   ExtractedDataRecord,
@@ -86,41 +92,7 @@ export function classifyDocumentDomain(
   fullText: string,
   signalsCount: number
 ): string {
-  const hay = `${filename} ${fullText}`.toLowerCase();
-  if (
-    signalsCount > 0 ||
-    /\b(railway|signal|aspect|interlocking|track circuit|shunt|axle counter|colour light|double yellow|station master)\b/.test(hay)
-  ) {
-    return 'railway_signalling';
-  }
-  if (/\b(account number|opening balance|closing balance|debit|credit|statement period|iban|ifsc)\b/.test(hay)) {
-    return 'banking_statement';
-  }
-  if (
-    /\b(cost sheet|boq|bill of quantities|rate analysis|project cost estimate|material cost sheet|labour cost)\b/.test(hay)
-  ) {
-    return 'cost_sheet';
-  }
-  if (/\b(purchase\s+order|p\.?o\.?\s*(?:no|number|#)|ship\s+to|delivery\s+challan)\b/.test(hay) && !/\btax\s+invoice\b/.test(hay)) {
-    return 'purchase_order';
-  }
-  if (/\b(quotation|quote\s*(?:no|number|#)|proforma|comparative\s+quote|valid\s+until)\b/.test(hay) && !/\btax\s+invoice\b/.test(hay)) {
-    return 'quotation';
-  }
-  if (
-    /\b(invoice|gstin|tax\s+invoice|cgst|sgst|igst|bill to|subtotal|total due|amount paid|balance due|unit price)\b/.test(hay)
-  ) {
-    return /\b(estimate|unit rate|item no|qty)\b/.test(hay) && !/\b(invoice|gstin|cgst|sgst|igst|bill to|total due)\b/.test(hay)
-      ? 'cost_sheet'
-      : 'financial_invoice';
-  }
-  if (/\b(estimate|unit rate|grand total|item no|qty)\b/.test(hay)) {
-    return 'cost_sheet';
-  }
-  if (/\b(voltage|frequency|tolerance|specification|impedance|schematic|relay|watt|ampere|khz|mhz)\b/.test(hay)) {
-    return 'engineering_spec';
-  }
-  return 'general_technical';
+  return classifyEnterpriseCategory(filename, fullText, signalsCount);
 }
 
 export function buildStructureAwareChunks(params: {
@@ -460,32 +432,8 @@ export function runHybridRagQuery(params: {
   };
 }
 
-function splitValueAndUnit(rawVal: string): { value: string; unit: string } {
-  const trimmed = String(rawVal ?? '').trim();
-  const unitMatch = /^(-?\d[\d,]*(?:\.\d+)?)\s*(kV|V|mV|A|mA|kW|MW|W|Hz|kHz|MHz|km\/h|mph|km|m|mm|cm|kg|g|ms|s|%|USD|EUR|GBP|INR|Ω|Ohm|Nos|Meter|Meters|Lot|Set|Sets|Pcs|Units)$/i.exec(
-    trimmed
-  );
-  if (unitMatch) {
-    return { value: unitMatch[1], unit: unitMatch[2] };
-  }
-  return { value: trimmed, unit: '' };
-}
-
 export function isForbiddenCellArtifact(val: string): boolean {
-  const s = String(val ?? '').trim();
-  if (!s) return false;
-  if (/^https?:\/\/\S+/i.test(s) || /^file:\/\/\S+/i.test(s)) return true;
-  if (/^\/(?:tmp|app|var|home|outputs|uploads)\//i.test(s)) return true;
-  if (/^[A-Za-z]:\\(?:Users|Windows|Temp|app)/i.test(s)) return true;
-  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-    try {
-      JSON.parse(s);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return isForbiddenArtifactStrict(val);
 }
 
 export function mapSignalAspectAndStatus(
@@ -657,6 +605,38 @@ export function isCostSheetHeaders(headers: string[]): boolean {
   return (qtyCol >= 0 && rateCol >= 0) || (qtyCol >= 0 && amtCol >= 0) || (rateCol >= 0 && amtCol >= 0);
 }
 
+export function extractStructuredRecordsWithTelemetry(params: {
+  documentId: number;
+  sessionId: string;
+  filename: string;
+  domain: string;
+  pages: DocumentPage[];
+  tables: ExtractedTableRecord[];
+  signals: RailwaySignalRecord[];
+  targetFields?: string | null;
+  referenceHits?: Array<{ dataset_id: number; dataset_name: string; title: string; content: string; score: number }>;
+  keyValues?: Array<{ key: string; value: string; page: number; bbox?: { x0: number; y0: number; x1: number; y1: number }; confidence?: number }>;
+  columnAliasMap?: Record<string, string>;
+  nextRecordId: () => number;
+}): {
+  records: ExtractedDataRecord[];
+  telemetry: DataCleaningTelemetry;
+} {
+  return buildEnterpriseRecords({
+    documentId: params.documentId,
+    sessionId: params.sessionId,
+    filename: params.filename,
+    domain: params.domain,
+    pages: params.pages,
+    tables: params.tables,
+    signals: params.signals,
+    targetFields: params.targetFields,
+    keyValues: params.keyValues,
+    columnAliasMap: params.columnAliasMap,
+    nextRecordId: params.nextRecordId,
+  });
+}
+
 export function extractStructuredRecords(params: {
   documentId: number;
   sessionId: string;
@@ -671,363 +651,7 @@ export function extractStructuredRecords(params: {
   columnAliasMap?: Record<string, string>;
   nextRecordId: () => number;
 }): ExtractedDataRecord[] {
-  const {
-    documentId,
-    sessionId,
-    filename,
-    domain,
-    pages,
-    tables,
-    signals,
-    targetFields,
-    referenceHits = [],
-    keyValues = [],
-    columnAliasMap = {},
-    nextRecordId,
-  } = params;
-  const resolveAlias = (rawHeader: string): string => {
-    const trimmed = rawHeader.trim();
-    const mapped = columnAliasMap[trimmed] || columnAliasMap[trimmed.toLowerCase()];
-    return mapped || trimmed;
-  };
-  const nowIso = new Date().toISOString();
-  const records: ExtractedDataRecord[] = [];
-  const requestedSet = new Set(
-    (targetFields || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean)
-  );
-
-  // 1. Railway Signal records (one row_group per detected head)
-  for (const sig of signals) {
-    const mapped = mapSignalAspectAndStatus(sig.visible_light_color, sig.illumination_status);
-    const aspectLabel = sig.signal_aspect || mapped.signal_aspect;
-    const statusLabel = sig.signal_status || mapped.signal_status;
-    const groupId = `doc${documentId}_signal_${sig.signal_head_number}`;
-    const pairs: Array<[string, string, number, 'valid' | 'needs_review', string, string?]> = [
-      ['Source Document', filename, 0.99, 'valid', ''],
-      ['Signal Head', `Head #${sig.signal_head_number}`, 0.98, 'valid', ''],
-      ['Signal ID', sig.signal_id || 'UNREAD', sig.signal_id && sig.signal_id !== 'UNREAD' ? 0.9 : 0.55, sig.signal_id && sig.signal_id !== 'UNREAD' ? 'valid' : 'needs_review', sig.signal_id && sig.signal_id !== 'UNREAD' ? '' : 'Signal mast ID not detected; operator verification advised'],
-      ['Signal Type', sig.signal_type, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Railway signal observation requires human verification'],
-      ['Signal Aspect', aspectLabel, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.safety_notice],
-      ['Signal Status', statusLabel, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', 'Aspect meaning mapped from detected signal light'],
-      ['Visible Light Color', sig.visible_light_color, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.safety_notice],
-      ['Illumination Status', sig.illumination_status, sig.confidence_score, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', 'Verify illumination under ambient lighting'],
-      ['Light Position', sig.light_position, sig.confidence_score, 'valid', ''],
-      ['Visible Aspects', String(sig.number_of_visible_aspects), sig.confidence_score, 'valid', ''],
-      ['Confidence Score', `${Math.round(sig.confidence_score * 100)}%`, sig.confidence_score, 'valid', ''],
-      ['Verification Status', sig.verification_status, 1.0, sig.verification_status === 'VERIFIED' ? 'valid' : 'needs_review', sig.verification_status === 'VERIFIED' ? '' : 'Human operator review required'],
-    ];
-    if (sig.route_indication) {
-      pairs.push(['Route Indication', sig.route_indication, sig.confidence_score, 'valid', 'Junction route feather / turnout indication']);
-    }
-    if (sig.subsidiary_signal) {
-      pairs.push(['Subsidiary Signal', sig.subsidiary_signal, sig.confidence_score, 'needs_review', 'Subsidiary / Calling-On / Shunt aspect requires human verification']);
-    }
-    if (sig.recommended_speed_kmh !== undefined && sig.recommended_speed_kmh !== null) {
-      pairs.push(['Recommended Speed', String(sig.recommended_speed_kmh), sig.confidence_score, 'valid', 'Derived from interlocking aspect rulebook / caution board', 'km/h']);
-    }
-    if (sig.alert_level) {
-      pairs.push(['Alert Level', sig.alert_level, sig.confidence_score, 'valid', '']);
-    }
-    if (sig.marker_plates && sig.marker_plates.length > 0) {
-      pairs.push(['Marker Plates', sig.marker_plates.join(', '), sig.confidence_score, 'valid', '']);
-    }
-    if (sig.location) {
-      pairs.push(['Location', sig.location, sig.confidence_score, 'valid', '']);
-    }
-    if (sig.direction) {
-      pairs.push(['Direction', sig.direction, sig.confidence_score, 'valid', '']);
-    }
-    if (sig.indicators || sig.annotations || sig.extracted_text) {
-      pairs.push([
-        'Technical Annotations',
-        [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | '),
-        sig.confidence_score,
-        'valid',
-        '',
-      ]);
-    }
-    for (const [field, val, conf, vStatus, vNote, unitStr] of pairs) {
-      const origin: ExtractedDataRecord['source_origin'] =
-        vStatus === 'needs_review'
-          ? 'uncertain'
-          : field === 'Signal Status' || field === 'Signal Aspect' || field === 'Recommended Speed' || field === 'Alert Level'
-            ? 'ai_inferred'
-            : 'document_extracted';
-      records.push({
-        id: nextRecordId(),
-        document_id: documentId,
-        session_id: sessionId,
-        row_group_id: groupId,
-        field_name: field,
-        value: val,
-        unit: unitStr || '',
-        category: 'railway_signal',
-        page_number: 1,
-        confidence: Number(conf.toFixed(3)),
-        validation_status: vStatus,
-        validation_note: vNote,
-        is_approved: vStatus === 'valid',
-        source_ref: `${filename} · Signal Head #${sig.signal_head_number}`,
-        source_origin: origin,
-        bbox: {
-          x0: sig.bbox.x,
-          y0: sig.bbox.y,
-          x1: sig.bbox.x + sig.bbox.w,
-          y1: sig.bbox.y + sig.bbox.h,
-        },
-        reference_dataset_id: null,
-        synced_to_excel: false,
-        updated_at: nowIso,
-      });
-    }
-  }
-
-  // 2. Table records (each row becomes a row_group so Excel builds clean wide tabular rows + arithmetic checks!)
-  const workingTables: ExtractedTableRecord[] = [...tables];
-  for (const tbl of workingTables) {
-    const isCost = isCostSheetHeaders(tbl.headers);
-    const qtyIdx = isCost ? findHeaderCol(tbl.headers, [/^qty$/i, /\bquantity\b/i]) : -1;
-    const rateIdx = isCost ? findHeaderCol(tbl.headers, [/\brate\b/i, /\bunit\s*(price|cost|rate)\b/i]) : -1;
-    const amtIdx = isCost ? findHeaderCol(tbl.headers, [/\bamount\b/i, /\bline\s*total\b/i, /\bsubtotal\b/i]) : -1;
-    const taxIdx = isCost ? findHeaderCol(tbl.headers, [/^tax(\s*amount)?$/i, /\bgst\s*amount\b/i, /\bvat\b/i]) : -1;
-    const totalIdx = isCost ? findHeaderCol(tbl.headers, [/\bgrand\s*total\b/i, /^total$/i]) : -1;
-
-    for (let rIdx = 0; rIdx < tbl.rows.length; rIdx++) {
-      const row = tbl.rows[rIdx];
-      const groupId = `doc${documentId}_t${tbl.table_index}_r${rIdx + 1}`;
-      let rowArithmeticMismatchNote = '';
-      let rowTotalMismatchNote = '';
-
-      if (isCost && qtyIdx >= 0 && rateIdx >= 0 && amtIdx >= 0) {
-        const qNum = parseNumericAmount(row[qtyIdx] ?? '');
-        const rNum = parseNumericAmount(row[rateIdx] ?? '');
-        const aNum = parseNumericAmount(row[amtIdx] ?? '');
-        if (qNum !== null && rNum !== null && aNum !== null) {
-          const expected = Number((qNum * rNum).toFixed(2));
-          const tol = Math.max(0.05, Math.abs(expected) * 0.005);
-          if (Math.abs(expected - aNum) > tol) {
-            rowArithmeticMismatchNote = `Arithmetic check failed: ${qNum} × ${rNum} = ${expected}, extracted Amount is ${aNum}`;
-          }
-        }
-      }
-
-      if (isCost && amtIdx >= 0 && taxIdx >= 0 && totalIdx >= 0) {
-        const aNum = parseNumericAmount(row[amtIdx] ?? '');
-        const tNum = parseNumericAmount(row[taxIdx] ?? '');
-        const totNum = parseNumericAmount(row[totalIdx] ?? '');
-        if (aNum !== null && tNum !== null && totNum !== null) {
-          const expectedTot = Number((aNum + tNum).toFixed(2));
-          const tol = Math.max(0.05, Math.abs(expectedTot) * 0.005);
-          if (Math.abs(expectedTot - totNum) > tol) {
-            rowTotalMismatchNote = `Total check failed: ${aNum} + ${tNum} = ${expectedTot}, extracted Total is ${totNum}`;
-          }
-        }
-      }
-
-      for (let cIdx = 0; cIdx < tbl.headers.length; cIdx++) {
-        const header = resolveAlias((tbl.headers[cIdx] || `Column_${cIdx + 1}`).trim());
-        const rawCell = String(row[cIdx] ?? '').trim();
-        if (isForbiddenCellArtifact(rawCell)) continue;
-        // Preserve unit column intact when a dedicated Unit column exists on a cost sheet
-        const hasDedicatedUnitCol = tbl.headers.some((h) => /^unit$/i.test(h.trim()));
-        const { value, unit } = hasDedicatedUnitCol ? { value: rawCell, unit: '' } : splitValueAndUnit(rawCell);
-        const isEmpty = !value;
-        const isAmtMismatch = Boolean(rowArithmeticMismatchNote && cIdx === amtIdx);
-        const isTotMismatch = Boolean(rowTotalMismatchNote && cIdx === totalIdx);
-        const isMismatchCell = isAmtMismatch || isTotMismatch;
-        const vStatus: 'valid' | 'needs_review' = isMismatchCell || isEmpty ? 'needs_review' : 'valid';
-        const vNote = isAmtMismatch
-          ? rowArithmeticMismatchNote
-          : isTotMismatch
-            ? rowTotalMismatchNote
-            : isEmpty
-              ? 'Empty cell detected in table row'
-              : '';
-
-        records.push({
-          id: nextRecordId(),
-          document_id: documentId,
-          session_id: sessionId,
-          row_group_id: groupId,
-          field_name: header,
-          value,
-          unit,
-          category: isCost ? 'cost_sheet' : domain,
-          page_number: tbl.page_number,
-          confidence: isMismatchCell ? 0.62 : isEmpty ? 0.55 : Number((tbl.confidence || 0.92).toFixed(3)),
-          validation_status: vStatus,
-          validation_note: vNote,
-          is_approved: vStatus === 'valid',
-          source_ref: `${filename} · Page ${tbl.page_number} · ${tbl.title} Row ${rIdx + 1}`,
-          source_origin: vStatus === 'needs_review' ? 'uncertain' : 'document_extracted',
-          reference_dataset_id: null,
-          synced_to_excel: false,
-          updated_at: nowIso,
-        });
-      }
-    }
-  }
-
-  // 3. Key-Value extraction from spatial OCR key-values + local page text
-  const seenKeys = new Set<string>();
-  const kvPairs: Array<{ key: string; value: string; unit: string; page: number; bbox?: { x0: number; y0: number; x1: number; y1: number }; conf?: number }> = [];
-
-  if (signals.length === 0) {
-    for (const kv of keyValues) {
-      const key = kv.key.trim().replace(/\s+/g, ' ');
-      const valRaw = kv.value.trim();
-      if (!key || !valRaw || isForbiddenCellArtifact(valRaw)) continue;
-      const normKey = key.toLowerCase();
-      if (seenKeys.has(normKey)) continue;
-      if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
-        continue;
-      }
-      seenKeys.add(normKey);
-      const { value, unit } = splitValueAndUnit(valRaw);
-      kvPairs.push({ key, value, unit, page: kv.page || 1, bbox: kv.bbox, conf: kv.confidence });
-    }
-    for (const page of pages) {
-      const lines = (page.text || '').split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.length < 4 || line.length > 220) continue;
-        const segments = line.includes(' | ') ? line.split(' | ') : [line];
-        for (const seg of segments) {
-          const match = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
-          if (!match) continue;
-          const key = match[1].trim().replace(/\s+/g, ' ');
-          const valRaw = match[2].replace(/^[=]+/, '').trim();
-          if (!valRaw || valRaw.length > 140 || isForbiddenCellArtifact(valRaw)) continue;
-          if (/^(http|https|mailto|note|warning|image file|dimensions|vision engine)$/i.test(key)) continue;
-          const normKey = key.toLowerCase();
-          if (seenKeys.has(normKey)) continue;
-          if (requestedSet.size > 0 && !requestedSet.has(normKey) && ![...requestedSet].some((rf) => normKey.includes(rf))) {
-            continue;
-          }
-          seenKeys.add(normKey);
-          const { value, unit } = splitValueAndUnit(valRaw);
-          kvPairs.push({ key, value, unit, page: page.page });
-        }
-      }
-    }
-  }
-
-  if (kvPairs.length > 0 && workingTables.length === 0) {
-    const kvGroupId = `doc${documentId}_summary_kv`;
-    if (!seenKeys.has('source document') && !seenKeys.has('document')) {
-      records.push({
-        id: nextRecordId(),
-        document_id: documentId,
-        session_id: sessionId,
-        row_group_id: kvGroupId,
-        field_name: 'Source Document',
-        value: filename,
-        unit: '',
-        category: domain,
-        page_number: 1,
-        confidence: 0.99,
-        validation_status: 'valid',
-        validation_note: '',
-        is_approved: true,
-        source_ref: `${filename} · Page 1`,
-        source_origin: 'document_extracted',
-        reference_dataset_id: null,
-        synced_to_excel: false,
-        updated_at: nowIso,
-      });
-    }
-    for (const kv of kvPairs.slice(0, 30)) {
-      records.push({
-        id: nextRecordId(),
-        document_id: documentId,
-        session_id: sessionId,
-        row_group_id: kvGroupId,
-        field_name: resolveAlias(kv.key),
-        value: kv.value,
-        unit: kv.unit,
-        category: domain,
-        page_number: kv.page,
-        confidence: Number((kv.conf ?? 0.91).toFixed(3)),
-        validation_status: 'valid',
-        validation_note: '',
-        is_approved: true,
-        source_ref: `${filename} · Page ${kv.page}`,
-        source_origin: 'document_extracted',
-        ...(kv.bbox ? { bbox: kv.bbox } : {}),
-        reference_dataset_id: null,
-        synced_to_excel: false,
-        updated_at: nowIso,
-      });
-    }
-  }
-
-  // Fallback if document had plain prose text without tables/KV/signals
-  if (records.length === 0) {
-    const firstText =
-      pages.map((p) => p.text).join(' ').trim().slice(0, 260) ||
-      'No machine-readable text found';
-    const groupId = `doc${documentId}_summary_1`;
-    const fallbackPairs: Array<[string, string, number, 'valid' | 'needs_review']> = [
-      ['Source Document', filename, 0.99, 'valid'],
-      ['Document Domain', domain, 0.85, 'valid'],
-      ['Extracted Summary', firstText, firstText.includes('No machine-readable') ? 0.5 : 0.82, firstText.includes('No machine-readable') ? 'needs_review' : 'valid'],
-    ];
-    for (const [f, v, c, st] of fallbackPairs) {
-      records.push({
-        id: nextRecordId(),
-        document_id: documentId,
-        session_id: sessionId,
-        row_group_id: groupId,
-        field_name: f,
-        value: v,
-        unit: '',
-        category: domain,
-        page_number: 1,
-        confidence: c,
-        validation_status: st,
-        validation_note: st === 'needs_review' ? 'Verify scanned or sparse document content' : '',
-        is_approved: st === 'valid',
-        source_ref: `${filename} · Page 1`,
-        source_origin: st === 'needs_review' ? 'uncertain' : 'document_extracted',
-        reference_dataset_id: null,
-        synced_to_excel: false,
-        updated_at: nowIso,
-      });
-    }
-  }
-
-  // Attach approved reference dataset grounding hints separately (marked 'reference_retrieved' — never mixed with extracted source values)
-  if (referenceHits.length > 0 && records.length > 0) {
-    const firstGroup = records[0].row_group_id;
-    const topRef = referenceHits[0];
-    if (topRef && !records.some((r) => r.field_name === 'Reference Match')) {
-      records.push({
-        id: nextRecordId(),
-        document_id: documentId,
-        session_id: sessionId,
-        row_group_id: firstGroup,
-        field_name: 'Reference Match',
-        value: `${topRef.dataset_name}: ${topRef.title}`.slice(0, 120),
-        unit: '',
-        category: domain,
-        page_number: 1,
-        confidence: Number(Math.min(0.95, Math.max(0.65, topRef.score)).toFixed(3)),
-        validation_status: 'valid',
-        validation_note: `Grounded from approved reference dataset #${topRef.dataset_id}`,
-        is_approved: true,
-        source_ref: `Approved Dataset: ${topRef.dataset_name}`,
-        source_origin: 'reference_retrieved',
-        reference_dataset_id: topRef.dataset_id,
-        synced_to_excel: false,
-        updated_at: nowIso,
-      });
-    }
-  }
-
-  return records;
+  return extractStructuredRecordsWithTelemetry(params).records;
 }
 
 export function extractDocumentMetadata(params: {
@@ -1040,6 +664,7 @@ export function extractDocumentMetadata(params: {
     railway_signalling: 'Railway Signal Document',
     cost_sheet: 'Cost Estimation / BOQ',
     financial_invoice: 'Invoice / Tax Bill',
+    expense_report: 'Expense Report',
     purchase_order: 'Purchase Order',
     quotation: 'Quotation / Estimate',
     banking_statement: 'Financial Statement',

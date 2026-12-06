@@ -380,16 +380,37 @@ export default function ExtractionResultsPage() {
       )}
 
       {(docDetail?.quality_report ||
+        docDetail?.cleaning_report ||
         docDetail?.skills_applied?.length > 0 ||
         (docDetail?.document_metadata && Object.keys(docDetail.document_metadata).length > 0)) && (
         <div className="card" style={{ marginBottom: 14, padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.8rem' }}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               <strong>Excel Intelligence &amp; Quality Audit:</strong>
+              {docDetail?.cleaning_report?.category_label && (
+                <span className="meta-tag">{docDetail.cleaning_report.category_label}</span>
+              )}
               {docDetail?.quality_report && (
                 <span className="meta-tag">
                   Avg Conf {Math.round((docDetail.quality_report.overall_confidence || 0) * 100)}%
                 </span>
+              )}
+              {docDetail?.cleaning_report && (
+                <>
+                  <span className="meta-tag">
+                    {docDetail.cleaning_report.records_verified_count} verified · {docDetail.cleaning_report.records_needs_review_count + docDetail.cleaning_report.records_uncertain_count} review
+                  </span>
+                  {docDetail.cleaning_report.artifacts_removed_count > 0 && (
+                    <span className="meta-tag">
+                      {docDetail.cleaning_report.artifacts_removed_count} artifact(s) stripped
+                    </span>
+                  )}
+                  {docDetail.cleaning_report.duplicates_removed_count > 0 && (
+                    <span className="meta-tag">
+                      {docDetail.cleaning_report.duplicates_removed_count} duplicate(s) removed
+                    </span>
+                  )}
+                </>
               )}
               {docDetail?.stage_timings_ms?.total_ms !== undefined && (
                 <span className="meta-tag">{Math.round(docDetail.stage_timings_ms.total_ms)}ms total</span>
@@ -414,9 +435,9 @@ export default function ExtractionResultsPage() {
               ))}
             </div>
           )}
-          {(docDetail?.quality_report?.warnings || []).length > 0 && (
+          {((docDetail?.quality_report?.warnings || []).length > 0 || (docDetail?.cleaning_report?.cleaning_notes || []).length > 0) && (
             <div style={{ fontSize: '0.77rem', color: 'var(--warning-text)' }}>
-              {docDetail.quality_report.warnings.join(' · ')}
+              {[...(docDetail?.cleaning_report?.cleaning_notes || []), ...(docDetail?.quality_report?.warnings || [])].join(' · ')}
             </div>
           )}
         </div>

@@ -212,35 +212,38 @@ test('Separate worksheet per upload is enabled by default, creates meaningfully 
     assert.ok(sigSheet, 'Railway signal worksheet must still exist');
     assert.ok(costSheet, 'Cost sheet worksheet must exist');
 
-    // Signal Aspect & Signal Status verification
+    // Corporate Title Banner + Railway Signal Schema verification (Row 1-2 banner, Row 4 headers, Row 5+ data)
+    assert.ok(String(sigSheet.getRow(1).getCell(1).value || '').length > 0, 'Signal sheet must include Row 1 Title Banner');
+    assert.ok(String(sigSheet.getRow(2).getCell(1).value || '').includes('SIG_201_red.png'), 'Signal sheet Row 2 must name source document');
     const sigHeaders: string[] = [];
-    sigSheet.getRow(1).eachCell((cell, col) => {
+    sigSheet.getRow(4).eachCell((cell, col) => {
       sigHeaders[col - 1] = String(cell.value ?? '');
     });
-    assert.ok(sigHeaders.includes('Signal Aspect'), 'Signal sheet must include Signal Aspect');
-    assert.ok(sigHeaders.includes('Signal Status'), 'Signal sheet must include Signal Status');
-    const aspectCol = sigHeaders.indexOf('Signal Aspect') + 1;
-    const statusCol = sigHeaders.indexOf('Signal Status') + 1;
-    assert.equal(String(sigSheet.getRow(2).getCell(aspectCol).value), 'Red');
-    assert.equal(String(sigSheet.getRow(2).getCell(statusCol).value), 'Stop');
+    assert.ok(sigHeaders.includes('Detected Signal Colour'), 'Signal sheet must include Detected Signal Colour');
+    assert.ok(sigHeaders.includes('Observed Visual Status'), 'Signal sheet must include Observed Visual Status');
+    assert.ok(sigHeaders.includes('Validation Status'), 'Signal sheet must include Validation Status');
+    const aspectCol = sigHeaders.indexOf('Detected Signal Colour') + 1;
+    const statusCol = sigHeaders.indexOf('Observed Visual Status') + 1;
+    assert.equal(String(sigSheet.getRow(5).getCell(aspectCol).value), 'Red');
+    assert.equal(String(sigSheet.getRow(5).getCell(statusCol).value), 'Stop');
 
-    // Cost sheet professional formatting checks: freeze panes, autoFilter, header fill, numeric types, SUM formula, no URLs/paths
-    assert.equal((costSheet.views[0] as any)?.ySplit, 1, 'Cost sheet must freeze header row 1');
+    // Cost sheet professional formatting checks: Title Banner, freeze panes at row 4, autoFilter, header fill, numeric types, SUM formula, no URLs/paths
+    assert.equal((costSheet.views[0] as any)?.ySplit, 4, 'Cost sheet must freeze Title Banner + header row 4');
     assert.ok(costSheet.autoFilter, 'Cost sheet must enable AutoFilter');
-    assert.equal(costSheet.getRow(1).getCell(1).font?.bold, true);
+    assert.equal(costSheet.getRow(4).getCell(1).font?.bold, true);
     assert.ok((costSheet.getColumn(2).width || 0) >= 12, 'Column width must auto-fit cleanly');
 
     const costHeaders: string[] = [];
-    costSheet.getRow(1).eachCell((c, idx) => {
+    costSheet.getRow(4).eachCell((c, idx) => {
       costHeaders[idx - 1] = String(c.value ?? '');
     });
     const qtyCol = costHeaders.indexOf('Quantity') + 1;
     const rateCol = costHeaders.indexOf('Rate') + 1;
     const amtCol = costHeaders.indexOf('Amount') + 1;
-    assert.equal(typeof costSheet.getRow(2).getCell(qtyCol).value, 'number');
-    assert.equal(costSheet.getRow(2).getCell(qtyCol).value, 100);
-    assert.equal(typeof costSheet.getRow(2).getCell(rateCol).value, 'number');
-    assert.equal(costSheet.getRow(2).getCell(rateCol).value, 25.5);
+    assert.equal(typeof costSheet.getRow(5).getCell(qtyCol).value, 'number');
+    assert.equal(costSheet.getRow(5).getCell(qtyCol).value, 100);
+    assert.equal(typeof costSheet.getRow(5).getCell(rateCol).value, 'number');
+    assert.equal(costSheet.getRow(5).getCell(rateCol).value, 25.5);
 
     const lastRow = costSheet.getRow(costSheet.rowCount);
     const totalFormulaVal = lastRow.getCell(amtCol).value as any;
@@ -257,8 +260,8 @@ test('Separate worksheet per upload is enabled by default, creates meaningfully 
       });
     });
 
-    // Bidirectional Sync test: edit cell in cost sheet and sync back to app records!
-    costSheet.getRow(2).getCell(costHeaders.indexOf('Remarks') + 1).value = 'Verified By Inspector';
+    // Bidirectional Sync test: edit cell in cost sheet (Row 5 first data row) and sync back to app records!
+    costSheet.getRow(5).getCell(costHeaders.indexOf('Remarks') + 1).value = 'Verified By Inspector';
     await verifyWb.xlsx.writeFile(doc2.destination_path);
     const biRes = await syncAppRecordsFromWorkbook({
       workbookBufferOrPath: doc2.destination_path,

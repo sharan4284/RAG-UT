@@ -629,81 +629,83 @@ test('Real-time pipeline: Multiple PDFs + Railway Signal Image -> Automatic Micr
   const worker = new BackgroundJobWorker({ store, graphClient: client, maxConcurrency: 1 });
   worker.start();
 
-  // 1. Upload real PDF #1
-  const pdf1Path = path.join(store.uploadsDir, 'inspection_report_1.pdf');
-  fs.writeFileSync(
-    pdf1Path,
-    buildMinimalPdf([
-      'Invoice Number: INV-2026-001',
-      'Vendor Name: Apex Rail Systems',
-      'Total Amount: 4850.00',
-      'Inspection Status: APPROVED',
-    ])
-  );
-  const doc1 = createDocRecord(store, 'sess_live', 'inspection_report_1.pdf', pdf1Path, 'pdf');
-  const job1 = worker.enqueueDocumentJob({ documentId: doc1.id, sessionId: 'sess_live' });
-  const done1 = await worker.waitForJob(job1.id);
-  assert.equal(done1?.status, 'completed');
-  assert.equal(doc1.sync_status, 'synchronized');
-  assert.equal(doc1.engine_used, 'microsoft_graph_excel_online');
+  try {
+    // 1. Upload real PDF #1
+    const pdf1Path = path.join(store.uploadsDir, 'inspection_report_1.pdf');
+    fs.writeFileSync(
+      pdf1Path,
+      buildMinimalPdf([
+        'Invoice Number: INV-2026-001',
+        'Vendor Name: Apex Rail Systems',
+        'Total Amount: 4850.00',
+        'Inspection Status: APPROVED',
+      ])
+    );
+    const doc1 = createDocRecord(store, 'sess_live', 'inspection_report_1.pdf', pdf1Path, 'pdf');
+    const job1 = worker.enqueueDocumentJob({ documentId: doc1.id, sessionId: 'sess_live' });
+    const done1 = await worker.waitForJob(job1.id);
+    assert.equal(done1?.status, 'completed');
+    assert.equal(doc1.sync_status, 'synchronized');
+    assert.equal(doc1.engine_used, 'microsoft_graph_excel_online');
 
-  const sheetAfterPdf1 = graphServer.workbooks.get('ITEM_PIPELINE')!.sheets.get('Extracted_Data')!;
-  const rowsAfterPdf1 = sheetAfterPdf1.values.length;
-  assert.ok(rowsAfterPdf1 >= 2, 'PDF #1 rows must be written directly to OneDrive workbook');
+    const sheetAfterPdf1 = graphServer.workbooks.get('ITEM_PIPELINE')!.sheets.get('Extracted_Data')!;
+    const rowsAfterPdf1 = sheetAfterPdf1.values.length;
+    assert.ok(rowsAfterPdf1 >= 2, 'PDF #1 rows must be written directly to OneDrive workbook');
 
-  // 2. Upload real PDF #2 -> must append without losing PDF #1 data
-  const pdf2Path = path.join(store.uploadsDir, 'inspection_report_2.pdf');
-  fs.writeFileSync(
-    pdf2Path,
-    buildMinimalPdf([
-      'Invoice Number: INV-2026-002',
-      'Vendor Name: Metro Track Works',
-      'Total Amount: 7200.00',
-      'Inspection Status: VERIFIED',
-    ])
-  );
-  const doc2 = createDocRecord(store, 'sess_live', 'inspection_report_2.pdf', pdf2Path, 'pdf');
-  const job2 = worker.enqueueDocumentJob({ documentId: doc2.id, sessionId: 'sess_live' });
-  const done2 = await worker.waitForJob(job2.id);
-  assert.equal(done2?.status, 'completed');
-  assert.equal(doc2.sync_status, 'synchronized');
-  assert.ok(sheetAfterPdf1.values.length > rowsAfterPdf1, 'PDF #2 must append new rows while preserving PDF #1');
+    // 2. Upload real PDF #2 -> must append without losing PDF #1 data
+    const pdf2Path = path.join(store.uploadsDir, 'inspection_report_2.pdf');
+    fs.writeFileSync(
+      pdf2Path,
+      buildMinimalPdf([
+        'Invoice Number: INV-2026-002',
+        'Vendor Name: Metro Track Works',
+        'Total Amount: 7200.00',
+        'Inspection Status: VERIFIED',
+      ])
+    );
+    const doc2 = createDocRecord(store, 'sess_live', 'inspection_report_2.pdf', pdf2Path, 'pdf');
+    const job2 = worker.enqueueDocumentJob({ documentId: doc2.id, sessionId: 'sess_live' });
+    const done2 = await worker.waitForJob(job2.id);
+    assert.equal(done2?.status, 'completed');
+    assert.equal(doc2.sync_status, 'synchronized');
+    assert.ok(sheetAfterPdf1.values.length > rowsAfterPdf1, 'PDF #2 must append new rows while preserving PDF #1');
 
-  // 3. Re-upload identical PDF #1 -> duplicate prevention!
-  const rowsBeforeDup = sheetAfterPdf1.values.length;
-  const doc1Dup = createDocRecord(store, 'sess_live', 'inspection_report_1_copy.pdf', pdf1Path, 'pdf');
-  const jobDup = worker.enqueueDocumentJob({ documentId: doc1Dup.id, sessionId: 'sess_live' });
-  const doneDup = await worker.waitForJob(jobDup.id);
-  assert.equal(doneDup?.status, 'completed');
-  assert.equal(sheetAfterPdf1.values.length, rowsBeforeDup, 'Duplicate document upload must not add duplicate rows');
+    // 3. Re-upload identical PDF #1 -> duplicate prevention!
+    const rowsBeforeDup = sheetAfterPdf1.values.length;
+    const doc1Dup = createDocRecord(store, 'sess_live', 'inspection_report_1_copy.pdf', pdf1Path, 'pdf');
+    const jobDup = worker.enqueueDocumentJob({ documentId: doc1Dup.id, sessionId: 'sess_live' });
+    const doneDup = await worker.waitForJob(jobDup.id);
+    assert.equal(doneDup?.status, 'completed');
+    assert.equal(sheetAfterPdf1.values.length, rowsBeforeDup, 'Duplicate document upload must not add duplicate rows');
 
-  // 4. Upload real Railway Signal PNG image (RED aspect) -> local HSV CV -> automatic Microsoft Graph sync!
-  const sigPngPath = path.join(store.uploadsDir, 'SIG-404_red_signal.png');
-  await generateSyntheticRailwaySignalPng(sigPngPath, 'RED');
-  const docSig = createDocRecord(store, 'sess_live', 'SIG-404_red_signal.png', sigPngPath, 'png');
-  const jobSig = worker.enqueueDocumentJob({
-    documentId: docSig.id,
-    sessionId: 'sess_live',
-    options: { worksheet_name: 'Railway_Signals' },
-  });
-  const doneSig = await worker.waitForJob(jobSig.id);
-  assert.equal(doneSig?.status, 'completed');
-  assert.equal(docSig.sync_status, 'synchronized');
-  assert.ok(docSig.signals_detected >= 1, 'Local CV must detect the railway signal head');
+    // 4. Upload real Railway Signal PNG image (RED aspect) -> local HSV CV -> automatic Microsoft Graph sync!
+    const sigPngPath = path.join(store.uploadsDir, 'SIG-404_red_signal.png');
+    await generateSyntheticRailwaySignalPng(sigPngPath, 'RED');
+    const docSig = createDocRecord(store, 'sess_live', 'SIG-404_red_signal.png', sigPngPath, 'png');
+    const jobSig = worker.enqueueDocumentJob({
+      documentId: docSig.id,
+      sessionId: 'sess_live',
+      options: { worksheet_name: 'Railway_Signals' },
+    });
+    const doneSig = await worker.waitForJob(jobSig.id);
+    assert.equal(doneSig?.status, 'completed');
+    assert.equal(docSig.sync_status, 'synchronized');
+    assert.ok(docSig.signals_detected >= 1, 'Local CV must detect the railway signal head');
 
-  const sigSheet = graphServer.workbooks.get('ITEM_PIPELINE')!.sheets.get('Railway_Signals')!;
-  assert.ok(sigSheet, 'Railway_Signals worksheet must be auto-created in OneDrive workbook');
-  assert.ok(sigSheet.values.length >= 2, 'Railway signal row must be written to OneDrive workbook');
-  const flatSignalRow = sigSheet.values[1].join(' | ');
-  assert.ok(flatSignalRow.includes('RED'), `Expected RED railway aspect in synced Excel row, got: ${flatSignalRow}`);
-  assert.ok(flatSignalRow.includes('REVIEW_REQUIRED'), 'Signal row must preserve human safety REVIEW_REQUIRED status');
+    const sigSheet = graphServer.workbooks.get('ITEM_PIPELINE')!.sheets.get('Railway_Signals')!;
+    assert.ok(sigSheet, 'Railway_Signals worksheet must be auto-created in OneDrive workbook');
+    assert.ok(sigSheet.values.length >= 2, 'Railway signal row must be written to OneDrive workbook');
+    const flatSignalRow = sigSheet.values[1].join(' | ');
+    assert.ok(/\bRED\b/i.test(flatSignalRow), `Expected Red railway colour in synced Excel row, got: ${flatSignalRow}`);
+    assert.ok(flatSignalRow.includes('NEEDS_REVIEW'), `Signal row must preserve human safety NEEDS_REVIEW status, got: ${flatSignalRow}`);
 
-  // 5. Live preview read-back from Microsoft Graph
-  const livePreview = await client.previewOnlineWorkbook('sess_live', 'Railway_Signals');
-  assert.equal(livePreview.source, 'microsoft_graph_live');
-  assert.ok(livePreview.rows.length >= 1);
-
-  await worker.stop();
+    // 5. Live preview read-back from Microsoft Graph
+    const livePreview = await client.previewOnlineWorkbook('sess_live', 'Railway_Signals');
+    assert.equal(livePreview.source, 'microsoft_graph_live');
+    assert.ok(livePreview.rows.length >= 1);
+  } finally {
+    await worker.stop();
+  }
 
   // 6. Restart persistence check: reload PersistentStore from disk
   const reloadedStore = new PersistentStore(dataDir);

@@ -840,18 +840,12 @@ export async function parseUploadedDocument(params: {
       if (delimiterTables.length > 0) tables.push(...delimiterTables);
     }
 
+    // Keep page.text strictly to genuine document OCR/VLM text (technical CV logs live in signalAnalyses/diagrams metadata only)
     const summaryLines = [
       ocrResult?.text || '',
-      cvResult.is_railway_signal_scene && !ocrLooksLikeCostOrInvoice ? cvResult.summary_description : '',
       vlmResult?.extracted_text || '',
-      vlmResult?.summary || '',
     ].filter(Boolean);
     const activeHeads = signalAnalyses[0]?.result.heads || [];
-    for (const h of activeHeads) {
-      summaryLines.push(
-        `Signal Head #${h.signal_head_number}: ID=${h.signal_id || 'UNREAD'}, Aspect=${h.visible_light_color}, Illumination=${h.illumination_status}, Type=${h.signal_type}, Confidence=${Math.round(h.confidence_score * 100)}%, Status=${h.verification_status}`
-      );
-    }
 
     const pageText = summaryLines.join('\n');
     const usedEngine = [

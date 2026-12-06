@@ -42,8 +42,10 @@ import {
   syncAppRecordsFromWorkbook,
   updateWorkbookBuffer,
   validateWorkbookFormatCompatibility,
+  type WorksheetTitleBanner,
   writeRowsToWorkbook,
 } from './server/excelEngine.ts';
+import { getCategoryDisplayLabel } from './server/dataCleaner.ts';
 import {
   BackgroundJobWorker,
   CANONICAL_PROCESSING_STAGES,
@@ -342,6 +344,27 @@ export function createAppServer(customDataDir?: string) {
     cfg.excel_disconnected = false;
     store.saveNow();
     return { wb, inspection: insp };
+  }
+
+  function buildDocTitleBanner(doc: DocumentRecord): WorksheetTitleBanner {
+    const catLabel = getCategoryDisplayLabel(doc.domain);
+    const stemTitle = path
+      .basename(doc.filename, path.extname(doc.filename))
+      .replace(/[_-]+/g, ' ')
+      .trim()
+      .toUpperCase()
+      .slice(0, 48);
+    return {
+      title: `${catLabel.toUpperCase()} — ${stemTitle || 'EXTRACTED REPORT'}`,
+      documentName: doc.filename,
+      category: catLabel,
+      subtitle:
+        doc.document_metadata?.['Invoice Number']
+          ? `Invoice: ${doc.document_metadata['Invoice Number']}`
+          : doc.document_metadata?.['Reference Number']
+            ? `Ref: ${doc.document_metadata['Reference Number']}`
+            : undefined,
+    };
   }
 
   async function resolveLocalDocumentWorksheet(params: {
@@ -1354,6 +1377,7 @@ export function createAppServer(customDataDir?: string) {
           rows,
           duplicateHandling: 'update_existing',
           createMissingColumns: true,
+          titleBanner: buildDocTitleBanner(doc),
         }).catch(() => null);
         if (wRes && wRes.verified && !store.state.onlineConnections[sessionId]?.selected_item_id) {
           doc.destination_workbook = activeWb.workbook_name;
@@ -1423,7 +1447,7 @@ export function createAppServer(customDataDir?: string) {
       (r) => r.document_id === docId && r.session_id === sessionId && (!idSet || idSet.has(r.id))
     );
     const includeSummary = String(req.query.include_summary || '') === 'true';
-    const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs, includeSummary, doc.document_metadata);
+    const buf = await buildXlsxBufferFromRecords('Extracted_Data', recs, includeSummary, doc.document_metadata, buildDocTitleBanner(doc));
     const stem = sanitizeDownloadFilename(path.basename(doc.filename, path.extname(doc.filename)), 'document');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${stem}_extracted.xlsx"`);
@@ -1508,27 +1532,36 @@ export function createAppServer(customDataDir?: string) {
 
     const groupId = `doc${sig.document_id}_signal_${sig.signal_head_number}`;
     const updates: Record<string, string> = {
+      'Signal Identifier': sig.signal_id && sig.signal_id !== 'UNREAD' ? sig.signal_id : 'NOT_DETECTED',
       'Signal ID': sig.signal_id || 'UNREAD',
+      'Detected Signal Colour': mapped.signal_aspect,
+      'Observed Visual Status': mapped.signal_status,
       'Signal Aspect': mapped.signal_aspect,
       'Signal Status': mapped.signal_status,
       'Visible Light Color': sig.visible_light_color,
       'Illumination Status': sig.illumination_status,
       'Light Position': sig.light_position,
       'Verification Status': sig.verification_status,
+      'Validation Status': sig.verification_status === 'VERIFIED' ? 'VERIFIED' : 'NEEDS_REVIEW',
       'Alert Level': sig.alert_level,
       ...(sig.route_indication ? { 'Route Indication': sig.route_indication } : {}),
       ...(sig.subsidiary_signal ? { 'Subsidiary Signal': sig.subsidiary_signal } : {}),
       ...(sig.recommended_speed_kmh !== undefined ? { 'Recommended Speed': String(sig.recommended_speed_kmh) } : {}),
       ...(sig.indicators || sig.annotations
-        ? { 'Technical Annotations': [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | ') }
+        ? { 'Visible Label': [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | ') }
         : {}),
     };
     for (const r of store.state.records) {
       if (r.document_id === sig.document_id && r.session_id === sessionId && r.row_group_id === groupId) {
         if (updates[r.field_name] !== undefined) r.value = updates[r.field_name];
-        r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : sig.verification_status === 'REJECTED' ? 'rejected' : 'needs_review';
-        r.is_approved = sig.verification_status === 'VERIFIED';
-        r.source_origin = sig.verification_status === 'VERIFIED' ? 'document_extracted' : r.source_origin;
+        if (r.field_name !== 'Validation Status') {
+          r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : sig.verification_status === 'REJECTED' ? 'rejected' : 'needs_review';
+          r.is_approved = sig.verification_status === 'VERIFIED';
+          r.source_origin = sig.verification_status === 'VERIFIED' ? 'document_extracted' : r.source_origin;
+        } else {
+          r.validation_status = sig.verification_status === 'VERIFIED' ? 'approved' : 'needs_review';
+          r.is_approved = sig.verification_status === 'VERIFIED';
+        }
         r.updated_at = sig.verified_at;
       }
     }
@@ -1567,6 +1600,7 @@ export function createAppServer(customDataDir?: string) {
         rows,
         duplicateHandling: 'update_existing',
         createMissingColumns: true,
+        titleBanner: doc ? buildDocTitleBanner(doc) : undefined,
       }).catch(() => {});
     }
 
@@ -1975,6 +2009,7 @@ export function createAppServer(customDataDir?: string) {
       columnMapping: req.body?.column_mapping || null,
       duplicateHandling: cfg.duplicate_handling,
       createMissingColumns: cfg.create_missing_columns,
+      titleBanner: buildDocTitleBanner(doc),
     });
 
     const insp = await inspectWorkbook(filePath, worksheetName);
@@ -3488,6 +3523,7 @@ export function createAppServer(customDataDir?: string) {
           rows,
           duplicateHandling: cfg.duplicate_handling,
           createMissingColumns: cfg.create_missing_columns,
+          titleBanner: buildDocTitleBanner(doc),
         });
         wb.total_rows_inserted += wRes.rows_added;
         wb.last_saved_at = new Date().toISOString();

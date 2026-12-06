@@ -316,11 +316,12 @@ test('Scenario Suite 1-8: OCR orientation/skew, FlateDecode PDF, multi-signal CV
   const sumFormulaCell = wbVerify.worksheets[1].getCell('B3').value as any;
   assert.ok(sumFormulaCell && typeof sumFormulaCell === 'object' && /COUNTA/.test(sumFormulaCell.formula || ''));
   const dataWs = wbVerify.worksheets[0];
-  const verColIdx = (dataWs.getRow(1).values as any[]).findIndex((v) => String(v || '').trim() === 'Verification Status');
-  assert.ok(verColIdx >= 1, 'Signals sheet should include Verification Status column');
+  const verColIdx = (dataWs.getRow(1).values as any[]).findIndex((v) => String(v || '').trim() === 'Validation Status');
+  assert.ok(verColIdx >= 1, 'Signals sheet should include Validation Status column');
   const dv = dataWs.getCell(2, verColIdx).dataValidation;
   assert.equal(dv?.type, 'list');
-  assert.ok(dv?.formulae?.[0]?.includes('REVIEW_REQUIRED'));
+  assert.ok(dv?.formulae?.[0]?.includes('NEEDS_REVIEW'));
+  assert.ok(dv?.formulae?.[0]?.includes('VERIFIED'));
 
   // ── 6, 7 & 8. HTTP E2E: Security guards, RAG filters, XLSX+Summary, Consecutive Uploads & Restart ──
   const { server, store, worker } = createAppServer(tmpDir);

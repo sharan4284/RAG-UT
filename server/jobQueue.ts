@@ -14,12 +14,13 @@ import {
   buildStructureAwareChunks,
   classifyDocumentDomain,
   extractDocumentMetadata,
-  extractStructuredRecords,
+  extractStructuredRecordsWithTelemetry,
   invalidateBm25Cache,
   mapSignalAspectAndStatus,
   runHybridRagQuery,
   validateExtractedDataset,
 } from './ragEngine.ts';
+import { getCategoryDisplayLabel } from './dataCleaner.ts';
 import {
   buildUniqueWorksheetName,
   createOrEnsureWorkbook,
@@ -27,6 +28,7 @@ import {
   inspectWorkbook,
   MicrosoftGraphExcelClient,
   recordsToWideRows,
+  type WorksheetTitleBanner,
   writeRowsToWorkbook,
 } from './excelEngine.ts';
 import { searchApprovedReferenceDatasets } from './datasetEngine.ts';
@@ -602,7 +604,7 @@ export class BackgroundJobWorker {
       // Structured extraction & quality control validation
       const tExt0 = performance.now();
       const columnAliasMap = getApprovedColumnAliases(this.store, doc.session_id, doc.domain);
-      const extracted = extractStructuredRecords({
+      const { records: extracted, telemetry: cleaningTelemetry } = extractStructuredRecordsWithTelemetry({
         documentId: doc.id,
         sessionId: doc.session_id,
         filename: doc.filename,
@@ -619,7 +621,14 @@ export class BackgroundJobWorker {
       timings.extraction_ms = Number((performance.now() - tExt0).toFixed(1));
       this.store.state.records.push(...extracted);
       doc.records_extracted = extracted.length;
-      this.recordStage(job, 'structured_extraction', 'completed', `Extracted ${extracted.length} structured field record(s) in ${timings.extraction_ms}ms.`, 83);
+      doc.cleaning_report = cleaningTelemetry;
+      this.recordStage(
+        job,
+        'structured_extraction',
+        'completed',
+        `Cleaned & structured ${extracted.length} field record(s) [${cleaningTelemetry.category_label}; ${cleaningTelemetry.artifacts_removed_count} noise artifact(s) removed, ${cleaningTelemetry.duplicates_removed_count} duplicate(s) stripped] in ${timings.extraction_ms}ms.`,
+        83
+      );
 
       const tVal0 = performance.now();
       const qualityReport = validateExtractedDataset({
@@ -914,6 +923,25 @@ export class BackgroundJobWorker {
             }
           }
 
+          const catLabel = getCategoryDisplayLabel(doc.domain);
+          const stemTitle = path
+            .basename(doc.filename, path.extname(doc.filename))
+            .replace(/[_-]+/g, ' ')
+            .trim()
+            .toUpperCase()
+            .slice(0, 48);
+          const titleBanner: WorksheetTitleBanner = {
+            title: `${catLabel.toUpperCase()} — ${stemTitle || 'EXTRACTED REPORT'}`,
+            documentName: doc.filename,
+            category: catLabel,
+            subtitle:
+              doc.document_metadata?.['Invoice Number']
+                ? `Invoice: ${doc.document_metadata['Invoice Number']}`
+                : doc.document_metadata?.['Reference Number']
+                  ? `Ref: ${doc.document_metadata['Reference Number']}`
+                  : undefined,
+          };
+
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to local backup workbook ${activeWb.workbook_name} [${targetSheet}]...`, 92);
           }
@@ -927,6 +955,7 @@ export class BackgroundJobWorker {
             createMissingColumns: cfg.create_missing_columns,
             skillStyling,
             cellWarnings,
+            titleBanner,
           });
           if (!writeRes.verified) {
             writeRes = await writeRowsToWorkbook({
@@ -938,12 +967,29 @@ export class BackgroundJobWorker {
               createMissingColumns: cfg.create_missing_columns,
               skillStyling,
               cellWarnings,
+              titleBanner,
             });
           }
           timings.excel_writing_ms = Number((performance.now() - tWrite0).toFixed(1));
           if (!onlineAttempted) {
-            this.recordStage(job, 'excel_writing', 'completed', `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to local backup ${targetSheet}.`, 94);
-            this.recordStage(job, 'workbook_saving', 'completed', `Atomically saved local backup ${activeWb.workbook_name}.`, 96);
+            this.recordStage(
+              job,
+              'excel_writing',
+              writeRes.verified ? 'completed' : 'failed',
+              writeRes.verified
+                ? `Wrote ${writeRes.rows_added} new / ${writeRes.rows_updated} updated row(s) to ${targetSheet}.`
+                : `Excel write failed for ${targetSheet}: ${writeRes.error_message || writeRes.verification_details}`,
+              94
+            );
+            this.recordStage(
+              job,
+              'workbook_saving',
+              writeRes.verified ? 'completed' : 'failed',
+              writeRes.verified
+                ? `Atomically saved workbook ${activeWb.workbook_name}.`
+                : `Workbook save verification failed for ${activeWb.workbook_name}.`,
+              96
+            );
             this.recordStage(job, 'cell_verification', writeRes.verified ? 'completed' : 'failed', writeRes.verification_details, 98);
           }
 
@@ -962,6 +1008,9 @@ export class BackgroundJobWorker {
             doc.destination_path = targetPath;
             doc.engine_used = 'local_backup_xlsx';
             doc.sync_status = writeRes.verified ? 'synchronized' : 'failed';
+            if (!writeRes.verified) {
+              doc.error_message = writeRes.error_message || writeRes.verification_details || 'Workbook write verification failed.';
+            }
             anySynced = writeRes.verified;
             for (const rec of extracted) {
               rec.synced_to_excel = writeRes.verified;

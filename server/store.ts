@@ -221,6 +221,20 @@ export interface DocumentRecord {
   skills_applied?: string[];
   stage_timings_ms?: PipelineStageTimings;
   quality_report?: QualityControlReport;
+  cleaning_report?: {
+    category_detected: string;
+    category_label: string;
+    schema_columns: string[];
+    artifacts_removed_count: number;
+    repeated_headers_removed_count: number;
+    noise_rows_removed_count: number;
+    duplicates_removed_count: number;
+    records_verified_count: number;
+    records_needs_review_count: number;
+    records_uncertain_count: number;
+    records_not_detected_count: number;
+    cleaning_notes: string[];
+  };
   document_metadata?: Record<string, string>;
   image_quality?: {
     is_low_resolution: boolean;
