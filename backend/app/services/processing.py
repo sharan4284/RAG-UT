@@ -25,13 +25,14 @@ import asyncio
 import ctypes
 import gc
 import json
+import re
 import sys
 import time
 import uuid
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete
@@ -421,11 +422,13 @@ class DocumentProcessor:
             # 5. INTELLIGENT DOCUMENT CLASSIFICATION BEFORE ANY SPECIALIZED VISION/RAILWAY PIPELINE
             await self._check_cancelled(db_session, job)
             all_scanned_pages = bool(text_pages) and all(bool(tp.get("is_scanned")) for tp in text_pages)
+            has_form_fields = any(bool(tp.get("form_fields")) for tp in text_pages)
             classification = self.classifier.classify(
                 full_text,
                 document.filename,
                 tables=tables,
                 is_scanned_doc=all_scanned_pages,
+                has_form_fields=has_form_fields,
             )
             domain = classification["domain"]
             document.domain = domain
@@ -449,10 +452,12 @@ class DocumentProcessor:
 
             from app.services.railway_signal_analyzer import RailwaySignalAnalyzer, SAFETY_NOTICE
 
-            # On multi-page academic/spreadsheet PDFs with extracted tables, skip running OpenCV diagram detection over repeated institution logos
+            # On multi-page academic/spreadsheet/financial/legal/medical/form PDFs with extracted tables, skip running OpenCV diagram detection over repeated logos
             skip_embedded_logo_cv = (not is_standalone_image) and domain in (
-                "academic_attendance", "spreadsheet_tabular", "financial_invoice", "banking_statement", "expense_report", "inventory_stock"
-            ) and bool(tables)
+                "academic_attendance", "spreadsheet_tabular", "financial_invoice",
+                "financial_statement", "banking_statement", "expense_report",
+                "inventory_stock", "medical_lab", "legal_contract", "hr_payroll", "form_application",
+            ) and (bool(tables) or domain in ("legal_contract", "form_application"))
 
             if not skip_embedded_logo_cv:
                 for idx, img_info in enumerate(extracted_images, start=1):
@@ -694,14 +699,33 @@ class DocumentProcessor:
                 specialized_recs = self.specialized_extractor.extract_railway_records(text_pages, persisted_tables, diagram_analyses)
             elif domain == "financial_invoice":
                 specialized_recs = self.specialized_extractor.extract_invoice_records(text_pages, persisted_tables)
+            elif domain == "financial_statement":
+                specialized_recs = self.specialized_extractor.extract_financial_statement_records(text_pages, persisted_tables)
             elif domain == "inventory_stock":
                 specialized_recs = self.specialized_extractor.extract_inventory_records(text_pages, persisted_tables)
             elif domain == "expense_report":
                 specialized_recs = self.specialized_extractor.extract_expense_records(text_pages, persisted_tables)
+            elif domain == "medical_lab":
+                specialized_recs = self.specialized_extractor.extract_medical_lab_records(text_pages, persisted_tables)
+            elif domain == "legal_contract":
+                specialized_recs = self.specialized_extractor.extract_legal_contract_records(text_pages, persisted_tables)
+            elif domain == "hr_payroll":
+                specialized_recs = self.specialized_extractor.extract_hr_payroll_records(text_pages, persisted_tables)
+            elif domain == "form_application":
+                specialized_recs = self.specialized_extractor.extract_form_application_records(text_pages, persisted_tables)
+            elif domain == "report_narrative":
+                specialized_recs = self.specialized_extractor.extract_narrative_report_records(text_pages, persisted_tables)
 
             has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
             skip_gen_tables = has_specialized_rows or bool(vision_signals)
-            skip_gen_text = bool(vision_signals) or (domain in ("academic_attendance", "banking_statement", "financial_invoice", "inventory_stock", "expense_report") and has_specialized_rows)
+            skip_gen_text = bool(vision_signals) or (
+                domain in (
+                    "academic_attendance", "banking_statement", "financial_invoice",
+                    "financial_statement", "inventory_stock", "expense_report",
+                    "medical_lab", "legal_contract", "hr_payroll", "form_application",
+                )
+                and has_specialized_rows
+            )
             eff_diagrams = [] if vision_signals else diagram_analyses
 
             general_records = await self.extractor.extract_structured_data(
@@ -712,6 +736,7 @@ class DocumentProcessor:
                 db_session=None,
                 skip_table_extraction=skip_gen_tables,
                 skip_text_extraction=skip_gen_text,
+                domain=domain,
             )
             if vision_signals:
                 # For railway signal images, avoid mixing noisy generic regex/diagram lines into signal records
@@ -745,6 +770,8 @@ class DocumentProcessor:
             await self._check_cancelled(db_session, job)
             grounded_records = rag_analysis["records"]
             validated = self.extractor.validate_records(grounded_records)
+            if not worksheet_name:
+                self._assign_heterogeneous_table_worksheets(validated, document_id, domain)
 
             for r in validated:
                 db_session.add(ExtractedData(
@@ -785,6 +812,11 @@ class DocumentProcessor:
                 if r.get("validation_status") != "needs_review"
                 or r.get("source_type") == "railway_signal_cv"
                 or domain == "academic_attendance"
+                or (
+                    isinstance(r.get("structured_row"), dict)
+                    and float(r.get("confidence", 0.0)) >= 0.85
+                    and bool(r.get("validation_note"))
+                )
             ]
             payload = self._to_excel_payload(approved_recs, document.filename)
             struct_rows = [p for p in payload if "structured_row" in p]
@@ -1395,6 +1427,53 @@ class DocumentProcessor:
                 "validation_status": "needs_review" if conf < 0.75 else "valid",
                 "structured_row": row_map,
             })
+
+    @staticmethod
+    def _assign_heterogeneous_table_worksheets(records: List[Dict[str, Any]], doc_id: int, domain: str) -> None:
+        """
+        Splits genuinely incompatible multi-table schemas within one PDF (e.g. Income Statement + Balance Sheet)
+        into clean per-table worksheets while keeping uniform 1-schema PDFs on a single sheet.
+        """
+        if domain == "academic_attendance" or not records:
+            return
+        if any(isinstance(r.get("structured_row"), dict) and r["structured_row"].get("_worksheet") for r in records):
+            return
+
+        groups: List[Tuple[frozenset, str, List[Dict[str, Any]]]] = []
+        for r in records:
+            sr = r.get("structured_row")
+            if not isinstance(sr, dict) or not sr:
+                continue
+            keys = frozenset(
+                k.strip().lower() for k in sr.keys()
+                if k and not str(k).startswith("_") and str(k).strip().lower() != "validation status"
+            )
+            if len(keys) < 2:
+                continue
+            placed = False
+            for g_keys, _, g_items in groups:
+                jac = len(keys & g_keys) / max(len(keys | g_keys), 1)
+                if jac >= 0.35:
+                    g_items.append(r)
+                    placed = True
+                    break
+            if not placed:
+                raw_label = str(sr.get("Section") or r.get("category") or f"Table{len(groups)+1}")
+                groups.append((keys, raw_label, [r]))
+
+        substantial = [g for g in groups if len(g[2]) >= 2]
+        if len(substantial) < 2:
+            return
+
+        used_tabs = set()
+        for idx, (_, label, g_items) in enumerate(substantial, start=1):
+            safe = re.sub(r"[^A-Za-z0-9_]+", "_", label).strip("_")[:18] or f"Table{idx}"
+            tab = f"D{doc_id}_{idx}_{safe}"[:31]
+            while tab in used_tabs:
+                tab = f"D{doc_id}_{idx}_{safe[:12]}"[:31]
+            used_tabs.add(tab)
+            for item in g_items:
+                item["structured_row"]["_worksheet"] = tab
 
     @staticmethod
     def _to_excel_payload(records: List[Dict[str, Any]], doc_name: str) -> List[Dict[str, Any]]:

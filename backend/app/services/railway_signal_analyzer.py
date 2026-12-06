@@ -39,6 +39,8 @@ NON_RAILWAY_SUPPRESSION_KEYWORDS = (
     "semester", "academic year", "class advisor", "mark details", "marks (out of",
     "invoice", "gstin", "subtotal", "grand total", "balance", "debit", "credit",
     "expense", "reimbursement", "payroll", "inventory", "warehouse",
+    "patient", "hemoglobin", "cholesterol", "pathology", "agreement", "hereby",
+    "governing law", "payslip", "salary", "balance sheet", "income statement", "resume",
 )
 
 SAFETY_NOTICE = (
@@ -561,9 +563,16 @@ class RailwaySignalAnalyzer:
             "academic_attendance",
             "spreadsheet_tabular",
             "financial_invoice",
+            "financial_statement",
             "banking_statement",
             "expense_report",
             "inventory_stock",
+            "medical_lab",
+            "legal_contract",
+            "hr_payroll",
+            "form_application",
+            "report_narrative",
+            "government_academic",
         }
         if domain in non_rail_domains:
             return False

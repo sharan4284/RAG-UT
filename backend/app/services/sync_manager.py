@@ -49,9 +49,13 @@ class UnifiedSyncManager:
     @staticmethod
     def build_document_payload(doc: Document, rows: List[ExtractedData]) -> List[Dict[str, Any]]:
         payload: List[Dict[str, Any]] = []
-        include_review_rows = (doc.domain == "academic_attendance")
         for r in rows:
-            if r.validation_status == "needs_review" and r.source_type != "railway_signal_cv" and not include_review_rows:
+            has_structured_audit_flag = bool(
+                r.structured_json and float(r.confidence or 0.0) >= 0.85 and (
+                    doc.domain == "academic_attendance" or (r.source_type == "table")
+                )
+            )
+            if r.validation_status == "needs_review" and r.source_type != "railway_signal_cv" and not has_structured_audit_flag:
                 continue
             item: Dict[str, Any] = {
                 "category": r.category,

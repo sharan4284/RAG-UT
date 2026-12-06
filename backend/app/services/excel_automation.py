@@ -1722,8 +1722,19 @@ class ExcelAutomationEngine:
             return ""
 
         h_low = cls._norm_name(header)
-        # Preserve long numeric identifiers (Register No., Phone, Roll No.) as strings so Excel doesn't render 7.14E+11
-        if any(tok in h_low for tok in ("register", "roll no", "account", "reference", "phone", "invoice number")):
+        # Preserve long/leading-zero numeric identifiers as strings so Excel doesn't render 7.14E+11 or strip leading zeros
+        if any(
+            tok in h_low
+            for tok in (
+                "register", "roll no", "account", "reference", "phone", "invoice number",
+                "order id", "order no", "patient id", "employee id", "policy", "zip",
+                "postal", "tracking", "hsn", "sku", "serial", "ssn", "gst", "pan",
+            )
+        ):
+            return s
+        if len(s) >= 2 and s[0] == "0" and s.isdigit():
+            return s
+        if s.isdigit() and len(s) >= 10:
             return s
 
         m_pct = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", s)

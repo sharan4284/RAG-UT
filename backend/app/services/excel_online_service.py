@@ -1222,7 +1222,14 @@ class ExcelOnlineService:
                 if len(s) > 32000:
                     s = s[:32000]
                 h_low = (header_name or "").strip().lower()
-                is_id_col = any(tok in h_low for tok in ("id", "code", "phone", "zip", "pin", "account", "reference", "timestamp", "date", "register", "roll no"))
+                is_id_col = any(
+                    tok in h_low
+                    for tok in (
+                        "id", "code", "phone", "zip", "pin", "postal", "account", "reference",
+                        "timestamp", "date", "register", "roll no", "invoice number", "order no",
+                        "policy", "tracking", "serial", "sku", "hsn", "gst", "pan",
+                    )
+                )
                 cleaned_num = s.replace(",", "").strip("$€£₹ ")
                 if not is_id_col and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned_num):
                     # Preserve leading-zero codes (e.g. "0045") as text

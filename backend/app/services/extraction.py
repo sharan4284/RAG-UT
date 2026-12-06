@@ -50,6 +50,10 @@ class InformationExtractor:
         re.IGNORECASE,
     )
 
+    AMBIGUOUS_PROSE_UNITS = {"in", "m", "s", "g", "a", "k", "f", "h"}
+    TECHNICAL_UNIT_DOMAINS = {"engineering_spec", "railway_signalling", "medical_lab", "general_technical"}
+    PART_NO_DOMAINS = {"engineering_spec", "inventory_stock", "railway_signalling", "general_technical"}
+
     async def extract_structured_data(
         self,
         document_id: int,
@@ -60,6 +64,7 @@ class InformationExtractor:
         custom_rules: Optional[Dict[str, Any]] = None,
         skip_table_extraction: bool = False,
         skip_text_extraction: bool = False,
+        domain: str = "general_technical",
     ) -> List[Dict[str, Any]]:
         records: List[Dict[str, Any]] = []
 
@@ -68,7 +73,7 @@ class InformationExtractor:
                 page_no = page_info.get("page", 1)
                 raw_text = page_info.get("text", "")
                 source_type = "ocr" if page_info.get("is_scanned") else "text"
-                records.extend(self._extract_from_text(raw_text, page_no, source_type))
+                records.extend(self._extract_from_text(raw_text, page_no, source_type, domain=domain, has_tables=bool(tables)))
 
         if not skip_table_extraction:
             for tbl in tables:
@@ -135,7 +140,14 @@ class InformationExtractor:
             validated.append(rec)
         return validated
 
-    def _extract_from_text(self, text: str, page_no: int, source_type: str) -> List[Dict[str, Any]]:
+    def _extract_from_text(
+        self,
+        text: str,
+        page_no: int,
+        source_type: str,
+        domain: str = "general_technical",
+        has_tables: bool = False,
+    ) -> List[Dict[str, Any]]:
         records: List[Dict[str, Any]] = []
         if not text:
             return records
@@ -151,19 +163,30 @@ class InformationExtractor:
                 if (
                     len(k) >= 3
                     and len(v) >= 1
-                    and not k_low.startswith(("http", "https", "www", "c:\\", "/tmp", "/var"))
+                    and not k_low.startswith(("http", "https", "www", "c:\\", "/tmp", "/var", "page "))
                     and not v.lower().startswith(("http://", "https://"))
                 ):
                     u_match = self.UNIT_REGEX.search(v)
-                    records.append({
-                        "category": "Specifications",
+                    unit_val = u_match.group(2) if (u_match and u_match.group(2).lower() not in self.AMBIGUOUS_PROSE_UNITS) else None
+                    rec_kv: Dict[str, Any] = {
+                        "category": "Document Field" if domain in ("report_narrative", "form_application", "legal_contract", "scanned_document", "government_academic") else "Specifications",
                         "field_name": k,
                         "value": v,
-                        "unit": u_match.group(2) if u_match else None,
+                        "unit": unit_val,
                         "confidence": 0.88 if source_type == "text" else 0.80,
                         "page_number": page_no,
                         "source_type": source_type,
-                    })
+                    }
+                    if not has_tables:
+                        rec_kv["structured_row"] = {
+                            "Category": rec_kv["category"],
+                            "Field Name": k,
+                            "Extracted Value": v,
+                            **({"Unit": unit_val} if unit_val else {}),
+                            "Page Reference": f"Page {page_no}",
+                            "Validation Status": "VALID",
+                        }
+                    records.append(rec_kv)
                     captured_kv_lines.add(line.lower())
                     captured_kv_lines.add(v.lower())
 
@@ -181,9 +204,17 @@ class InformationExtractor:
                 "source_type": source_type,
             })
 
+        allow_loose_units = domain in self.TECHNICAL_UNIT_DOMAINS
         for m in self.UNIT_REGEX.finditer(text):
             val = m.group(1)
             unit = m.group(2)
+            # Prevent false prose matches like "2025 in review", "Section 2 s", or "Page 1 m" on business/legal/academic docs
+            if unit.lower() in self.AMBIGUOUS_PROSE_UNITS:
+                span_txt = m.group(0)
+                if not allow_loose_units and " " in span_txt:
+                    continue
+                if re.fullmatch(r"(?:19|20)\d{2}", val) and unit.lower() in ("in", "s", "m", "a"):
+                    continue
             start_pos = max(0, m.start() - 40)
             context = text[start_pos: m.start()].strip()
             ctx_line = context.split("\n")[-1].strip(" -:;,|")
@@ -204,7 +235,7 @@ class InformationExtractor:
             step_no = m.group(1) or m.group(2)
             step_desc = m.group(3).strip()
             if len(step_desc) > 3 and step_desc.lower() not in captured_kv_lines:
-                records.append({
+                rec_step: Dict[str, Any] = {
                     "category": "Process Steps",
                     "field_name": f"Step {step_no}",
                     "value": step_desc,
@@ -212,36 +243,47 @@ class InformationExtractor:
                     "confidence": 0.92,
                     "page_number": page_no,
                     "source_type": source_type,
-                })
+                }
+                if not has_tables:
+                    rec_step["structured_row"] = {
+                        "Category": "Process Steps",
+                        "Field Name": f"Step {step_no}",
+                        "Extracted Value": step_desc,
+                        "Page Reference": f"Page {page_no}",
+                        "Validation Status": "VALID",
+                    }
+                records.append(rec_step)
 
-        for m in self.CONNECTION_REGEX.finditer(text):
-            src = m.group(1).strip()
-            dst = m.group(2).strip()
-            if len(src) >= 2 and len(dst) >= 2:
-                records.append({
-                    "category": "Connections",
-                    "field_name": f"{src} -> {dst}",
-                    "value": f"Connected to {dst}",
-                    "unit": None,
-                    "confidence": 0.85,
-                    "page_number": page_no,
-                    "source_type": source_type,
-                })
+        if domain in self.TECHNICAL_UNIT_DOMAINS:
+            for m in self.CONNECTION_REGEX.finditer(text):
+                src = m.group(1).strip()
+                dst = m.group(2).strip()
+                if len(src) >= 2 and len(dst) >= 2:
+                    records.append({
+                        "category": "Connections",
+                        "field_name": f"{src} -> {dst}",
+                        "value": f"Connected to {dst}",
+                        "unit": None,
+                        "confidence": 0.85,
+                        "page_number": page_no,
+                        "source_type": source_type,
+                    })
 
-        for m in self.PART_NO_REGEX.finditer(text):
-            part_no = m.group(1)
-            if part_no.lower() in captured_kv_lines or any(part_no.lower() in kv for kv in captured_kv_lines):
-                continue
-            if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE", "TXN", "CHQ", "INV"]):
-                records.append({
-                    "category": "Components",
-                    "field_name": "Part Number / Model",
-                    "value": part_no,
-                    "unit": None,
-                    "confidence": 0.82,
-                    "page_number": page_no,
-                    "source_type": source_type,
-                })
+        if domain in self.PART_NO_DOMAINS:
+            for m in self.PART_NO_REGEX.finditer(text):
+                part_no = m.group(1)
+                if part_no.lower() in captured_kv_lines or any(part_no.lower() in kv for kv in captured_kv_lines):
+                    continue
+                if not any(part_no.startswith(bad) for bad in ["PAGE", "HTTP", "SECTION", "TABLE", "FIGURE", "NOTE", "TXN", "CHQ", "INV", "ISO", "ANNEX", "COVID", "FY", "Q1", "Q2", "Q3", "Q4"]):
+                    records.append({
+                        "category": "Components",
+                        "field_name": "Part Number / Model",
+                        "value": part_no,
+                        "unit": None,
+                        "confidence": 0.82,
+                        "page_number": page_no,
+                        "source_type": source_type,
+                    })
 
         return records
 

@@ -225,6 +225,82 @@ class OCRService:
         except Exception:
             return img
 
+    @staticmethod
+    def _needs_rotation_retry(boxes: List[Dict[str, Any]], avg_conf: float) -> bool:
+        if len(boxes) < 2 or avg_conf < 0.65:
+            return True
+        long_boxes = [b for b in boxes if len(str(b.get("text") or "").strip()) >= 3]
+        if len(long_boxes) >= 3:
+            vert = sum(1 for b in long_boxes if b["bbox"][3] > b["bbox"][2] * 1.35)
+            if vert / len(long_boxes) >= 0.45:
+                return True
+        return False
+
+    @staticmethod
+    def _ocr_readability_score(boxes: List[Dict[str, Any]]) -> float:
+        score = 0.0
+        for b in boxes:
+            txt = str(b.get("text") or "").strip()
+            conf = float(b.get("confidence", 0.5))
+            bw, bh = b["bbox"][2], max(b["bbox"][3], 1)
+            horiz_bonus = 1.15 if bw >= bh else 0.65
+            alnum_len = sum(1 for ch in txt if ch.isalnum())
+            score += conf * max(alnum_len, 1) * horiz_bonus
+        return score
+
+    @staticmethod
+    def _parse_rapidocr_result(raw_res: Any) -> List[Dict[str, Any]]:
+        boxes: List[Dict[str, Any]] = []
+        if not raw_res:
+            return boxes
+        for item in raw_res:
+            pts, txt, conf = item[0], str(item[1]).strip(), float(item[2])
+            if not txt:
+                continue
+            xs = [int(p[0]) for p in pts]
+            ys = [int(p[1]) for p in pts]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            boxes.append({
+                "text": txt,
+                "bbox": [x1, y1, max(1, x2 - x1), max(1, y2 - y1)],
+                "center": [int((x1 + x2) / 2), int((y1 + y2) / 2)],
+                "confidence": round(conf, 3),
+            })
+        return boxes
+
+    @staticmethod
+    def _run_tesseract_once(proc_img: np.ndarray) -> Tuple[List[Dict[str, Any]], str, float]:
+        gray = cv2.cvtColor(proc_img, cv2.COLOR_BGR2GRAY) if len(proc_img.shape) == 3 else proc_img
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        data = pytesseract.image_to_data(thresh, output_type=pytesseract.Output.DICT)
+        boxes: List[Dict[str, Any]] = []
+        line_buckets: Dict[Tuple[int, int, int], List[str]] = {}
+        for i in range(len(data["text"])):
+            txt = str(data["text"][i]).strip()
+            conf_raw = float(data["conf"][i])
+            if txt and conf_raw > 30:
+                x, y, w, h = (
+                    int(data["left"][i]),
+                    int(data["top"][i]),
+                    int(data["width"][i]),
+                    int(data["height"][i]),
+                )
+                boxes.append({
+                    "text": txt,
+                    "bbox": [x, y, w, h],
+                    "center": [x + w // 2, y + h // 2],
+                    "confidence": round(conf_raw / 100.0, 3),
+                })
+                key = (
+                    int(data.get("block_num", [0])[i]),
+                    int(data.get("par_num", [0])[i]),
+                    int(data.get("line_num", [0])[i]),
+                )
+                line_buckets.setdefault(key, []).append(txt)
+        text_str = "\n".join(" ".join(words) for words in line_buckets.values()).strip()
+        avg_conf = round(sum(b["confidence"] for b in boxes) / len(boxes), 3) if boxes else 0.0
+        return boxes, text_str, avg_conf
+
     def extract_text_and_boxes(
         self,
         image_input: Any,
@@ -252,23 +328,7 @@ class OCRService:
             if rapid is not None:
                 try:
                     result, _ = rapid(proc_img)
-                    boxes: List[Dict[str, Any]] = []
-                    if result:
-                        for item in result:
-                            pts, txt, conf = item[0], str(item[1]).strip(), float(item[2])
-                            if not txt:
-                                continue
-                            xs = [int(p[0]) for p in pts]
-                            ys = [int(p[1]) for p in pts]
-                            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
-                            boxes.append({
-                                "text": txt,
-                                "bbox": [x1, y1, max(1, x2 - x1), max(1, y2 - y1)],
-                                "center": [int((x1 + x2) / 2), int((y1 + y2) / 2)],
-                                "confidence": round(conf, 3),
-                            })
-
-                    # Sort reading order (top-to-bottom bands, left-to-right)
+                    boxes = self._parse_rapidocr_result(result)
                     text_str = self._reconstruct_reading_order(boxes)
                     avg_conf = (
                         round(sum(b["confidence"] for b in boxes) / len(boxes), 3)
@@ -277,30 +337,16 @@ class OCRService:
                     )
                     rotation_applied = 0
 
-                    # Auto-rotation recovery if initial upright OCR is poor (90/180/270 deg scan)
-                    if preprocess and min(proc_img.shape[:2]) > 80 and (len(boxes) < 2 or avg_conf < 0.62):
-                        best_score = sum(b["confidence"] * max(len(b["text"]), 1) for b in boxes)
+                    # Auto-rotation recovery if upright OCR is weak or landscape-rotated (90/180/270 deg scan)
+                    if preprocess and min(proc_img.shape[:2]) > 80 and self._needs_rotation_retry(boxes, avg_conf):
+                        best_score = self._ocr_readability_score(boxes)
                         osd_deg = self._detect_osd_rotation(proc_img)
                         cand_degs = [osd_deg] if osd_deg in (90, 180, 270) else [90, 180, 270]
                         for deg in cand_degs:
                             rot_img = self._rotate_degrees(proc_img, deg)
                             rot_raw, _ = rapid(rot_img)
-                            rot_boxes: List[Dict[str, Any]] = []
-                            if rot_raw:
-                                for item in rot_raw:
-                                    pts, txt, conf = item[0], str(item[1]).strip(), float(item[2])
-                                    if not txt:
-                                        continue
-                                    xs = [int(p[0]) for p in pts]
-                                    ys = [int(p[1]) for p in pts]
-                                    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
-                                    rot_boxes.append({
-                                        "text": txt,
-                                        "bbox": [x1, y1, max(1, x2 - x1), max(1, y2 - y1)],
-                                        "center": [int((x1 + x2) / 2), int((y1 + y2) / 2)],
-                                        "confidence": round(conf, 3),
-                                    })
-                            rot_score = sum(b["confidence"] * max(len(b["text"]), 1) for b in rot_boxes)
+                            rot_boxes = self._parse_rapidocr_result(rot_raw)
+                            rot_score = self._ocr_readability_score(rot_boxes)
                             if rot_score > best_score * 1.15 and rot_boxes:
                                 best_score = rot_score
                                 boxes = rot_boxes
@@ -318,47 +364,31 @@ class OCRService:
                 except Exception as e:
                     logger.warning(f"RapidOCR execution error: {e}")
 
-        # Tesseract fallback (single subprocess spawn via image_to_data + reading-order line join)
+        # Tesseract fallback (with automatic OSD/landscape rotation recovery)
         if self.has_tesseract_binary():
             try:
                 if self._is_low_memory_container():
                     os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-                gray = cv2.cvtColor(proc_img, cv2.COLOR_BGR2GRAY) if len(proc_img.shape) == 3 else proc_img
-                _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                data = pytesseract.image_to_data(thresh, output_type=pytesseract.Output.DICT)
-                boxes = []
-                line_buckets: Dict[Tuple[int, int, int], List[str]] = {}
-                for i in range(len(data["text"])):
-                    txt = str(data["text"][i]).strip()
-                    conf_raw = float(data["conf"][i])
-                    if txt and conf_raw > 30:
-                        x, y, w, h = (
-                            int(data["left"][i]),
-                            int(data["top"][i]),
-                            int(data["width"][i]),
-                            int(data["height"][i]),
-                        )
-                        boxes.append({
-                            "text": txt,
-                            "bbox": [x, y, w, h],
-                            "center": [x + w // 2, y + h // 2],
-                            "confidence": round(conf_raw / 100.0, 3),
-                        })
-                        key = (
-                            int(data.get("block_num", [0])[i]),
-                            int(data.get("par_num", [0])[i]),
-                            int(data.get("line_num", [0])[i]),
-                        )
-                        line_buckets.setdefault(key, []).append(txt)
-                text_str = "\n".join(" ".join(words) for words in line_buckets.values()).strip()
-                avg_conf = (
-                    round(sum(b["confidence"] for b in boxes) / len(boxes), 3) if boxes else 0.0
-                )
+                boxes, text_str, avg_conf = self._run_tesseract_once(proc_img)
+                rotation_applied = 0
+                if preprocess and min(proc_img.shape[:2]) > 80 and self._needs_rotation_retry(boxes, avg_conf):
+                    best_score = self._ocr_readability_score(boxes)
+                    osd_deg = self._detect_osd_rotation(proc_img)
+                    cand_degs = [osd_deg] if osd_deg in (90, 180, 270) else [90, 270, 180]
+                    for deg in cand_degs:
+                        rot_img = self._rotate_degrees(proc_img, deg)
+                        r_boxes, r_text, r_conf = self._run_tesseract_once(rot_img)
+                        r_score = self._ocr_readability_score(r_boxes)
+                        if r_score > best_score * 1.15 and r_boxes:
+                            best_score = r_score
+                            boxes, text_str, avg_conf = r_boxes, r_text, r_conf
+                            rotation_applied = deg
                 return {
                     "text": text_str,
                     "boxes": boxes,
                     "avg_confidence": avg_conf,
                     "engine": "tesseract",
+                    "rotation_applied": rotation_applied,
                 }
             except Exception as e:
                 logger.warning(f"Tesseract OCR error: {e}")

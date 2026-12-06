@@ -35,8 +35,17 @@ class DocumentClassifier:
     ]
 
     INVOICE_KEYWORDS = [
-        "invoice", "bill to", "ship to", "gstin", "vat", "tax invoice",
-        "due date", "subtotal", "total amount", "purchase order", "po number", "unit price"
+        "invoice", "bill to", "ship to", "gstin", "vat", "tax invoice", "receipt",
+        "due date", "subtotal", "sub-total", "total amount", "amount due", "balance due",
+        "purchase order", "po number", "unit price", "cgst", "sgst", "igst", "hsn",
+        "sac", "remit to", "sold by", "proforma", "bill no", "invoice no",
+    ]
+
+    FINANCIAL_STATEMENT_KEYWORDS = [
+        "balance sheet", "income statement", "profit and loss", "profit & loss",
+        "cash flow", "trial balance", "operating expenses", "gross profit", "net profit",
+        "net income", "total assets", "total liabilities", "shareholders equity",
+        "retained earnings", "fiscal year", "ebitda", "depreciation", "revenue", "budget vs",
     ]
 
     INVENTORY_KEYWORDS = [
@@ -45,8 +54,35 @@ class DocumentClassifier:
     ]
 
     EXPENSE_KEYWORDS = [
-        "expense", "reimbursement", "claim", "receipt", "travel expense",
+        "expense", "reimbursement", "claim", "travel expense",
         "employee", "payment method", "approval status", "per diem", "corporate card"
+    ]
+
+    MEDICAL_LAB_KEYWORDS = [
+        "patient", "patient id", "pathology", "diagnostic", "laboratory", "lab report",
+        "specimen", "reference range", "normal range", "ref range", "hemoglobin",
+        "glucose", "cholesterol", "triglyceride", "creatinine", "platelet", "wbc", "rbc",
+        "physician", "doctor", "blood test", "clinical", "biochemistry", "hematology",
+    ]
+
+    LEGAL_CONTRACT_KEYWORDS = [
+        "agreement", "contract", "hereby", "hereinafter", "witnesseth", "parties",
+        "effective date", "termination", "governing law", "indemnification", "indemnify",
+        "confidentiality", "non-disclosure", "arbitration", "jurisdiction", "lessee",
+        "lessor", "licensor", "licensee", "force majeure", "breach", "covenant", "clause",
+    ]
+
+    HR_PAYROLL_KEYWORDS = [
+        "payroll", "payslip", "pay slip", "salary slip", "basic pay", "net pay",
+        "gross salary", "provident fund", "epf", "hra", "earnings", "deductions",
+        "employee id", "designation", "pay period", "timesheet", "curriculum vitae",
+        "resume", "work experience", "skills", "ctc",
+    ]
+
+    FORM_APPLICATION_KEYWORDS = [
+        "application form", "registration form", "enrollment form", "claim form",
+        "kyc", "applicant", "declaration", "signature of applicant", "form no",
+        "date of birth", "marital status", "nationality", "passport no",
     ]
 
     ACADEMIC_KEYWORDS = [
@@ -69,6 +105,7 @@ class DocumentClassifier:
         filename: str = "",
         tables: Optional[List[Dict[str, Any]]] = None,
         is_scanned_doc: bool = False,
+        has_form_fields: bool = False,
     ) -> Dict[str, Any]:
         top_text = text[:2000].lower()
         table_header_text = " ".join(
@@ -81,8 +118,13 @@ class DocumentClassifier:
         railway_score = sum(1 for kw in self.RAILWAY_KEYWORDS if kw in combined)
         eng_score = sum(1 for kw in self.ENGINEERING_KEYWORDS if kw in combined)
         invoice_score = sum(1 for kw in self.INVOICE_KEYWORDS if kw in combined)
+        fin_stmt_score = sum(1 for kw in self.FINANCIAL_STATEMENT_KEYWORDS if kw in combined)
         inventory_score = sum(1 for kw in self.INVENTORY_KEYWORDS if kw in combined)
         expense_score = sum(1 for kw in self.EXPENSE_KEYWORDS if kw in combined)
+        medical_score = sum(1 for kw in self.MEDICAL_LAB_KEYWORDS if kw in combined)
+        legal_score = sum(1 for kw in self.LEGAL_CONTRACT_KEYWORDS if kw in combined)
+        hr_score = sum(1 for kw in self.HR_PAYROLL_KEYWORDS if kw in combined)
+        form_score = sum(1 for kw in self.FORM_APPLICATION_KEYWORDS if kw in combined)
         academic_score = sum(1 for kw in self.ACADEMIC_KEYWORDS if kw in combined)
         gov_acad_score = sum(1 for kw in self.GOVERNMENT_ACADEMIC_KEYWORDS if kw in combined)
 
@@ -96,34 +138,54 @@ class DocumentClassifier:
             if kw in table_header_text
         )
         hdr_boost_bank = sum(1.0 for kw in ("debit", "credit", "balance") if kw in table_header_text)
-        hdr_boost_inv = sum(1.0 for kw in ("qty", "unit price", "invoice") if kw in table_header_text)
+        hdr_boost_inv = sum(1.0 for kw in ("qty", "unit price", "invoice", "hsn", "gst", "subtotal") if kw in table_header_text)
+        hdr_boost_fin = sum(1.0 for kw in ("revenue", "assets", "liabilities", "net income", "variance", "fy") if kw in table_header_text)
+        hdr_boost_med = sum(1.1 for kw in ("test", "reference range", "result", "unit", "normal") if kw in table_header_text)
+        hdr_boost_hr = sum(1.0 for kw in ("earnings", "deductions", "net pay", "basic", "salary", "hours") if kw in table_header_text)
+        form_widget_boost = 5.0 if has_form_fields else 0.0
 
         scores = {
             "academic_attendance": academic_score * 1.6 + title_boost_acad + hdr_boost_acad + (gov_acad_score * 0.4 if academic_score >= 2 else 0.0),
             "banking_statement": banking_score * 1.5 + hdr_boost_bank,
             "financial_invoice": invoice_score * 1.45 + hdr_boost_inv,
+            "financial_statement": fin_stmt_score * 1.55 + hdr_boost_fin,
             "expense_report": expense_score * 1.45,
             "inventory_stock": inventory_score * 1.45,
+            "medical_lab": medical_score * 1.55 + hdr_boost_med,
+            "legal_contract": legal_score * 1.55,
+            "hr_payroll": hr_score * 1.5 + hdr_boost_hr,
+            "form_application": form_score * 1.4 + form_widget_boost,
             "railway_signalling": railway_score * 1.8,
             "engineering_spec": eng_score * 1.2,
             "government_academic": gov_acad_score * 1.2,
         }
 
-        # Guard: Do not let minor stray railway words hijack strongly academic/financial/invoice documents
-        if scores["academic_attendance"] >= 4.0 or scores["financial_invoice"] >= 4.0 or scores["banking_statement"] >= 4.0:
-            if scores["railway_signalling"] < 5.0:
-                scores["railway_signalling"] = 0.0
+        # Guard: Do not let minor stray railway words hijack strongly academic/financial/medical/legal/form documents
+        if max(
+            scores["academic_attendance"],
+            scores["financial_invoice"],
+            scores["financial_statement"],
+            scores["banking_statement"],
+            scores["medical_lab"],
+            scores["legal_contract"],
+            scores["hr_payroll"],
+            scores["form_application"],
+        ) >= 4.0 and scores["railway_signalling"] < 5.0:
+            scores["railway_signalling"] = 0.0
 
         top_domain, top_score = max(scores.items(), key=lambda x: x[1])
         total_table_rows = sum(len(t.get("rows") or []) for t in (tables or []))
 
         if top_score < 2.5:
-            if total_table_rows >= 4:
+            if total_table_rows >= 3:
                 domain = "spreadsheet_tabular"
                 confidence = min(0.92, round(0.76 + min(total_table_rows, 50) * 0.003, 2))
             elif is_scanned_doc:
                 domain = "scanned_document"
                 confidence = 0.74
+            elif len(text.split()) >= 35 and eng_score < 2 and railway_score == 0:
+                domain = "report_narrative"
+                confidence = 0.78
             else:
                 domain = "general_technical"
                 confidence = 0.72
@@ -158,6 +220,11 @@ class DocumentClassifier:
                 "Invoice Number", "Invoice Date", "Vendor", "Item / Description",
                 "Quantity", "Unit Price", "Total Amount", "Validation Status"
             ]
+        if domain == "financial_statement":
+            return [
+                "Section", "Line Item / Account", "Current Period", "Prior Period",
+                "Variance", "Page Reference", "Validation Status"
+            ]
         if domain == "inventory_stock":
             return [
                 "SKU / Item Code", "Product Name", "Quantity", "Unit Price",
@@ -167,6 +234,26 @@ class DocumentClassifier:
             return [
                 "Date", "Employee", "Category", "Description",
                 "Amount", "Tax", "Payment Method", "Approval Status"
+            ]
+        if domain == "medical_lab":
+            return [
+                "Patient Name", "Patient ID", "Test Name", "Result",
+                "Unit", "Reference Range", "Flag / Status", "Validation Status"
+            ]
+        if domain == "legal_contract":
+            return [
+                "Clause / Section", "Topic / Category", "Provision Summary",
+                "Page Reference", "Validation Status"
+            ]
+        if domain == "hr_payroll":
+            return [
+                "Employee / Candidate", "Category", "Field / Component", "Value / Amount",
+                "Page Reference", "Validation Status"
+            ]
+        if domain == "form_application":
+            return [
+                "Form Section", "Field Name", "Field Value",
+                "Page Reference", "Validation Status"
             ]
         if domain == "engineering_spec":
             return [
@@ -183,6 +270,11 @@ class DocumentClassifier:
         if domain == "spreadsheet_tabular":
             return [
                 "Row No.", "Table Section", "Structured Columns", "Validation Status",
+            ]
+        if domain == "report_narrative":
+            return [
+                "Section", "Field / Topic", "Extracted Information",
+                "Page Reference", "Validation Status"
             ]
         return [
             "Record ID", "Category", "Field Name", "Extracted Value",
@@ -403,39 +495,6 @@ class SpecializedDomainExtractor:
 
         return records
 
-    def extract_expense_records(
-        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
-        records: List[Dict[str, Any]] = []
-        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
-        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
-        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
-
-        for tbl in tables:
-            headers = [str(h).strip() for h in tbl.get("headers", [])]
-            h_lower = [h.lower() for h in headers]
-            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
-                continue
-            for idx, row in enumerate(tbl.get("rows", []), 1):
-                if not row or not any(row):
-                    continue
-                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
-                if emp_name and not any("employee" in k.lower() for k in row_map):
-                    row_map["Employee"] = emp_name
-                records.append({
-                    "category": "Expense Report",
-                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
-                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
-                    "unit": "Currency",
-                    "confidence": 0.94,
-                    "page_number": tbl.get("page", 1),
-                    "source_type": "table",
-                    "validation_status": "valid",
-                    "structured_row": row_map,
-                })
-        return records
-
     def extract_railway_records(
         self,
         text_pages_or_str: Any,
@@ -565,25 +624,45 @@ class SpecializedDomainExtractor:
     def extract_invoice_records(
         self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Extracts invoice header details + individual line items with calculation validation."""
+        """Extracts invoice/receipt header details + individual line items across digital and scanned formats."""
         records: List[Dict[str, Any]] = []
         full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
 
-        inv_no_m = re.search(r"(?:Invoice\s*(?:No\.?|Number|#)|Bill\s*No\.?)\s*[:\-]?\s*([A-Z0-9\-/]{3,32})", full_text, re.IGNORECASE)
-        inv_dt_m = re.search(r"(?:Invoice\s*Date|Bill\s*Date|Date)\s*[:\-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", full_text, re.IGNORECASE)
-        vendor_m = re.search(r"(?:Vendor|Supplier|Billed\s*By|From)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
+        inv_no_m = re.search(r"(?:Invoice\s*(?:No\.?|Number|#)|Receipt\s*(?:No\.?|#)|Bill\s*No\.?|PO\s*(?:No\.?|#))\s*[:\-]?\s*([A-Z0-9\-/]{3,32})", full_text, re.IGNORECASE)
+        inv_dt_m = re.search(
+            r"(?:Invoice\s*Date|Bill\s*Date|Receipt\s*Date|Date)\s*[:\-]?\s*"
+            r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4})",
+            full_text, re.IGNORECASE,
+        )
+        due_dt_m = re.search(r"(?:Due\s*Date|Payment\s*Due)\s*[:\-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", full_text, re.IGNORECASE)
+        vendor_m = re.search(r"(?:Vendor|Supplier|Sold\s*By|Merchant|Issuer|Billed\s*By|From)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
+        customer_m = re.search(r"(?:Bill\s*To|Customer|Client|Billed\s*To)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
+        sub_m = re.search(r"(?:Sub[\-\s]?Total)\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        tax_m = re.search(r"(?:Tax|GST|VAT|CGST|SGST|IGST)(?:\s*\([^)]+\))?\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        tot_m = re.search(r"(?:Grand\s*Total|Total\s*Amount|Amount\s*Due|Balance\s*Due|Net\s*Payable|Total)\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
 
         inv_no = inv_no_m.group(1).strip() if inv_no_m else ""
         inv_date = inv_dt_m.group(1).strip() if inv_dt_m else ""
+        due_date = due_dt_m.group(1).strip() if due_dt_m else ""
         vendor = vendor_m.group(1).strip().split("\n")[0] if vendor_m else ""
+        customer = customer_m.group(1).strip().split("\n")[0] if customer_m else ""
+        subtotal = sub_m.group(1).strip() if sub_m else ""
+        tax_amt = tax_m.group(1).strip() if tax_m else ""
+        grand_total = tot_m.group(1).strip() if tot_m else ""
 
+        line_tokens = (
+            "qty", "quantity", "hrs", "hours", "units", "amount", "price", "total",
+            "cost", "rate", "fee", "item", "description", "particular", "service",
+            "hsn", "sac", "tax", "gst", "cgst", "sgst", "subtotal", "discount", "net",
+        )
         for tbl in tables:
             headers = [str(h).strip() for h in tbl.get("headers", [])]
             h_lower = [h.lower() for h in headers]
-            if any(any(tok in h for tok in ("qty", "quantity", "amount", "price", "total", "cost", "rate", "item")) for h in h_lower):
-                qty_idx = next((i for i, h in enumerate(h_lower) if "qty" in h or "quantity" in h), None)
-                price_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("unit price", "unit cost", "rate", "price")) and "total" not in h), None)
-                tot_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("total", "amount", "line total")) and "sub" not in h), None)
+            if any(any(tok in h for tok in line_tokens) for h in h_lower):
+                qty_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("qty", "quantity", "hrs", "hours", "units"))), None)
+                price_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("unit price", "unit cost", "rate", "price", "fee")) and "total" not in h), None)
+                tot_idx = next((i for i, h in enumerate(h_lower) if any(k in h for k in ("total", "amount", "line total", "net payable")) and "sub" not in h and "tax" not in h), None)
+                has_tax_or_disc_col = any(any(k in h for k in ("tax", "gst", "vat", "discount")) for h in h_lower)
 
                 for idx, row in enumerate(tbl.get("rows", []), 1):
                     if not row or not any(row):
@@ -598,7 +677,7 @@ class SpecializedDomainExtractor:
 
                     v_status = "valid"
                     v_note = None
-                    if qty_idx is not None and price_idx is not None and tot_idx is not None:
+                    if not has_tax_or_disc_col and qty_idx is not None and price_idx is not None and tot_idx is not None:
                         q_v = self._to_num(row[qty_idx] if qty_idx < len(row) else None)
                         p_v = self._to_num(row[price_idx] if price_idx < len(row) else None)
                         t_v = self._to_num(row[tot_idx] if tot_idx < len(row) else None)
@@ -660,38 +739,318 @@ class SpecializedDomainExtractor:
                         "validation_note": v_note,
                         "structured_row": srow,
                     })
+
+        # Single-page receipt / invoice summary fallback when no line-item rows matched
+        if not records and (inv_no or grand_total or vendor):
+            summary_row = {
+                **({"Invoice Number": inv_no} if inv_no else {}),
+                **({"Invoice Date": inv_date} if inv_date else {}),
+                **({"Due Date": due_date} if due_date else {}),
+                **({"Vendor": vendor} if vendor else {}),
+                **({"Bill To": customer} if customer else {}),
+                **({"Subtotal": subtotal} if subtotal else {}),
+                **({"Tax": tax_amt} if tax_amt else {}),
+                **({"Total Amount": grand_total} if grand_total else {}),
+                "Validation Status": "VALID",
+            }
+            records.append({
+                "category": "Invoice Summary",
+                "field_name": inv_no or vendor or "Invoice Total",
+                "value": " | ".join(f"{k}: {v}" for k, v in summary_row.items() if v and k != "Validation Status"),
+                "unit": "Currency",
+                "confidence": 0.88,
+                "page_number": 1,
+                "source_type": "text",
+                "validation_status": "valid",
+                "structured_row": summary_row,
+            })
         return records
 
-    def extract_expense_records(
+    def extract_financial_statement_records(
         self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        """Extracts balance sheets, P&L statements, cash flows, and multi-period budgets preserving sections."""
         records: List[Dict[str, Any]] = []
-        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
-        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
-        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
-
-        for tbl in tables:
+        for t_idx, tbl in enumerate(tables, 1):
             headers = [str(h).strip() for h in tbl.get("headers", [])]
-            h_lower = [h.lower() for h in headers]
-            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
-                continue
-            for idx, row in enumerate(tbl.get("rows", []), 1):
+            section = str(tbl.get("title") or f"Statement_{t_idx}").strip()
+            for r_idx, row in enumerate(tbl.get("rows", []), 1):
                 if not row or not any(row):
                     continue
-                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
-                if emp_name and not any("employee" in k.lower() for k in row_map):
-                    row_map["Employee"] = emp_name
+                first_c = str(row[0]).strip()
+                rest_non_empty = [str(c).strip() for c in row[1:] if str(c).strip()]
+                if first_c and not rest_non_empty:
+                    section = first_c
+                    continue
+                row_map = {"Section": section}
+                for ci, h in enumerate(headers):
+                    row_map[h] = str(row[ci]).strip() if ci < len(row) else ""
+                row_map["Validation Status"] = "VALID"
                 records.append({
-                    "category": "Expense Report",
-                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
-                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "category": "Financial Statement",
+                    "field_name": f"{section}: {first_c[:32] or f'Row {r_idx}'}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v and k not in ("Section", "Validation Status")),
                     "unit": "Currency",
                     "confidence": 0.94,
                     "page_number": tbl.get("page", 1),
                     "source_type": "table",
                     "validation_status": "valid",
                     "structured_row": row_map,
+                })
+        return records
+
+    def extract_medical_lab_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts clinical/pathology lab reports preserving patient info, results, units, and reference ranges."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        pat_name_m = re.search(r"(?:Patient(?:\s*Name)?|Name)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        pat_id_m = re.search(r"(?:Patient\s*ID|MRN|UHID|Sample\s*ID|Lab\s*No\.?)\s*[:\-]\s*([A-Z0-9\-/]{3,28})", full_text, re.IGNORECASE)
+        rep_dt_m = re.search(r"(?:Report\s*Date|Collected|Sample\s*Date|Date)\s*[:\-]\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", full_text, re.IGNORECASE)
+
+        pat_name = pat_name_m.group(1).strip().split("\n")[0] if pat_name_m else ""
+        pat_id = pat_id_m.group(1).strip() if pat_id_m else ""
+        rep_date = rep_dt_m.group(1).strip() if rep_dt_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if pat_name and not any("patient" in k.lower() for k in row_map):
+                    row_map = {"Patient Name": pat_name, **({"Patient ID": pat_id} if pat_id else {}), **row_map}
+                if rep_date and not any("date" in k.lower() for k in row_map):
+                    row_map["Report Date"] = rep_date
+                row_map.setdefault("Validation Status", "VALID")
+                records.append({
+                    "category": "Lab Test Results",
+                    "field_name": f"Test {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v and k != "Validation Status"),
+                    "unit": None,
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "structured_row": row_map,
+                })
+
+        if not records:
+            # Borderless lab lines: e.g. "Hemoglobin   13.8   g/dL   12.0 - 16.0   Normal"
+            lab_rx = re.compile(
+                r"^\s*([A-Za-z][A-Za-z0-9\s/()\-]{2,36}?)\s{2,}(\d+(?:\.\d+)?)\s+([A-Za-z/%µμ\d^/]+)\s+([\d.]+\s*[\-–]\s*[\d.]+|<?\s*[\d.]+)(?:\s+([A-Za-z]+))?\s*$"
+            )
+            for tp in (text_pages or []):
+                pno = int(tp.get("page", 1))
+                for ln in str(tp.get("text") or "").splitlines():
+                    m = lab_rx.match(ln)
+                    if not m:
+                        continue
+                    t_name, t_val, t_unit, t_ref, t_flag = [x.strip() if x else "" for x in m.groups()]
+                    srow = {
+                        **({"Patient Name": pat_name} if pat_name else {}),
+                        **({"Patient ID": pat_id} if pat_id else {}),
+                        **({"Report Date": rep_date} if rep_date else {}),
+                        "Test Name": t_name,
+                        "Result": t_val,
+                        "Unit": t_unit,
+                        "Reference Range": t_ref,
+                        "Flag / Status": t_flag or "Recorded",
+                        "Validation Status": "NEEDS_REVIEW" if t_flag.upper() in ("HIGH", "LOW", "ABNORMAL", "CRITICAL") else "VALID",
+                    }
+                    records.append({
+                        "category": "Lab Test Results",
+                        "field_name": t_name,
+                        "value": f"{t_val} {t_unit} (Ref: {t_ref})",
+                        "unit": t_unit,
+                        "confidence": 0.89,
+                        "page_number": pno,
+                        "source_type": "table",
+                        "validation_status": "needs_review" if srow["Validation Status"] == "NEEDS_REVIEW" else "valid",
+                        "structured_row": srow,
+                    })
+        return records
+
+    def extract_legal_contract_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts parties, dates, governing law, financial terms, and numbered clauses from legal contracts."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+
+        for label, rx in [
+            ("Effective Date", r"(?:Effective\s*Date|Dated\s*as\s*of|Commencement\s*Date)\s*[:\-]?\s*([A-Za-z0-9,\s\-/]{5,32})"),
+            ("Expiration / Term", r"(?:Expiration\s*Date|Initial\s*Term|Term\s*of\s*Agreement)\s*[:\-]?\s*([^\n.;]{4,60})"),
+            ("Governing Law", r"(?:Governing\s*Law|governed\s*by\s*the\s*laws\s*of)\s*[:\-]?\s*([^\n.;]{4,60})"),
+            ("Contract Value / Fee", r"(?:Total\s*(?:Contract\s*)?Value|Annual\s*Fee|Compensation|Retainer)\s*[:\-]?\s*([$€£₹]?[0-9,]+(?:\.\d{2})?[^\n.;]{0,25})"),
+        ]:
+            m = re.search(rx, full_text, re.IGNORECASE)
+            if m:
+                val = " ".join(m.group(1).split()).strip(" .:-")
+                if val:
+                    records.append({
+                        "category": "Contract Metadata",
+                        "field_name": label,
+                        "value": val,
+                        "unit": None,
+                        "confidence": 0.90,
+                        "page_number": 1,
+                        "source_type": "text",
+                        "validation_status": "valid",
+                        "structured_row": {
+                            "Clause / Section": "Key Metadata",
+                            "Topic / Category": label,
+                            "Provision Summary": val,
+                            "Page Reference": "Page 1",
+                            "Validation Status": "VALID",
+                        },
+                    })
+
+        clause_rx = re.compile(r"^\s*(?:(\d+(?:\.\d+)?)[.)]|(?:Section|Clause|Article)\s+(\d+(?:\.\d+)?))\s+([A-Z][^\n]{3,90})", re.MULTILINE)
+        for tp in (text_pages or []):
+            pno = int(tp.get("page", 1))
+            txt = str(tp.get("text") or "")
+            for m in clause_rx.finditer(txt):
+                c_num = (m.group(1) or m.group(2) or "").strip()
+                c_title = " ".join(m.group(3).split()).strip()
+                if len(c_title) < 4:
+                    continue
+                records.append({
+                    "category": "Contract Clauses",
+                    "field_name": f"Section {c_num}" if c_num else c_title[:40],
+                    "value": c_title,
+                    "unit": None,
+                    "confidence": 0.87,
+                    "page_number": pno,
+                    "source_type": "text",
+                    "validation_status": "valid",
+                    "structured_row": {
+                        "Clause / Section": f"Section {c_num}" if c_num else "Clause",
+                        "Topic / Category": "Contract Provision",
+                        "Provision Summary": c_title,
+                        "Page Reference": f"Page {pno}",
+                        "Validation Status": "VALID",
+                    },
+                })
+                if len(records) >= 40:
+                    break
+        return records
+
+    def extract_hr_payroll_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured payroll, payslip, timesheet, and HR profile items."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Candidate\s*Name|Name)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if emp_name and not any("employee" in k.lower() or "name" in k.lower() for k in row_map):
+                    row_map = {"Employee": emp_name, **row_map}
+                row_map.setdefault("Validation Status", "VALID")
+                records.append({
+                    "category": "HR / Payroll",
+                    "field_name": f"Entry {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v and k != "Validation Status"),
+                    "unit": None,
+                    "confidence": 0.93,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "structured_row": row_map,
+                })
+
+        if not records:
+            for tp in (text_pages or []):
+                pno = int(tp.get("page", 1))
+                for ln in str(tp.get("text") or "").splitlines():
+                    m = re.match(r"^\s*([A-Za-z][A-Za-z0-9\s/\-_]{2,36})\s*[:\-]\s*(.{1,120})$", ln.strip())
+                    if not m:
+                        continue
+                    k, v = m.group(1).strip(), m.group(2).strip()
+                    if k.lower().startswith(("http", "page", "note")):
+                        continue
+                    records.append({
+                        "category": "HR / Profile Field",
+                        "field_name": k,
+                        "value": v,
+                        "unit": None,
+                        "confidence": 0.87,
+                        "page_number": pno,
+                        "source_type": "text",
+                        "validation_status": "valid",
+                        "structured_row": {
+                            **({"Employee / Candidate": emp_name} if emp_name else {}),
+                            "Field / Component": k,
+                            "Value / Amount": v,
+                            "Page Reference": f"Page {pno}",
+                            "Validation Status": "VALID",
+                        },
+                    })
+        return records
+
+    def extract_form_application_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts AcroForm widgets and Key: Value application form fields cleanly."""
+        records: List[Dict[str, Any]] = []
+        seen = set()
+        for tp in (text_pages or []):
+            pno = int(tp.get("page", 1))
+            for ff in (tp.get("form_fields") or []):
+                k = str(ff.get("field") or "").strip()
+                v = str(ff.get("value") or "").strip()
+                if not k or not v or (k.lower(), v.lower()) in seen:
+                    continue
+                seen.add((k.lower(), v.lower()))
+                records.append({
+                    "category": "Form Field (AcroForm)",
+                    "field_name": k,
+                    "value": v,
+                    "unit": None,
+                    "confidence": 0.97,
+                    "page_number": pno,
+                    "source_type": "form",
+                    "validation_status": "valid",
+                    "structured_row": {
+                        "Form Section": "Interactive Form Field",
+                        "Field Name": k,
+                        "Field Value": v,
+                        "Page Reference": f"Page {pno}",
+                        "Validation Status": "VALID",
+                    },
+                })
+            for ln in str(tp.get("text") or "").splitlines():
+                m = re.match(r"^\s*([A-Za-z][A-Za-z0-9\s/\-_()]{2,42})\s*[:=]\s*(.{1,120})$", ln.strip())
+                if not m:
+                    continue
+                k, v = " ".join(m.group(1).split()), " ".join(m.group(2).split())
+                if (k.lower(), v.lower()) in seen or k.lower().startswith(("http", "page", "---")):
+                    continue
+                seen.add((k.lower(), v.lower()))
+                records.append({
+                    "category": "Form Entry",
+                    "field_name": k,
+                    "value": v,
+                    "unit": None,
+                    "confidence": 0.89,
+                    "page_number": pno,
+                    "source_type": "form",
+                    "validation_status": "valid",
+                    "structured_row": {
+                        "Form Section": "Document Form Entry",
+                        "Field Name": k,
+                        "Field Value": v,
+                        "Page Reference": f"Page {pno}",
+                        "Validation Status": "VALID",
+                    },
                 })
         return records
 
@@ -735,35 +1094,64 @@ class SpecializedDomainExtractor:
                 })
         return records
 
-    def extract_expense_records(
+    def extract_narrative_report_records(
         self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        """Extracts structured section summaries from narrative reports, articles, whitepapers, and brochures."""
         records: List[Dict[str, Any]] = []
-        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
-        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
-        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
-
-        for tbl in tables:
-            headers = [str(h).strip() for h in tbl.get("headers", [])]
-            h_lower = [h.lower() for h in headers]
-            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
-                continue
-            for idx, row in enumerate(tbl.get("rows", []), 1):
-                if not row or not any(row):
+        if tables:
+            return records
+        from app.services.rag_engine import DocumentNormalizer
+        for tp in (text_pages or []):
+            pno = int(tp.get("page", 1))
+            cur_heading = "Overview"
+            cur_lines: List[str] = []
+            for raw_ln in str(tp.get("text") or "").splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.startswith("--- Page "):
                     continue
-                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
-                if emp_name and not any("employee" in k.lower() for k in row_map):
-                    row_map["Employee"] = emp_name
+                is_short_title = 2 <= len(ln.split()) <= 6 and ln.istitle() and not ln.endswith((".", ",", ";"))
+                if DocumentNormalizer.is_heading(ln) or is_short_title:
+                    if cur_lines:
+                        body = " ".join(cur_lines).strip()
+                        records.append({
+                            "category": "Document Section",
+                            "field_name": cur_heading[:48],
+                            "value": body[:300],
+                            "unit": None,
+                            "confidence": 0.86,
+                            "page_number": pno,
+                            "source_type": "text",
+                            "validation_status": "valid",
+                            "structured_row": {
+                                "Section": cur_heading[:48],
+                                "Field / Topic": cur_heading[:48],
+                                "Extracted Information": body[:400],
+                                "Page Reference": f"Page {pno}",
+                                "Validation Status": "VALID",
+                            },
+                        })
+                        cur_lines = []
+                    cur_heading = ln.lstrip("#").strip().rstrip(":")
+                else:
+                    cur_lines.append(ln)
+            if cur_lines:
+                body = " ".join(cur_lines).strip()
                 records.append({
-                    "category": "Expense Report",
-                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
-                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
-                    "unit": "Currency",
-                    "confidence": 0.94,
-                    "page_number": tbl.get("page", 1),
-                    "source_type": "table",
+                    "category": "Document Section",
+                    "field_name": cur_heading[:48],
+                    "value": body[:300],
+                    "unit": None,
+                    "confidence": 0.86,
+                    "page_number": pno,
+                    "source_type": "text",
                     "validation_status": "valid",
-                    "structured_row": row_map,
+                    "structured_row": {
+                        "Section": cur_heading[:48],
+                        "Field / Topic": cur_heading[:48],
+                        "Extracted Information": body[:400],
+                        "Page Reference": f"Page {pno}",
+                        "Validation Status": "VALID",
+                    },
                 })
-        return records
+        return records[:60]

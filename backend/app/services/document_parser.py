@@ -62,10 +62,13 @@ class MultiFormatDocumentParser:
 
     HEADER_HINT_WORDS = {
         "date", "description", "particular", "particulars", "narration", "details", "memo",
-        "debit", "credit", "withdrawal", "deposit", "balance", "amount", "total",
-        "id", "code", "name", "type", "status", "qty", "quantity", "price", "rate",
-        "unit", "value", "parameter", "spec", "tolerance", "signal", "gear", "route",
-        "ref", "reference", "course", "grade", "department", "budget", "item",
+        "debit", "credit", "withdrawal", "deposit", "balance", "amount", "total", "subtotal",
+        "id", "code", "name", "type", "status", "qty", "quantity", "price", "rate", "fee", "fees",
+        "unit", "value", "parameter", "spec", "tolerance", "signal", "gear", "route", "discount",
+        "ref", "reference", "course", "grade", "department", "budget", "item", "tax", "gst", "vat",
+        "cgst", "sgst", "igst", "hsn", "sac", "net", "gross", "hours", "hrs", "employee", "salary",
+        "earnings", "deductions", "test", "result", "range", "normal", "flag", "revenue", "expense",
+        "profit", "loss", "asset", "liability", "variance", "quarter", "period", "clause", "party",
         "location", "indication", "aspect", "station", "remarks", "remark", "equipment",
         "component", "title", "credits", "score", "notes", "category",
         "register", "student", "sno", "atten", "attendance", "mark", "marks", "subject", "overall",
@@ -187,8 +190,9 @@ class MultiFormatDocumentParser:
                     except Exception:
                         pass
 
-        # 2. PyMuPDF digital text, adaptive-DPI rendering, OCR fallback & diagram extraction
+        # 2. PyMuPDF digital text, AcroForm widgets, adaptive-DPI rendering, OCR fallback & diagram extraction
         raw_text = ""
+        form_fields: List[Dict[str, str]] = []
         is_scanned = False
         ocr_engine_used = "native_pdf"
         ocr_boxes: List[Dict[str, Any]] = []
@@ -205,11 +209,36 @@ class MultiFormatDocumentParser:
                 doc_pdf = own_fitz
             try:
                 page = doc_pdf[page_index]
-                raw_text = (page.get_text("text") or "").strip()
-                is_scanned = len(raw_text) < 40
+                raw_text = self._extract_column_aware_text(page) if not page_tables else (page.get_text("text") or "").strip()
 
-                # Adaptive DPI: fast 105-DPI thumbnail for clean digital pages; crisp 150-DPI when OCR is required
-                render_dpi = 150 if is_scanned else 105
+                # Extract interactive AcroForm fields (fillable PDF forms, tax returns, HR/onboarding forms)
+                try:
+                    for w in (page.widgets() or []):
+                        f_label = str(getattr(w, "field_label", "") or getattr(w, "field_name", "") or "").strip()
+                        f_val = str(getattr(w, "field_value", "") or "").strip()
+                        if f_label and f_val and f_val.lower() not in ("off", "no"):
+                            form_fields.append({"field": f_label, "value": f_val, "page": page_no})
+                except Exception:
+                    pass
+
+                # Detect pure scans AND watermarked/hybrid scans (e.g. CamScanner/Office stub text over full-page raster)
+                word_cnt = len(raw_text.split())
+                raster_cov = 0.0
+                try:
+                    page_area = max(float(page.rect.width * page.rect.height), 1.0)
+                    for img_meta in (page.get_image_info(xrefs=False) or []):
+                        bb = img_meta.get("bbox")
+                        if bb and len(bb) == 4:
+                            raster_cov = max(raster_cov, ((bb[2] - bb[0]) * (bb[3] - bb[1])) / page_area)
+                except Exception:
+                    raster_cov = 0.0
+                is_scanned = (word_cnt < 15 and not form_fields) or (word_cnt < 35 and raster_cov >= 0.40 and not form_fields)
+
+                # Adaptive DPI: sharper 200-DPI on scanned pages (160-DPI on constrained containers); 105-DPI thumbnail for native pages
+                if is_scanned:
+                    render_dpi = 160 if OCRService._is_low_memory_container() else 200
+                else:
+                    render_dpi = 105
                 pix = page.get_pixmap(dpi=render_dpi)
                 pix.save(str(preview_path))
                 pix = None
@@ -236,19 +265,22 @@ class MultiFormatDocumentParser:
                 if is_scanned:
                     ocr_res = self.ocr.extract_text_and_boxes(preview_path, preprocess=True, deskew=True)
                     if ocr_res.get("text"):
-                        final_text = ocr_res["text"]
+                        ocr_txt = ocr_res["text"].strip()
+                        final_text = f"{ocr_txt}\n{raw_text}".strip() if raw_text and raw_text not in ocr_txt else ocr_txt
                         ocr_engine_used = ocr_res.get("engine", "ocr")
                         ocr_boxes = ocr_res.get("boxes", [])
                         if not page_tables and ocr_boxes:
                             rebuilt = self.ocr.reconstruct_table_from_boxes(ocr_boxes)
                             if rebuilt:
-                                page_tables.append({
-                                    "page": page_no,
-                                    "headers": rebuilt["headers"],
-                                    "rows": rebuilt["rows"],
-                                    "extraction_method": f"ocr_{ocr_engine_used}",
-                                    "confidence": 0.85,
-                                })
+                                cleaned_ocr = self._clean_table_with_metadata([rebuilt["headers"]] + rebuilt["rows"])
+                                if cleaned_ocr and self._is_valid_borderless_table((cleaned_ocr[0], cleaned_ocr[1])):
+                                    page_tables.append({
+                                        "page": page_no,
+                                        "headers": cleaned_ocr[0],
+                                        "rows": cleaned_ocr[1],
+                                        "extraction_method": f"ocr_{ocr_engine_used}",
+                                        "confidence": 0.85,
+                                    })
                 else:
                     if not page_tables:
                         words = page.get_text("words") or []
@@ -261,6 +293,10 @@ class MultiFormatDocumentParser:
                                 "extraction_method": "pymupdf_layout_grid",
                                 "confidence": 0.88,
                             })
+
+                if form_fields:
+                    form_lines = "\n".join(f"{ff['field']}: {ff['value']}" for ff in form_fields)
+                    final_text = f"{final_text}\n{form_lines}".strip() if final_text else form_lines
 
                 raster_cnt = 0
                 for img_idx, img_info in enumerate(page.get_images(full=True)):
@@ -316,6 +352,7 @@ class MultiFormatDocumentParser:
                 "ocr_engine": ocr_engine_used,
                 "word_count": len(final_text.split()),
                 "preview_path": str(preview_path),
+                **({"form_fields": form_fields} if form_fields else {}),
             },
             "tables": page_tables,
             "extracted_images": page_images,
@@ -342,7 +379,13 @@ class MultiFormatDocumentParser:
                 same_width = len(headers) == len(prev_headers) and len(headers) >= 2
                 consecutive_page = tbl.get("page", 1) == prev.get("page", 1) + 1
                 looks_like_data = any(
-                    re.match(r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|-?[$€£₹]\s*\d)", str(c).strip(), re.IGNORECASE)
+                    re.match(
+                        r"^(?:[A-Z]{1,6}[-_]\d+|\d+(?:\.\d+)?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+                        r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}(?:\s+\d{2,4})?|"
+                        r"[A-Za-z]{3}\s+\d{1,2}(?:,?\s*\d{2,4})?|\(?-?[$€£₹]\s*\d[\d,]*(?:\.\d+)?\)?)$",
+                        str(c).strip(),
+                        re.IGNORECASE,
+                    )
                     for c in headers
                 )
                 compatible_narrow_cont = (
@@ -644,9 +687,38 @@ class MultiFormatDocumentParser:
             return True
         return False
 
+    @staticmethod
+    def _extract_column_aware_text(page: Any) -> str:
+        """Detects distinct 2-column layouts on non-table pages so columns read top-to-bottom cleanly."""
+        raw = (page.get_text("text") or "").strip()
+        try:
+            blocks = page.get_text("blocks") or []
+            text_blocks = [
+                b for b in blocks
+                if len(b) >= 7 and int(b[6]) == 0 and str(b[4] or "").strip()
+            ]
+            pw = float(getattr(page.rect, "width", 0) or 0)
+            if pw >= 300 and len(text_blocks) >= 6:
+                mid = pw * 0.50
+                left_b = [b for b in text_blocks if float(b[2]) <= mid + 10]
+                right_b = [b for b in text_blocks if float(b[0]) >= mid - 10 and float(b[2]) > mid + 10]
+                spanning_b = [b for b in text_blocks if float(b[0]) < mid - 20 and float(b[2]) > mid + 40]
+                if len(left_b) >= 3 and len(right_b) >= 3 and len(spanning_b) <= 2:
+                    ordered = sorted(spanning_b, key=lambda b: float(b[1]))
+                    ordered += sorted(left_b, key=lambda b: float(b[1]))
+                    ordered += sorted(right_b, key=lambda b: float(b[1]))
+                    col_txt = "\n".join(str(b[4]).strip() for b in ordered if str(b[4]).strip())
+                    if len(col_txt.split()) >= len(raw.split()) * 0.85:
+                        return col_txt.strip()
+        except Exception:
+            pass
+        return raw
+
     def _is_valid_borderless_table(self, cleaned: Tuple[List[str], List[List[str]]]) -> bool:
         headers, rows = cleaned
-        if len(headers) < 3 or len(rows) < 2:
+        if len(headers) < 2 or len(rows) < 2:
+            return False
+        if len(headers) == 2 and len(rows) < 3:
             return False
         # Reject prose Key: Value blocks mistakenly split at spaces (e.g. "Document Reference: OPS-1")
         colon_rows = sum(
@@ -657,18 +729,20 @@ class MultiFormatDocumentParser:
             return False
         if any(str(h).strip().endswith(":") for h in headers):
             return False
-        # Require either recognized header terms OR dense numeric/date cells in body rows
         header_lower = " ".join(headers).lower()
         has_header_cue = any(kw in header_lower for kw in self.HEADER_HINT_WORDS)
         numeric_cells = sum(
             1 for r in rows for cell in r if re.search(r"\d", str(cell))
         )
         density = numeric_cells / max(len(rows) * len(headers), 1)
+        if len(headers) == 2:
+            # 2-column borderless tables require explicit header cue AND numeric/unit body density
+            return has_header_cue and density >= 0.35
         return has_header_cue or density >= 0.25
 
     def _reconstruct_table_from_pdf_words(self, words: List[Any]) -> Optional[Dict[str, Any]]:
         """Reconstructs whitespace-aligned columns from PyMuPDF word bounding boxes (x0, y0, x1, y1, text)."""
-        if len(words) < 12:
+        if len(words) < 10:
             return None
 
         # Convert into OCRService-compatible box dicts so we reuse the exact verified grid aligner!
@@ -684,12 +758,14 @@ class MultiFormatDocumentParser:
                 "confidence": 0.95,
             })
 
-        rebuilt = OCRService.reconstruct_table_from_boxes(boxes, min_rows=4, min_cols=3)
-        if not rebuilt:
-            return None
-        cleaned = (rebuilt["headers"], rebuilt["rows"])
-        if self._is_valid_borderless_table(cleaned):
-            return rebuilt
+        for cols_req in (3, 2):
+            rebuilt = OCRService.reconstruct_table_from_boxes(boxes, min_rows=4, min_cols=cols_req)
+            if not rebuilt:
+                continue
+            cleaned_res = self._clean_table_with_metadata([rebuilt["headers"]] + rebuilt["rows"])
+            cleaned = (cleaned_res[0], cleaned_res[1]) if cleaned_res else (rebuilt["headers"], rebuilt["rows"])
+            if self._is_valid_borderless_table(cleaned):
+                return {"headers": cleaned[0], "rows": cleaned[1]}
         return None
 
     def _parse_docx(self, file_path: Path, images_dir: Path) -> Dict[str, Any]:
