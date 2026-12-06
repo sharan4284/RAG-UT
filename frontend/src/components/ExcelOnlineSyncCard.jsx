@@ -46,35 +46,54 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
   const [manualCallbackInput, setManualCallbackInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState(false);
+  const loadSeqRef = React.useRef(0);
 
   const loadOnlineAndSync = useCallback(async (probeLive = false) => {
+    const seq = ++loadSeqRef.current;
     try {
-      const [st, diag, syncRes, docs] = await Promise.all([
-        getExcelOnlineStatus().catch(() => null),
-        getExcelOnlineDiagnostics(probeLive).catch(() => null),
-        getUnifiedSyncStatus().catch(() => ({ statuses: [] })),
-        listDocuments().catch(() => []),
+      const [stRes, syncRes, docs] = await Promise.all([
+        getExcelOnlineStatus().then((data) => ({ ok: true, data })).catch(() => ({ ok: false, data: null })),
+        getUnifiedSyncStatus().catch(() => null),
+        listDocuments().catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current) return;
+
+      if (syncRes?.statuses) setSyncStatuses(syncRes.statuses);
+      if (Array.isArray(docs)) {
+        setDocuments(docs);
+        setSelectedDocId((prev) => prev || (docs.length > 0 ? String(docs[0].id) : ''));
+      }
+
+      // Preserve prior connected state on transient network / Render cold-start blips instead of flashing Disconnected
+      if (!stRes.ok || !stRes.data) {
+        return;
+      }
+      const st = stRes.data;
       setOnlineStatus(st);
-      setDiagnostics(diag);
-      setSyncStatuses(syncRes?.statuses || []);
-      setDocuments(docs || []);
-      setSelectedDocId((prev) => prev || (docs?.length > 0 ? String(docs[0].id) : ''));
+
+      const diag = await getExcelOnlineDiagnostics(Boolean(probeLive && st?.connected)).catch(() => null);
+      if (seq !== loadSeqRef.current) return;
+      if (diag) setDiagnostics(diag);
 
       if (st?.connected) {
-        const wbs = await listOnlineWorkbooks().catch(() => ({ workbooks: [] }));
-        setWorkbooks(wbs.workbooks || []);
+        const wbs = await listOnlineWorkbooks().catch(() => null);
+        if (seq !== loadSeqRef.current) return;
+        if (wbs?.workbooks) setWorkbooks(wbs.workbooks);
+
         if (st.connection?.selected_item_id) {
-          const wss = await listOnlineWorksheets(st.connection.selected_item_id).catch(() => ({ worksheets: [] }));
-          setWorksheets(wss.worksheets || []);
-          const sheetName = st.connection.selected_worksheet_name || wss.worksheets?.[0]?.name;
+          const wss = await listOnlineWorksheets(st.connection.selected_item_id).catch(() => null);
+          if (seq !== loadSeqRef.current) return;
+          if (wss?.worksheets) setWorksheets(wss.worksheets);
+
+          const sheetName = st.connection.selected_worksheet_name || wss?.worksheets?.[0]?.name;
           if (sheetName) {
             const [hdrs, prev] = await Promise.all([
               discoverOnlineWorksheetHeaders(sheetName, st.connection.selected_item_id).catch(() => null),
               previewExcelOnlineWorkbook(sheetName, 25).catch(() => null),
             ]);
-            setDiscoveredHeaders(hdrs);
-            setLivePreview(prev);
+            if (seq !== loadSeqRef.current) return;
+            if (hdrs) setDiscoveredHeaders(hdrs);
+            if (prev) setLivePreview(prev);
           } else {
             setLivePreview(null);
           }

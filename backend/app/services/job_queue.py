@@ -259,6 +259,34 @@ class PersistentWorkerManager:
             logger.debug(f"Stale heartbeat sweep note: {exc}")
         return recovered
 
+    async def keepalive_online_tokens(self) -> None:
+        """Proactively refreshes connected Microsoft Graph tokens nearing expiry without blocking jobs."""
+        try:
+            from app.models.database_models import MicrosoftOAuthConnection
+            from app.services.excel_online_service import ExcelOnlineService
+            from datetime import timezone
+            svc = ExcelOnlineService()
+            cutoff = datetime.now(timezone.utc) + timedelta(minutes=15)
+            async with _db_mod.async_session_factory() as db:
+                conns = (
+                    await db.execute(
+                        select(MicrosoftOAuthConnection).where(
+                            MicrosoftOAuthConnection.is_connected.is_(True),
+                            MicrosoftOAuthConnection.encrypted_refresh_token.is_not(None),
+                        )
+                    )
+                ).scalars().all()
+                for c in conns:
+                    if str(c.session_id or "").startswith("test_"):
+                        continue
+                    exp = c.token_expires_at
+                    if exp is not None and exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=timezone.utc)
+                    if exp is None or exp <= cutoff:
+                        await svc.ensure_fresh_session(db, c, min_ttl_seconds=900)
+        except Exception as exc:
+            logger.debug(f"Background OAuth keepalive note: {exc}")
+
     async def _heartbeat_loop(self) -> None:
         sweep_tick = 0
         while not self._stop_event.is_set():
@@ -276,6 +304,8 @@ class PersistentWorkerManager:
                 sweep_tick += 1
                 if sweep_tick % 3 == 0:
                     await self.recover_stale_heartbeats()
+                if sweep_tick % 60 == 0:
+                    await self.keepalive_online_tokens()
             except asyncio.CancelledError:
                 break
             except Exception:

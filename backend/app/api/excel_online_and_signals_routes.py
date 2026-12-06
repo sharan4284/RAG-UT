@@ -324,6 +324,9 @@ async def get_excel_online_status(
         await db.execute(select(MicrosoftOAuthConnection).where(MicrosoftOAuthConnection.session_id == sid))
     ).scalar_one_or_none()
 
+    if conn and conn.is_connected and conn.encrypted_refresh_token:
+        await ExcelOnlineService().ensure_fresh_session(db, conn, min_ttl_seconds=300)
+
     if not conn or not conn.is_connected:
         return {
             **cfg,
@@ -372,20 +375,30 @@ async def get_excel_online_diagnostics(
     wb_selected = bool(connected and conn and conn.selected_item_id)
     graph_reachable: Optional[bool] = None
     graph_err = ""
+    probe_auth_failed = False
     if probe and connected and wb_selected and conn:
         try:
             svc = ExcelOnlineService()
             await svc.list_worksheets(db, conn)
             graph_reachable = True
+            connected = bool(conn.is_connected)
+        except ExcelOnlineAuthError as exc:
+            graph_reachable = False
+            probe_auth_failed = not bool(conn.is_connected)
+            graph_err = str(exc)
+            connected = bool(conn.is_connected)
         except Exception as exc:
             graph_reachable = False
             graph_err = str(exc)
+            connected = bool(conn.is_connected)
 
     overall = "READY"
     if not cfg["configured"]:
         overall = "NOT_CONFIGURED"
-    elif graph_reachable is False:
+    elif probe_auth_failed:
         overall = "AUTH_ERROR"
+    elif graph_reachable is False:
+        overall = "WARN"
 
     supported_redirect_uris = [
         {"environment": "Active Runtime Callback", "redirect_uri": redirect_uri, "uri": redirect_uri},

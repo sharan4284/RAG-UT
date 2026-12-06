@@ -229,6 +229,18 @@ def _row_signature(values: List[Any]) -> str:
 class ExcelOnlineService:
     """Client for Microsoft Graph OneDrive + Excel Workbook REST API."""
 
+    _refresh_locks_guard = None
+    _refresh_locks: Dict[str, asyncio.Lock] = {}
+
+    @classmethod
+    def _get_refresh_lock(cls, session_id: str) -> asyncio.Lock:
+        # Lazily create per-loop locks cleanly without cross-event-loop RuntimeError
+        lock = cls._refresh_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._refresh_locks[session_id] = lock
+        return lock
+
     def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None):
         # Optional injectable transport enables isolated unit tests without monkeypatching network globals.
         self._transport = transport
@@ -686,66 +698,191 @@ class ExcelOnlineService:
         await self.ensure_workbook_selected_after_auth(db, conn)
         return conn
 
-    async def get_valid_access_token(self, db: AsyncSession, conn: MicrosoftOAuthConnection) -> str:
+    @staticmethod
+    def _is_permanent_refresh_revocation(body_text: str, status_code: int) -> bool:
+        low = (body_text or "").lower()
+        # AADSTS70000/70008/65001/50076 / invalid_grant / consent_required mean the user must sign in again.
+        # Network timeouts, 5xx, 429 throttling, or transient Entra glitches MUST NOT disconnect the user!
+        permanent_cues = (
+            "invalid_grant",
+            "aadsts70000",
+            "aadsts70008",
+            "aadsts700082",
+            "aadsts65001",
+            "aadsts50076",
+            "aadsts50173",
+            "consent_required",
+            "interaction_required",
+        )
+        return status_code in (400, 401) and any(cue in low for cue in permanent_cues)
+
+    async def get_valid_access_token(
+        self,
+        db: AsyncSession,
+        conn: MicrosoftOAuthConnection,
+        force_refresh: bool = False,
+        min_ttl_seconds: int = 120,
+    ) -> str:
         if not conn or not conn.is_connected:
             raise ExcelOnlineAuthError("Microsoft Excel Online account is not connected.")
 
-        now = datetime.now(timezone.utc)
-        expires_at = conn.token_expires_at
-        if expires_at is not None and expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        lock = self._get_refresh_lock(conn.session_id or "default")
+        async with lock:
+            # Re-read DB state inside the lock so concurrent API calls reuse a freshly rotated token
+            # instead of racing to spend a single-use Microsoft refresh_token twice!
+            try:
+                await db.refresh(conn)
+            except Exception:
+                pass
+            if not conn.is_connected:
+                raise ExcelOnlineAuthError("Microsoft Excel Online account is not connected.")
 
-        raw_access = decrypt_secret(conn.encrypted_access_token)
-        if raw_access and expires_at and expires_at > now + timedelta(seconds=120):
-            return raw_access
+            now = datetime.now(timezone.utc)
+            expires_at = conn.token_expires_at
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
 
-        raw_refresh = decrypt_secret(conn.encrypted_refresh_token)
-        if not raw_refresh:
-            if raw_access:
+            raw_access = decrypt_secret(conn.encrypted_access_token)
+            if not force_refresh and raw_access and expires_at and expires_at > now + timedelta(seconds=min_ttl_seconds):
                 return raw_access
-            conn.is_connected = False
-            conn.last_error = "OAuth token expired and no refresh token is available. Re-authenticate."
-            await db.commit()
-            raise ExcelOnlineAuthError(conn.last_error)
 
-        cfg = self.get_config_status()
-        if not cfg["configured"]:
-            raise ExcelOnlineNotConfiguredError(cfg["message"])
-
-        creds = self._read_oauth_credentials()
-        token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
-        refresh_form: Dict[str, Any] = {
-            "client_id": creds["client_id"],
-            "refresh_token": raw_refresh,
-            "grant_type": "refresh_token",
-            "scope": GRAPH_SCOPES,
-        }
-        if creds["client_secret"]:
-            refresh_form["client_secret"] = creds["client_secret"]
-
-        async with self._client() as client:
-            resp = await client.post(
-                token_url,
-                data=refresh_form,
-            )
-            if resp.status_code >= 400:
+            raw_refresh = decrypt_secret(conn.encrypted_refresh_token)
+            if not raw_refresh:
+                if raw_access and not force_refresh:
+                    return raw_access
                 conn.is_connected = False
-                conn.last_error = f"Microsoft token refresh failed ({resp.status_code}). Re-authenticate."
+                conn.last_error = "OAuth token expired and no refresh token is available. Please sign in again."
                 await db.commit()
                 raise ExcelOnlineAuthError(conn.last_error)
+
+            cfg = self.get_config_status()
+            if not cfg["configured"]:
+                raise ExcelOnlineNotConfiguredError(cfg["message"])
+
+            creds = self._read_oauth_credentials()
+            using_pub = creds["using_public_client"] == "true"
+            drive_low = (conn.drive_type or "").strip().lower()
+            primary_tenant = (
+                "consumers"
+                if (using_pub and drive_low == "personal" and creds["tenant_id"] == "common")
+                else cfg["tenant_id"]
+            )
+            candidate_tenants = [primary_tenant]
+            if using_pub and "consumers" not in candidate_tenants:
+                candidate_tenants.append("consumers")
+            if "common" not in candidate_tenants:
+                candidate_tenants.append("common")
+
+            resp: Optional[httpx.Response] = None
+            last_net_err: Optional[Exception] = None
+            last_body = ""
+            last_status = 0
+
+            async with self._client() as client:
+                for tenant_cand in candidate_tenants:
+                    token_url = f"https://login.microsoftonline.com/{tenant_cand}/oauth2/v2.0/token"
+                    refresh_form: Dict[str, Any] = {
+                        "client_id": creds["client_id"],
+                        "refresh_token": raw_refresh,
+                        "grant_type": "refresh_token",
+                        "scope": conn.scope or GRAPH_SCOPES,
+                    }
+                    if creds["client_secret"]:
+                        refresh_form["client_secret"] = creds["client_secret"]
+
+                    for attempt in range(3):
+                        try:
+                            resp = await client.post(token_url, data=refresh_form)
+                            last_status = resp.status_code
+                            last_body = resp.text[:450]
+                        except (httpx.TimeoutException, httpx.TransportError) as net_err:
+                            last_net_err = net_err
+                            if attempt < 2:
+                                await asyncio.sleep(0.6 * (2 ** attempt))
+                                continue
+                            resp = None
+                            break
+
+                        # Public client retry without client_secret on AADSTS700025
+                        if resp.status_code >= 400 and refresh_form.get("client_secret") and (
+                            "aadsts700025" in last_body.lower() or "public client" in last_body.lower()
+                        ):
+                            refresh_form.pop("client_secret", None)
+                            continue
+
+                        if resp.status_code in RETRYABLE_HTTP_STATUS and attempt < 2:
+                            await asyncio.sleep(0.6 * (2 ** attempt))
+                            continue
+                        break
+
+                    if resp is not None and resp.status_code < 400:
+                        break
+                    # Only fall back to secondary tenant if primary didn't return a hard permanent grant revocation
+                    if resp is not None and self._is_permanent_refresh_revocation(last_body, resp.status_code):
+                        break
+
+            # Re-check DB once more in case an overlapping background task/worker refreshed the token while we waited
+            try:
+                latest_conn = (
+                    await db.execute(
+                        select(MicrosoftOAuthConnection).where(MicrosoftOAuthConnection.session_id == conn.session_id)
+                    )
+                ).scalar_one_or_none()
+                if latest_conn and decrypt_secret(latest_conn.encrypted_refresh_token) not in ("", raw_refresh):
+                    latest_access = decrypt_secret(latest_conn.encrypted_access_token)
+                    if latest_access:
+                        conn.encrypted_access_token = latest_conn.encrypted_access_token
+                        conn.encrypted_refresh_token = latest_conn.encrypted_refresh_token
+                        conn.token_expires_at = latest_conn.token_expires_at
+                        conn.is_connected = True
+                        return latest_access
+            except Exception:
+                pass
+
+            if resp is None:
+                # Transient network outage: NEVER mark conn.is_connected = False!
+                raise ExcelOnlineAPIError(
+                    f"Temporary network error reaching Microsoft sign-in while refreshing session: {last_net_err}"
+                )
+
+            if resp.status_code >= 400:
+                classified = classify_microsoft_oauth_or_graph_error(last_body, resp.status_code)
+                if self._is_permanent_refresh_revocation(last_body, resp.status_code):
+                    conn.is_connected = False
+                    conn.last_error = f"[{classified['code']}] {classified['user_message']}"
+                    await db.commit()
+                    raise ExcelOnlineAuthError(conn.last_error)
+                # Transient 429 / 5xx / config blip -> keep is_connected=True so user isn't kicked out!
+                conn.last_error = f"Temporary Microsoft refresh error ({resp.status_code}): retry shortly."
+                await db.commit()
+                raise ExcelOnlineAPIError(conn.last_error)
+
             tok_data = resp.json()
+            new_access = tok_data.get("access_token") or ""
+            if not new_access:
+                raise ExcelOnlineAPIError("Microsoft refresh response missing access_token.")
 
-        new_access = tok_data.get("access_token") or ""
-        if not new_access:
-            raise ExcelOnlineAuthError("Microsoft refresh response missing access_token.")
+            conn.encrypted_access_token = encrypt_secret(new_access)
+            if tok_data.get("refresh_token"):
+                conn.encrypted_refresh_token = encrypt_secret(tok_data["refresh_token"])
+            conn.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(tok_data.get("expires_in", 3600)))
+            conn.is_connected = True
+            conn.last_error = None
+            await db.commit()
+            return new_access
 
-        conn.encrypted_access_token = encrypt_secret(new_access)
-        if tok_data.get("refresh_token"):
-            conn.encrypted_refresh_token = encrypt_secret(tok_data["refresh_token"])
-        conn.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(tok_data.get("expires_in", 3600)))
-        conn.last_error = None
-        await db.commit()
-        return new_access
+    async def ensure_fresh_session(self, db: AsyncSession, conn: MicrosoftOAuthConnection, min_ttl_seconds: int = 300) -> bool:
+        """Proactively refreshes OAuth tokens if near expiry without dropping session on transient network blips."""
+        if not conn or not conn.is_connected:
+            return False
+        try:
+            await self.get_valid_access_token(db, conn, force_refresh=False, min_ttl_seconds=min_ttl_seconds)
+            return True
+        except ExcelOnlineAPIError as transient_err:
+            logger.debug("Non-fatal OAuth keepalive note for %s: %s", conn.session_id, transient_err)
+            return bool(conn.is_connected)
+        except ExcelOnlineAuthError:
+            return False
 
     async def _graph_request(
         self,
@@ -761,12 +898,15 @@ class ExcelOnlineService:
         token = await self.get_valid_access_token(db, conn)
         url = path if path.startswith("http") else f"{GRAPH_BASE}{path}"
         last_exc: Optional[Exception] = None
+        refreshed_on_401 = False
+        recovered_wb_session = False
+        req_extra = dict(extra_headers) if extra_headers else {}
 
         async with self._client() as client:
             for attempt in range(max_attempts):
                 headers = {"Authorization": f"Bearer {token}"}
-                if extra_headers:
-                    headers.update(extra_headers)
+                if req_extra:
+                    headers.update(req_extra)
                 try:
                     resp = await client.request(
                         method=method,
@@ -775,14 +915,56 @@ class ExcelOnlineService:
                         json=json_body,
                         content=content_bytes,
                     )
+                    if resp.status_code == 401 and not refreshed_on_401 and decrypt_secret(conn.encrypted_refresh_token):
+                        refreshed_on_401 = True
+                        token = await self.get_valid_access_token(db, conn, force_refresh=True)
+                        continue
+                    # Recover automatically if a persistent Microsoft Graph workbook-session-id expired or lost lock
+                    if (
+                        not recovered_wb_session
+                        and req_extra.get("workbook-session-id")
+                        and not url.endswith("/workbook/createSession")
+                        and not url.endswith("/workbook/closeSession")
+                        and resp.status_code in (400, 404, 423)
+                        and any(
+                            cue in (resp.text or "").lower()
+                            for cue in (
+                                "invalidsession",
+                                "sessionnotfound",
+                                "workbooksession",
+                                "session has timed out",
+                                "sessionexpired",
+                                "editmodecannotacquirelock",
+                            )
+                        )
+                    ):
+                        recovered_wb_session = True
+                        base_wb_url = url.split("/workbook/", 1)[0] if "/workbook/" in url else ""
+                        new_sess_id = ""
+                        if base_wb_url:
+                            try:
+                                cs = await client.post(
+                                    f"{base_wb_url}/workbook/createSession",
+                                    headers={"Authorization": f"Bearer {token}"},
+                                    json={"persistChanges": True},
+                                )
+                                if cs.status_code < 400:
+                                    new_sess_id = str((cs.json() or {}).get("id") or "")
+                            except Exception:
+                                new_sess_id = ""
+                        if new_sess_id:
+                            req_extra["workbook-session-id"] = new_sess_id
+                            if isinstance(extra_headers, dict):
+                                extra_headers["workbook-session-id"] = new_sess_id
+                            conn.workbook_session_id = new_sess_id
+                            await db.commit()
+                        else:
+                            req_extra.pop("workbook-session-id", None)
+                        continue
                     if resp.status_code in RETRYABLE_HTTP_STATUS and attempt < max_attempts - 1:
                         retry_after = resp.headers.get("Retry-After")
                         delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.8 * (2 ** attempt))
                         await asyncio.sleep(min(delay, 6.0))
-                        continue
-                    if resp.status_code == 401 and attempt == 0 and decrypt_secret(conn.encrypted_refresh_token):
-                        conn.token_expires_at = datetime.now(timezone.utc) - timedelta(seconds=60)
-                        token = await self.get_valid_access_token(db, conn)
                         continue
                     return resp
                 except (httpx.TimeoutException, httpx.TransportError) as net_err:

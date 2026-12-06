@@ -71,17 +71,33 @@ class Settings(BaseSettings):
     def get_signing_secret(self) -> str:
         if self.secret_key and len(self.secret_key) >= 16:
             return self.secret_key
-        runtime_secret_file = BACKEND_DIR / ".runtime_secret"
-        if runtime_secret_file.exists():
-            val = runtime_secret_file.read_text(encoding="utf-8").strip()
-            if len(val) >= 16:
-                return val
-        import secrets
-        val = secrets.token_urlsafe(48)
+        # Prefer persistent storage parent (e.g. /var/data/excelflow) so encrypted OAuth tokens survive deploys
+        candidate_files = []
         try:
-            runtime_secret_file.write_text(val, encoding="utf-8")
+            persist_base = self.output_path.parent
+            if persist_base != BACKEND_DIR:
+                candidate_files.append(persist_base / ".runtime_secret")
         except Exception:
             pass
+        candidate_files.append(BACKEND_DIR / ".runtime_secret")
+
+        for sf in candidate_files:
+            try:
+                if sf.exists():
+                    val = sf.read_text(encoding="utf-8").strip()
+                    if len(val) >= 16:
+                        return val
+            except Exception:
+                pass
+        import secrets
+        val = secrets.token_urlsafe(48)
+        for sf in candidate_files:
+            try:
+                sf.parent.mkdir(parents=True, exist_ok=True)
+                sf.write_text(val, encoding="utf-8")
+                break
+            except Exception:
+                pass
         return val
 
     def get_cors_origins(self) -> List[str]:
