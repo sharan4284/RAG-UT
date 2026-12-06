@@ -166,6 +166,7 @@ class UnifiedSyncManager:
                 create_cols=create_cols,
                 force=force,
                 target_worksheet=target_worksheet,
+                user_cfg=cfg,
             )
 
         # Destination 2: Microsoft Graph Excel Online
@@ -199,6 +200,7 @@ class UnifiedSyncManager:
         create_cols: bool,
         force: bool,
         target_worksheet: Optional[str],
+        user_cfg: Optional[UserSettings] = None,
     ) -> Dict[str, Any]:
         existing = (
             await db.execute(
@@ -215,6 +217,7 @@ class UnifiedSyncManager:
                 "destination": "desktop",
                 "status": "SYNCED",
                 "idempotent_skip": True,
+                "verified": True,
                 "rows_synced": existing.rows_synced,
                 "target_workbook": existing.target_workbook,
                 "target_worksheet": existing.target_worksheet,
@@ -230,7 +233,14 @@ class UnifiedSyncManager:
         ).scalar_one_or_none()
 
         dest_path = active_wb.file_path if active_wb else str((get_settings().output_path / "ExcelFlow_Auto_Output.xlsx").resolve())
-        dest_tab = (target_worksheet or (active_wb.default_worksheet if active_wb else None) or "Extracted_Data")[:31]
+        per_doc = bool(user_cfg.separate_worksheet_per_doc) if user_cfg else True
+        dest_tab = (
+            target_worksheet
+            or (existing.target_worksheet if existing and existing.target_worksheet and "," not in existing.target_worksheet else None)
+            or (ExcelAutomationEngine.make_document_worksheet_name(doc.filename, doc.id) if per_doc else None)
+            or (active_wb.default_worksheet if active_wb else None)
+            or "Extracted_Data"
+        )[:31]
         approved_paths = [
             c.file_path
             for c in (
@@ -593,6 +603,12 @@ class UnifiedSyncManager:
                 "document_id": r.document_id,
                 "destination": r.destination,
                 "status": r.status,
+                "verified": bool(r.status == "SYNCED" and not r.last_error),
+                "verification_details": (
+                    f"Verified {r.rows_synced or 0} inserted, {r.rows_updated or 0} updated, {r.duplicates_skipped or 0} skipped in {r.target_worksheet or r.target_workbook}."
+                    if (r.status == "SYNCED" and not r.last_error)
+                    else r.last_error
+                ),
                 "target_workbook": r.target_workbook,
                 "target_worksheet": r.target_worksheet,
                 "rows_synced": r.rows_synced,

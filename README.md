@@ -2,7 +2,7 @@
 
 **ExcelFlow** is a production-ready RAG document intelligence, railway signal computer vision, and Microsoft Excel automation platform supporting **live Microsoft Excel Online (Microsoft Graph API v1.0 + OneDrive / SharePoint)** and **local Microsoft Excel Desktop / `.xlsx` workbooks**.
 
-Users upload PDFs (digital & scanned), Word documents (`.docx`, `.doc`), spreadsheets (`.xlsx`, `.xls`, `.xlsm`, `.csv`), plain text (`.txt`), or technical/railway signal images -> ExcelFlow classifies document domains (`financial_invoice`, `banking_statement`, `expense_report`, `inventory_stock`, `railway_signalling`, `engineering_spec`, `general_technical`) -> extracts clean structured tables & validated records with zero raw OCR/path leakage -> creates a dedicated worksheet (`<Filename>_Doc<ID>`) per uploaded document -> formats headers, currency/date types, filters, totals (`SUBTOTAL`), and frozen panes -> writes into Microsoft Excel Online (Graph sessions) and/or local `.xlsx` -> and reads cells back for verification.
+Users upload PDFs (digital, scanned, encrypted, multi-column, or fillable AcroForm), Word documents (`.docx`, `.doc`), spreadsheets (`.xlsx`, `.xls`, `.xlsm`, `.csv`), plain text (`.txt`), or technical/railway signal images -> ExcelFlow intelligently classifies documents across 16 domains (`academic_attendance`, `banking_statement`, `financial_invoice`, `financial_statement`, `expense_report`, `inventory_stock`, `medical_lab`, `legal_contract`, `hr_payroll`, `form_application`, `railway_signalling`, `engineering_spec`, `government_academic`, `spreadsheet_tabular`, `report_narrative`, `scanned_document`) -> extracts clean structured tables & validated records with zero raw OCR/path leakage -> creates dedicated worksheets per document or distinct report section -> formats headers, currency/date/percentage types, filters, conditional formatting, totals (`SUBTOTAL`), and frozen panes -> writes into Microsoft Excel Online (Graph sessions) and/or local `.xlsx` -> and reads cells back for verification.
 
 ---
 
@@ -43,14 +43,15 @@ Users upload PDFs (digital & scanned), Word documents (`.docx`, `.doc`), spreads
 - **Persistent Vector Storage**: Stores 384-dimensional dense embeddings (`sentence-transformers/all-MiniLM-L6-v2`) in persistent `ChromaDB` alongside sparse BM25 hybrid retrieval with Reciprocal Rank Fusion (RRF).
 - **Evidence-Grounded Queries**: `POST /api/documents/{document_id}/rag-query` cites source pages, similarity scores, and chunk excerpts without fabricating missing values.
 
-### 2. Multi-Format Document, OCR & Vision Processing
-- Implemented in [`backend/app/services/document_parser.py`](backend/app/services/document_parser.py), [`backend/app/services/ocr_service.py`](backend/app/services/ocr_service.py), [`backend/app/services/diagram_analyzer.py`](backend/app/services/diagram_analyzer.py), and [`backend/app/services/vision_service.py`](backend/app/services/vision_service.py).
-- **Supported Formats**: Digital multi-page PDFs, scanned PDFs, **AES-encrypted password-protected PDFs**, Word (`.docx`, legacy `.doc`/RTF), Spreadsheets (`.xlsx`, `.xls`, `.xlsm`, `.csv`), Plain Text/Delimited (`.txt`, `.md`, `.log`, `.tsv`), multi-frame `.tiff`/`.tif`, `.png`, `.jpg`/`.jpeg`, `.bmp`, and `.webp`.
-- **OCR Hardening**: RapidOCR ONNX runtime + OpenCV `bilateralFilter` noise suppression + automatic 90°/180°/270° orientation recovery.
+### 2. Universal Document Classification, Multi-Format Parsing, OCR & Vision
+- Implemented in [`backend/app/services/document_classifier.py`](backend/app/services/document_classifier.py), [`backend/app/services/academic_extractor.py`](backend/app/services/academic_extractor.py), [`backend/app/services/document_parser.py`](backend/app/services/document_parser.py), [`backend/app/services/ocr_service.py`](backend/app/services/ocr_service.py), [`backend/app/services/diagram_analyzer.py`](backend/app/services/diagram_analyzer.py), [`backend/app/services/railway_signal_analyzer.py`](backend/app/services/railway_signal_analyzer.py), and [`backend/app/services/vision_service.py`](backend/app/services/vision_service.py).
+- **Classification-First Architecture**: Documents are classified using title, headings, table headers, interactive AcroForm fields, and layout context *before* any specialized Vision/Railway Signal CV pipeline runs — guaranteeing academic/business/financial PDFs never enter signal vision detection.
+- **Supported Formats & PDF Archetypes**: Digital multi-page PDFs (including 2-column reading order, 2-row merged course/component headers, and cross-page table stitching), scanned & rotated (`90°`/`180°`/`270°`) PDFs, watermarked/hybrid scans, interactive fillable AcroForm PDFs, **AES-encrypted password-protected PDFs**, multi-report academic PDFs (auto-split into per-report worksheets with banner metadata), multi-schema financial packets, medical lab reports, legal contracts, invoices/receipts, Word (`.docx`, legacy `.doc`/RTF), Spreadsheets (`.xlsx`, `.xls`, `.xlsm`, `.csv`), Plain Text/Delimited (`.txt`, `.md`, `.log`, `.tsv`), multi-frame `.tiff`/`.tif`, `.png`, `.jpg`/`.jpeg`, `.bmp`, and `.webp`.
+- **OCR Hardening**: RapidOCR ONNX runtime + Tesseract fallback + OpenCV `bilateralFilter` noise suppression + automatic 90°/180°/270° orientation recovery.
 - **Resilience**: Incremental per-page processing keeps FastAPI non-blocking across 50–100+ page documents and records unreadable page numbers cleanly in `failed_pages`.
 
 ### 3. Microsoft Excel Online (Graph API v1.0) & Local Excel Automation
-- **Microsoft Excel Online** ([`backend/app/services/excel_online_service.py`](backend/app/services/excel_online_service.py)): Authentic Microsoft OAuth 2.0 + PKCE & Device Code flows, AES-256-HMAC encrypted token storage, automatic token refresh, OneDrive/SharePoint workbook selection & creation, dedicated worksheet creation per upload, Graph workbook sessions, `#1E3A8A` header styling, column auto-fit, freeze panes, and cell-by-cell read-back verification, plus independent disconnect.
+- **Microsoft Excel Online** ([`backend/app/services/excel_online_service.py`](backend/app/services/excel_online_service.py)): Authentic Microsoft OAuth 2.0 + PKCE & Device Code flows, AES-256-HMAC encrypted token storage, serialized per-session token refresh lock preventing rotating refresh-token races, transient-error resilience (preserving active connections during Graph/network blips), automatic stale `workbook-session-id` recovery, OneDrive/SharePoint workbook selection & creation, multi-sheet per-report creation, `#1E3A8A` header styling, column auto-fit, freeze panes, Excel Tables, and cell-by-cell read-back verification.
 - **Local Desktop & Downloadable XLSX** ([`backend/app/services/excel_automation.py`](backend/app/services/excel_automation.py)): Live Desktop Excel (`xlwings` COM) & atomic `openpyxl` writer with ListObject Excel tables, AutoFilter, frozen header rows, dynamic row heights, `SUBTOTAL(109)` total rows, status conditional formatting, and direct `.xlsx`/`.csv` downloads.
 
 ### 4. Remote Cloud <-> Local Windows Desktop Excel Agent & Bidirectional Sync
@@ -172,27 +173,15 @@ Because Vercel serves static frontends and serverless functions without Windows 
 
 All suites use isolated temporary databases and ChromaDB stores (`python -B -m py_compile`, `npm run build`, E2E suite, and stress/evaluation suite):
 
-1. **Static Compilation & Production Frontend Build**:
-   - `python -B -m py_compile` (30 files): **`PY_COMPILE_OK (30 files)`**
-   - `frontend` `npm run build` (Vite v5.4.21): **`✓ 1650 modules transformed` (`8.43s`)**
-2. **Production Full Test Suite** (`python tests/test_production_full_suite.py`):
-   - **`20/20 PASSED, 0 FAILED`**: Verifies 10 railway signal CV/OCR cases, encrypted OAuth tokens, Graph MockTransport E2E (`createSession` + header/row `PATCH` + read-back + `closeSession`), dual-sync failure isolation, worker crash recovery, `/health/live` & `/health/ready`, `.exe` rejection, cross-tenant `404` isolation, human verification, and 14-column Phase 6 XLSX export.
-3. **Extreme Stress & Quality Evaluation Suite** (`tests/stress_and_quality_suite.py`):
-   - **4/4 Suites Passed (`Ran 4 tests in 119.990s` — `OK`)**:
-     - Multi-page Digital PDF scale (**`1p=2.611s`**, **`10p=5.863s`**, **`50p=18.536s`**, **`100p=42.905s`**)
-     - Table Primary ID Recall: **`100.00%`** | Excel Cell Verification Fidelity: **`100.00%`**
-     - Clean OCR Token Accuracy: **`100.00%`** | Sample CER: **`0.0`** | 3-Frame TIFF: **`3 pages`**
-     - AES-256 Encrypted PDF handling (`422 PASSWORD_REQUIRED` -> `200 completed`), 90°-rotated & noisy image OCR, blank/corrupt PDF resilience
-     - 2-User Multi-Tenant Auth Isolation + 2 Concurrent Remote Windows Agent WebSockets + Remote Download Streaming
-     - Bidirectional Sync (`App -> Excel`, `Excel -> App` pull) + Three-Way Conflict Detection & `keep_app` Resolution
-4. **Live Cloud Production E2E Verification** (`https://excelflow-rag-ut.vercel.app/` <-> `https://excelflow-backend.onrender.com`):
-   - Verified `GET /health` (`200`), `GET /docs` (`200`), concurrent fresh-session init (`[200, 200, 200]`), invalid `.exe` rejection (`400`), CORS preflight (`200`), simultaneous 2-page PDF (tables + diagram) & PNG OCR upload (`completed`), hybrid RAG retrieval (`cos=0.387`), multi-sheet dataset `.xlsx` (`7,652 bytes`, `19` rows) + `.csv` (`1,309 bytes`) downloads, and `0 console errors` in Chrome.
+1. **Production Full Test Suite** (`python tests/test_production_full_suite.py`): **`20/20 PASSED, 0 FAILED`** (10 railway signal CV/OCR cases, encrypted OAuth tokens, Graph MockTransport E2E, dual-sync isolation, worker crash recovery, `/health/live` & `/health/ready`, `.exe` rejection, cross-tenant `404` isolation, human verification, and 14-column XLSX export).
+2. **Universal PDF Archetype Suite** (`python tests/test_all_pdf_types.py`): **`9/9 PASSED`** covering rotated/watermarked scanned invoice, interactive AcroForm PDF, multi-table financial statement auto-split into separate worksheets, borderless medical lab report, legal contract, 2-page bank statement, 2-column narrative briefing, HR payroll statement, and the 17-page `25-29 III CIA Assessment Report-Joel_removed.pdf` academic regression (`academic_attendance`, `9` sections, `524` structured rows, `0` railway signals).
+3. **Excel Online Stability Suite** (`python tests/test_excel_online_stability.py`): **`5/5 PASSED`** covering 6-way concurrent rotating refresh token storms, transient 503 resilience, public-client `AADSTS700025` retry, permanent `invalid_grant` revocation, and stale `workbook-session-id` `404 InvalidSession` recovery.
+4. **Live Client Acceptance Suite** (`tests/test_client_acceptance_e2e.py`): Full 14-test HTTP + live Graph + restart recovery suite.
 
 ---
 
 ## Troubleshooting & Known Limitations
 
-- **Microsoft Excel COM unavailable in headless/Linux cloud hosts**: Expected on Linux containers (e.g., Render/Docker). Pair and run `windows_excel_agent/excelflow_agent.py` on the user's Windows Desktop to bridge COM automation over WebSocket.
+- **Render Free Plan Ephemeral SQLite**: Unless an external PostgreSQL `DATABASE_URL` (e.g., Render PostgreSQL / Neon / Supabase) and constant `EXCELFLOW_SECRET_KEY` are configured on Render, Free-plan container sleeps (~15 min idle) or deploys reset local SQLite and require signing in again for Excel Online. Configure `DATABASE_URL=postgresql://...` + `EXCELFLOW_SECRET_KEY` for persistent cloud sessions.
+- **Microsoft Excel COM unavailable in headless/Linux cloud hosts**: Expected on Linux containers (e.g., Render/Docker). Use Microsoft Excel Online or run `windows_excel_agent/excelflow_agent.py` / Browser File System Access for local Excel updates.
 - **Excel file locked while editing manually**: Close open cell-edit mode in Excel (press `Enter` or `Esc`) if a write reports HTTP `423`, or let ExcelFlow queue/update cleanly via `xlwings` COM.
-- **First startup offline without cached MiniLM weights**: Set `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` only when `all-MiniLM-L6-v2` is already cached locally; online environments download it automatically on first boot.
-- **SQLite concurrency**: Default single-node deployments use SQLite (`WAL` mode + 30s timeout). High-concurrency multi-worker deployments should configure PostgreSQL (`asyncpg`).

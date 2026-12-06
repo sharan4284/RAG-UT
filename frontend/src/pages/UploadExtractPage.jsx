@@ -128,7 +128,8 @@ export default function UploadExtractPage() {
         if (onlineRes?.status === 'FAILED') {
           throw new Error(onlineRes.error || 'Microsoft Excel Online synchronization failed.');
         }
-        const sheetNote = onlineRes?.worksheet_name ? ` [${onlineRes.worksheet_name}]` : '';
+        const targetTab = onlineRes?.target_worksheet || onlineRes?.worksheet_name;
+        const sheetNote = targetTab ? ` [${targetTab}]` : '';
         setSuccessNote(
           `Synced Doc #${docId} -> Microsoft Excel Online "${dash.excel_online.selected_workbook_name}"${sheetNote} (${onlineRes?.rows_synced ?? 0} added, ${onlineRes?.rows_updated ?? 0} updated, ${onlineRes?.verification_details || 'Microsoft Graph read-back verified'}).`
         );
