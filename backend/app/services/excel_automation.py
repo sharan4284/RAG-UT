@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import openpyxl
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.filters import AutoFilter
@@ -1029,6 +1030,13 @@ class ExcelAutomationEngine:
         # Keep AutoFilter & Excel ListObject table bounds + autoFilter.ref + TableColumns synchronized
         cls._sync_worksheet_table_bounds(ws, sheet_name, existing_headers, final_data_end, is_xlsx=(path.suffix.lower() == ".xlsx"))
 
+        # Add automatic Subtotal row for multi-row numeric/currency sheets when no summary row exists yet
+        if summary_formula_row is None and len(new_rows) >= 2 and final_data_end >= 3:
+            cls._append_totals_row_openpyxl(ws, existing_headers, final_data_end, new_rows)
+
+        # Conditional formatting for review/verified statuses
+        cls._apply_status_conditional_formatting(ws, existing_headers, max(final_data_end, 2))
+
         ws.freeze_panes = "A2"
         cls._autofit_columns(ws)
         total_rows_after = ws.max_row
@@ -1498,6 +1506,63 @@ class ExcelAutomationEngine:
                 max_lines = max(max_lines, min(4, (len(s_val) // 42) + 1))
                 cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
         ws.row_dimensions[row_idx].height = max(21, min(64, max_lines * 16 + 5))
+
+    @classmethod
+    def _append_totals_row_openpyxl(cls, ws, headers: List[str], final_data_end: int, new_rows: List[Tuple[Dict[str, Any], List[Any]]]):
+        num_cols = []
+        sample_vals = new_rows[0][1] if new_rows else []
+        for c_idx, h in enumerate(headers, start=1):
+            hl = cls._norm_name(h)
+            if any(tok in hl for tok in ("id", "code", "number", "head", "aspect", "confidence", "zip", "phone")):
+                continue
+            if hl in cls.CURRENCY_COL_HINTS or any(k in hl for k in ("qty", "quantity", "amount", "total", "price", "cost", "debit", "credit", "tax", "value")):
+                if any(isinstance(r[1][c_idx - 1], (int, float)) for r in new_rows if c_idx - 1 < len(r[1])):
+                    num_cols.append((c_idx, hl))
+        if not num_cols:
+            return
+        tot_r = final_data_end + 1
+        tot_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+        tot_font = Font(bold=True, color="0F172A", size=10)
+        for c_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=tot_r, column=c_idx)
+            c.fill = tot_fill
+            c.font = tot_font
+            c.border = cls.THIN_BORDER
+            if c_idx == 1:
+                c.value = "Total"
+                c.alignment = Alignment(horizontal="left", vertical="center")
+        for c_idx, hl in num_cols:
+            col_let = get_column_letter(c_idx)
+            c = ws.cell(row=tot_r, column=c_idx, value=f"=IFERROR(SUBTOTAL(109,{col_let}2:{col_let}{final_data_end}),0)")
+            if hl in cls.CURRENCY_COL_HINTS:
+                c.number_format = "#,##0.00"
+            c.alignment = Alignment(horizontal="right", vertical="center")
+        ws.row_dimensions[tot_r].height = 22
+
+    @classmethod
+    def _apply_status_conditional_formatting(cls, ws, headers: List[str], end_row: int):
+        warn_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+        ok_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+        for c_idx, h in enumerate(headers, start=1):
+            hl = cls._norm_name(h)
+            if "status" in hl or "verification" in hl or "approval" in hl:
+                col_let = get_column_letter(c_idx)
+                rng = f"{col_let}2:{col_let}{end_row}"
+                try:
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="equal", formula=['"REVIEW_REQUIRED"'], fill=warn_fill)
+                    )
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="equal", formula=['"NEEDS_REVIEW"'], fill=warn_fill)
+                    )
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="equal", formula=['"VERIFIED"'], fill=ok_fill)
+                    )
+                    ws.conditional_formatting.add(
+                        rng, CellIsRule(operator="equal", formula=['"APPROVED"'], fill=ok_fill)
+                    )
+                except Exception:
+                    pass
 
     @staticmethod
     def _shift_summary_formulas(ws, row_idx: int, new_end: int):

@@ -173,6 +173,7 @@ class UnifiedSyncManager:
                 dup_mode=dup_mode,
                 force=force,
                 target_worksheet=target_worksheet,
+                user_cfg=cfg,
             )
 
         return {
@@ -367,6 +368,7 @@ class UnifiedSyncManager:
         dup_mode: str,
         force: bool,
         target_worksheet: Optional[str],
+        user_cfg: Optional[UserSettings] = None,
     ) -> Dict[str, Any]:
         existing = (
             await db.execute(

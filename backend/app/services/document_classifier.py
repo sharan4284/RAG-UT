@@ -45,6 +45,11 @@ class DocumentClassifier:
         "quantity on hand", "supplier", "stock count", "bin location", "unit cost"
     ]
 
+    EXPENSE_KEYWORDS = [
+        "expense", "reimbursement", "claim", "receipt", "travel expense",
+        "employee", "payment method", "approval status", "per diem", "corporate card"
+    ]
+
     GOVERNMENT_ACADEMIC_KEYWORDS = [
         "ministry", "department of", "government", "university", "college",
         "syllabus", "curriculum", "semester", "transcript", "ordinance", "circular", "gazette"
@@ -58,12 +63,14 @@ class DocumentClassifier:
         eng_score = sum(1 for kw in self.ENGINEERING_KEYWORDS if kw in combined)
         invoice_score = sum(1 for kw in self.INVOICE_KEYWORDS if kw in combined)
         inventory_score = sum(1 for kw in self.INVENTORY_KEYWORDS if kw in combined)
+        expense_score = sum(1 for kw in self.EXPENSE_KEYWORDS if kw in combined)
         gov_acad_score = sum(1 for kw in self.GOVERNMENT_ACADEMIC_KEYWORDS if kw in combined)
 
         scores = {
             "banking_statement": banking_score * 1.5,
             "railway_signalling": railway_score * 1.8,
             "financial_invoice": invoice_score * 1.4,
+            "expense_report": expense_score * 1.45,
             "inventory_stock": inventory_score * 1.45,
             "engineering_spec": eng_score * 1.2,
             "government_academic": gov_acad_score * 1.3,
@@ -109,6 +116,11 @@ class DocumentClassifier:
             return [
                 "SKU / Item Code", "Product Name", "Quantity", "Unit Price",
                 "Total Value", "Supplier", "Validation Status"
+            ]
+        if domain == "expense_report":
+            return [
+                "Date", "Employee", "Category", "Description",
+                "Amount", "Tax", "Payment Method", "Approval Status"
             ]
         if domain == "engineering_spec":
             return [
@@ -335,6 +347,39 @@ class SpecializedDomainExtractor:
 
         return records
 
+    def extract_expense_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            h_lower = [h.lower() for h in headers]
+            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
+                continue
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if emp_name and not any("employee" in k.lower() for k in row_map):
+                    row_map["Employee"] = emp_name
+                records.append({
+                    "category": "Expense Report",
+                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": "Currency",
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "structured_row": row_map,
+                })
+        return records
+
     def extract_railway_records(
         self,
         text_pages_or_str: Any,
@@ -414,6 +459,39 @@ class SpecializedDomainExtractor:
                             },
                         })
 
+        return records
+
+    def extract_expense_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            h_lower = [h.lower() for h in headers]
+            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
+                continue
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if emp_name and not any("employee" in k.lower() for k in row_map):
+                    row_map["Employee"] = emp_name
+                records.append({
+                    "category": "Expense Report",
+                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": "Currency",
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "structured_row": row_map,
+                })
         return records
 
     @staticmethod
@@ -528,6 +606,39 @@ class SpecializedDomainExtractor:
                     })
         return records
 
+    def extract_expense_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            h_lower = [h.lower() for h in headers]
+            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
+                continue
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if emp_name and not any("employee" in k.lower() for k in row_map):
+                    row_map["Employee"] = emp_name
+                records.append({
+                    "category": "Expense Report",
+                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": "Currency",
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "structured_row": row_map,
+                })
+        return records
+
     def extract_inventory_records(
         self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
@@ -564,6 +675,39 @@ class SpecializedDomainExtractor:
                     "source_type": "table",
                     "validation_status": v_status,
                     "validation_note": v_note,
+                    "structured_row": row_map,
+                })
+        return records
+
+    def extract_expense_records(
+        self, text_pages: List[Dict[str, Any]], tables: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts structured expense report items (Date, Employee, Category, Description, Amount, Tax, Payment Method, Approval Status)."""
+        records: List[Dict[str, Any]] = []
+        full_text = "\n".join(str(tp.get("text") or "") for tp in (text_pages or []))
+        emp_m = re.search(r"(?:Employee(?:\s*Name)?|Claimant|Submitted\s*By)\s*[:\-]\s*([A-Za-z .'\-]{3,50})", full_text, re.IGNORECASE)
+        emp_name = emp_m.group(1).strip().split("\n")[0] if emp_m else ""
+
+        for tbl in tables:
+            headers = [str(h).strip() for h in tbl.get("headers", [])]
+            h_lower = [h.lower() for h in headers]
+            if not any(k in " ".join(h_lower) for k in ("expense", "category", "amount", "tax", "payment", "employee", "date")):
+                continue
+            for idx, row in enumerate(tbl.get("rows", []), 1):
+                if not row or not any(row):
+                    continue
+                row_map = {headers[i]: str(row[i]).strip() for i in range(min(len(headers), len(row)))}
+                if emp_name and not any("employee" in k.lower() for k in row_map):
+                    row_map["Employee"] = emp_name
+                records.append({
+                    "category": "Expense Report",
+                    "field_name": f"Expense {idx}: {str(row[0])[:35]}",
+                    "value": " | ".join(f"{k}: {v}" for k, v in row_map.items() if v),
+                    "unit": "Currency",
+                    "confidence": 0.94,
+                    "page_number": tbl.get("page", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
                     "structured_row": row_map,
                 })
         return records

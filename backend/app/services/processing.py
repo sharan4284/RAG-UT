@@ -665,10 +665,12 @@ class DocumentProcessor:
                 specialized_recs = self.specialized_extractor.extract_invoice_records(text_pages, persisted_tables)
             elif domain == "inventory_stock":
                 specialized_recs = self.specialized_extractor.extract_inventory_records(text_pages, persisted_tables)
+            elif domain == "expense_report":
+                specialized_recs = self.specialized_extractor.extract_expense_records(text_pages, persisted_tables)
 
             has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
             skip_gen_tables = has_specialized_rows or bool(vision_signals)
-            skip_gen_text = bool(vision_signals) or (domain in ("banking_statement", "financial_invoice", "inventory_stock") and has_specialized_rows)
+            skip_gen_text = bool(vision_signals) or (domain in ("banking_statement", "financial_invoice", "inventory_stock", "expense_report") and has_specialized_rows)
             eff_diagrams = [] if vision_signals else diagram_analyses
 
             general_records = await self.extractor.extract_structured_data(
