@@ -83,8 +83,10 @@ else:
     _engine_kwargs["pool_size"] = max(2, settings.db_pool_size)
     _engine_kwargs["max_overflow"] = max(2, settings.db_max_overflow)
     _engine_kwargs["pool_timeout"] = max(5, settings.db_pool_timeout)
+    _pg_connect_args: Dict[str, Any] = {"timeout": 15, "command_timeout": 30}
     if _postgres_requires_ssl(settings.database_url):
-        _engine_kwargs["connect_args"] = {"ssl": "require"}
+        _pg_connect_args["ssl"] = "require"
+    _engine_kwargs["connect_args"] = _pg_connect_args
 
 # ── Engine ───────────────────────────────────────────────────────────────
 engine = create_async_engine(DATABASE_URL, **_engine_kwargs)

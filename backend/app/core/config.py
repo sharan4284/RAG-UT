@@ -49,11 +49,11 @@ class Settings(BaseSettings):
     rate_limit_auth_per_min: int = 40
     rate_limit_upload_per_min: int = 60
 
-    # PostgreSQL Connection Pooling
-    db_pool_size: int = int(os.environ.get("DB_POOL_SIZE", "8"))
-    db_max_overflow: int = int(os.environ.get("DB_MAX_OVERFLOW", "12"))
+    # PostgreSQL Connection Pooling (tuned to fit Free PostgreSQL max_connections cleanly)
+    db_pool_size: int = int(os.environ.get("DB_POOL_SIZE", "5"))
+    db_max_overflow: int = int(os.environ.get("DB_MAX_OVERFLOW", "10"))
     db_pool_timeout: int = int(os.environ.get("DB_POOL_TIMEOUT", "30"))
-    db_pool_recycle: int = int(os.environ.get("DB_POOL_RECYCLE", "1800"))
+    db_pool_recycle: int = int(os.environ.get("DB_POOL_RECYCLE", "900"))
 
     # Persistent Background Queue / Worker & Optional Redis Broker
     redis_url: str = os.environ.get("REDIS_URL", "")

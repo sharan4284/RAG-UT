@@ -281,7 +281,7 @@ export default function VisualQueueDisplay({
   useEffect(() => {
     const timer = setInterval(() => {
       fetchQueue(true);
-    }, hasActiveTasks ? 2500 : 18000);
+    }, hasActiveTasks ? 5500 : 25000);
     return () => clearInterval(timer);
   }, [fetchQueue, hasActiveTasks]);
 

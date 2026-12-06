@@ -234,7 +234,7 @@ async def detailed_system_health(request: Request, response: Response, db: Async
         db_status = "ERROR"
 
     excel_env = await _resolve_excel_env(sid)
-    rag_health = await asyncio.to_thread(RagDocumentEngine.get_health)
+    rag_health = await asyncio.to_thread(RagDocumentEngine.get_health, True)
     active_wb = (
         await db.execute(
             select(ExcelWorkbookConnection).where(
@@ -245,7 +245,7 @@ async def detailed_system_health(request: Request, response: Response, db: Async
     ).scalar_one_or_none()
     agent_online = agent_relay.has_online_agent(sid)
     wb_ok = bool(active_wb and (agent_online or Path(active_wb.file_path).exists()))
-    worker_info = await worker_manager.telemetry()
+    worker_info = await worker_manager.telemetry(fast=True)
     db_engine_label = (
         "SQLite Async" if settings.database_url.startswith("sqlite") else "PostgreSQL Async"
     )

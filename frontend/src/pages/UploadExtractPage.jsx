@@ -188,7 +188,7 @@ export default function UploadExtractPage() {
 
   useEffect(() => {
     loadWorkspace();
-    const timer = setInterval(loadWorkspace, 15000);
+    const timer = setInterval(loadWorkspace, 22000);
     return () => clearInterval(timer);
   }, []);
 

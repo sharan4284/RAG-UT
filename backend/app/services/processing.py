@@ -1496,8 +1496,15 @@ class DocumentProcessor:
         return out
 
     async def _check_cancelled(self, db_session: AsyncSession, job: ProcessingJob):
-        await db_session.refresh(job)
-        if job.cancel_requested:
+        cancel_flag = (
+            await db_session.execute(
+                select(ProcessingJob.cancel_requested).where(ProcessingJob.id == job.id)
+            )
+        ).scalar_one_or_none()
+        # End the read transaction cleanly without expiring ORM attributes (expire_on_commit=False)
+        if not (db_session.dirty or db_session.new or db_session.deleted):
+            await db_session.commit()
+        if cancel_flag:
             raise JobCancelledException()
 
     async def _step(

@@ -184,6 +184,11 @@ class MultiFormatDocumentParser:
             except Exception as e:
                 logger.debug(f"pdfplumber page {page_no} note: {e}")
             finally:
+                try:
+                    if active_plumber is not None and page_index < len(active_plumber.pages):
+                        active_plumber.pages[page_index].flush_cache()
+                except Exception:
+                    pass
                 if own_plumber is not None:
                     try:
                         own_plumber.close()

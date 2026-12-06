@@ -8,6 +8,18 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+# Constrain native BLAS/OpenMP/ONNX thread pools before heavy runtime imports so
+# constrained CPU containers (e.g. 0.15 vCPU) do not thrash under thread contention.
+for _thr_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "ORT_INTRA_OP_NUM_THREADS",
+    "ORT_INTER_OP_NUM_THREADS",
+):
+    os.environ.setdefault(_thr_var, "1")
+
 from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
