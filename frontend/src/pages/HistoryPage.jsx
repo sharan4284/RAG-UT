@@ -2,11 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import {
   RefreshCw, Search, ChevronDown, ChevronRight, ExternalLink,
-  CheckCircle2, AlertCircle, Clock, Eye, Download
+  CheckCircle2, AlertCircle, Clock, Eye, Download, Trash2
 } from 'lucide-react';
 import {
   getProcessingHistory, openWorkbookInDesktop, downloadActiveExcel,
-  downloadDocumentExcel, formatApiError
+  downloadDocumentExcel, clearWorkspace, formatApiError
 } from '../services/api';
 
 function statusBadgeClass(val) {
@@ -22,6 +22,9 @@ export default function HistoryPage() {
   const [search, setSearch] = useState('');
   const [syncFilter, setSyncFilter] = useState('all');
   const [expanded, setExpanded] = useState({});
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
 
   const loadHistory = async () => {
@@ -66,6 +69,23 @@ export default function HistoryPage() {
   const reviewCount = items.filter((i) => i.sync_status === 'awaiting_review' || i.sync_status === 'awaiting_approval').length;
   const failedCount = items.filter((i) => i.extraction_status === 'failed' || i.sync_status === 'failed').length;
 
+  const handleClearAll = async () => {
+    try {
+      setClearing(true);
+      setError(null);
+      setNotice(null);
+      const res = await clearWorkspace({ include_workbooks: true });
+      setConfirmClear(false);
+      setExpanded({});
+      setNotice(`Cleared ${res.documents ?? 0} document(s), ${res.records ?? 0} record(s), and ${res.workbooks ?? 0} workbook(s).`);
+      await loadHistory();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
     <div>
       <div className="page-header">
@@ -73,11 +93,30 @@ export default function HistoryPage() {
           <h2 className="page-title">Processing & Excel Sync History</h2>
           <p className="page-desc">Complete audit trail of uploaded documents, extracted records, and Microsoft Excel updates.</p>
         </div>
-        <button className="btn btn-secondary" onClick={loadHistory} disabled={loading}>
-          <RefreshCw size={15} /> Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          {items.length > 0 && (
+            confirmClear ? (
+              <>
+                <button className="btn btn-danger btn-sm" onClick={handleClearAll} disabled={clearing}>
+                  <Trash2 size={14} /> {clearing ? 'Clearing...' : 'Confirm Clear All'}
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setConfirmClear(false)} disabled={clearing}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button className="btn btn-secondary btn-sm" onClick={() => setConfirmClear(true)} disabled={loading}>
+                <Trash2 size={14} /> Clear All
+              </button>
+            )
+          )}
+          <button className="btn btn-secondary" onClick={loadHistory} disabled={loading}>
+            <RefreshCw size={15} /> Refresh
+          </button>
+        </div>
       </div>
 
+      {notice && <div className="alerts alert-success">{notice}</div>}
       {error && <div className="alerts alert-danger">{error}</div>}
 
       {/* Summary & Filters */}

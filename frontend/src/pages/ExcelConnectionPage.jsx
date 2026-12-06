@@ -325,7 +325,7 @@ export default function ExcelConnectionPage() {
         baseDir = fs?.quick_places?.[0]?.path || fs?.current_dir;
       }
       const sep = baseDir && baseDir.includes('\\') ? '\\' : '/';
-      const destPath = baseDir ? `${baseDir}${sep}ExcelFlow_Workbook.xlsx` : 'backend/outputs/ExcelFlow_Workbook.xlsx';
+      const destPath = baseDir ? `${baseDir}${sep}ExcelFlow_Workbook.xlsx` : 'ExcelFlow_Workbook.xlsx';
       const res = await createExcelWorkbook({
         file_path: destPath,
         worksheet_name: 'Extracted_Data',

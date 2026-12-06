@@ -274,6 +274,7 @@ export const uploadFiles = async (files, onUploadProgress, options = {}) => {
 export const listDocuments = async () => (await api.get('/documents')).data;
 export const getDocumentDetails = async (docId) => (await api.get(`/documents/${docId}`)).data;
 export const deleteDocument = async (docId) => (await api.delete(`/documents/${docId}`)).data;
+export const clearWorkspace = async (options = {}) => (await api.post('/workspace/clear', options)).data;
 
 export const processDocument = async (docId, options = {}) => {
   const params = {};

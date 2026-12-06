@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Save, FolderOpen, RefreshCw } from 'lucide-react';
+import { Save, FolderOpen, RefreshCw, Trash2 } from 'lucide-react';
 import {
-  getUserSettings, updateUserSettings, browseExcelDialog,
+  getUserSettings, updateUserSettings, browseExcelDialog, clearWorkspace,
   getEffectiveApiOrigin, setRuntimeApiUrl, formatApiError
 } from '../services/api';
 
@@ -20,6 +20,9 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [includeDatasetsReset, setIncludeDatasetsReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [apiOriginInput, setApiOriginInput] = useState(() => getEffectiveApiOrigin());
 
   const loadSettings = async () => {
@@ -291,6 +294,69 @@ export default function SettingsPage() {
           >
             Reset to Default
           </button>
+        </div>
+      </div>
+      <div className="card" style={{ maxWidth: 820, marginTop: 18 }}>
+        <h3 className="card-title" style={{ marginBottom: 6 }}>Clear Workspace Data</h3>
+        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
+          Remove uploaded documents, extracted tables, RAG index chunks, processing jobs, sync history, and generated local workbooks for your current workspace session.
+        </p>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.84rem', cursor: 'pointer', marginBottom: 12 }}>
+          <input
+            type="checkbox"
+            checked={includeDatasetsReset}
+            onChange={(e) => setIncludeDatasetsReset(e.target.checked)}
+          />
+          Also clear uploaded reference datasets &amp; custom learned Excel skills
+        </label>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          {confirmReset ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={resetting}
+                onClick={async () => {
+                  try {
+                    setResetting(true);
+                    setBanner(null);
+                    const res = await clearWorkspace({
+                      include_workbooks: true,
+                      include_datasets_skills: includeDatasetsReset,
+                    });
+                    setConfirmReset(false);
+                    await loadSettings();
+                    setBanner({
+                      type: 'success',
+                      text: `Workspace cleared (${res.documents ?? 0} document(s), ${res.records ?? 0} record(s), ${res.workbooks ?? 0} workbook(s) removed).`,
+                    });
+                  } catch (err) {
+                    setBanner({ type: 'danger', text: formatApiError(err) });
+                  } finally {
+                    setResetting(false);
+                  }
+                }}
+              >
+                <Trash2 size={14} /> {resetting ? 'Clearing...' : 'Confirm Clear All Workspace Data'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={resetting}
+                onClick={() => setConfirmReset(false)}
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              onClick={() => setConfirmReset(true)}
+            >
+              <Trash2 size={14} /> Clear All Workspace Data
+            </button>
+          )}
         </div>
       </div>
     </div>

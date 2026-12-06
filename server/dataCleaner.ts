@@ -402,10 +402,19 @@ function extractCleanKeyValueMap(
       if (isNoiseOrBannerLine(rawLine)) continue;
       const segs = rawLine.includes(' | ') ? rawLine.split(' | ') : [rawLine];
       for (const seg of segs) {
-        const m = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
-        if (!m) continue;
-        if (m[2].length > 140) continue;
-        ingest(m[1], m[2], pg.page, pg.confidence ?? 0.9);
+        const trimmedSeg = seg.trim();
+        const m = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,42}?)\s*[:=]+\s*(.+)$/.exec(trimmedSeg);
+        if (m) {
+          if (m[2].length <= 140) ingest(m[1], m[2], pg.page, pg.confidence ?? 0.9);
+          continue;
+        }
+        const hashDocMatch =
+          /^((?:invoice|inv|purchase\s+order|p\.?o\.?|quote|quotation|receipt|reference|ref)\s*(?:no\.?|number|#))\s+([A-Z0-9][A-Z0-9/_-]{2,})$/i.exec(
+            trimmedSeg
+          );
+        if (hashDocMatch) {
+          ingest(hashDocMatch[1], hashDocMatch[2], pg.page, pg.confidence ?? 0.88);
+        }
       }
     }
   }
@@ -654,8 +663,9 @@ export function buildEnterpriseRecords(params: {
       const priceIdx = findCol(tbl.headers, [/\bunit\s*(price|rate|cost)\b/i, /\brate\b/i, /\bprice\b/i]);
       const taxRateIdx = findCol(tbl.headers, [/\b(tax|gst|vat)\s*rate\b/i, /\btax\s*%/i]);
       const taxAmtIdx = findCol(tbl.headers, [/^tax(\s*amount)?$/i, /\b(gst|vat|cgst|sgst|igst)\s*amount\b/i]);
-      const subIdx = findCol(tbl.headers, [/\bsubtotal\b/i, /\btaxable\b/i, /\bamount\b/i, /\bline\s*total\b/i]);
+      let subIdx = findCol(tbl.headers, [/\bsubtotal\b/i, /\btaxable(?:\s*amount)?\b/i, /\bline\s*total\b/i, /^(?:item\s*)?amount$/i]);
       const totIdx = findCol(tbl.headers, [/\btotal\s*amount\b/i, /\btotal\b/i, /\bnet\s*amount\b/i]);
+      if (subIdx === taxAmtIdx || subIdx === totIdx) subIdx = -1;
 
       for (const row of tbl.rows) {
         if (isInvoiceSummaryRow(row)) continue;
@@ -669,14 +679,24 @@ export function buildEnterpriseRecords(params: {
         const priceRaw = priceIdx >= 0 ? row[priceIdx] : '';
         const taxRateVal = (taxRateIdx >= 0 ? row[taxRateIdx] : docTaxRate) || '';
         const taxAmtRaw = taxAmtIdx >= 0 ? row[taxAmtIdx] : '';
-        const subRaw = subIdx >= 0 ? row[subIdx] : '';
+        let subRaw = subIdx >= 0 ? row[subIdx] : '';
         const totRaw = totIdx >= 0 ? row[totIdx] : subRaw;
 
         const qP = parseNum(qtyRaw);
         const pP = parseNum(priceRaw);
         const tP = parseNum(taxAmtRaw);
-        const sP = parseNum(subRaw);
+        let sP = parseNum(subRaw);
         const totP = parseNum(totRaw);
+        if (subIdx < 0 && qP.num !== null && pP.num !== null && totP.num !== null) {
+          const lineProd = Number((qP.num * pP.num).toFixed(2));
+          if (
+            (tP.num !== null && Math.abs(lineProd + tP.num - totP.num) <= 0.1) ||
+            (tP.num === null && Math.abs(lineProd - totP.num) <= 0.1)
+          ) {
+            subRaw = formatMoneyPreserveCurrency(lineProd, pP.currency || totP.currency || '');
+            sP = parseNum(subRaw);
+          }
+        }
         for (const cur of [pP.currency, tP.currency, sP.currency, totP.currency]) {
           if (cur) currencySet.add(cur);
         }

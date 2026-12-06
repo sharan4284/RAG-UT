@@ -1096,9 +1096,20 @@ export function createAppServer(customDataDir?: string) {
       res.status(404).json({ detail: 'Document not found.' });
       return;
     }
+    for (const job of store.state.jobs) {
+      if (job.document_id === docId && job.session_id === sessionId && (job.status === 'queued' || job.status === 'processing')) {
+        job.status = 'cancelled';
+        job.completed_at = new Date().toISOString();
+      }
+    }
     const [removed] = store.state.documents.splice(idx, 1);
     if (removed.stored_path && fs.existsSync(removed.stored_path)) {
-      fs.unlinkSync(removed.stored_path);
+      try {
+        const safeUpload = store.assertSafeFilePath(removed.stored_path);
+        fs.unlinkSync(safeUpload);
+      } catch {
+        // ignore external/missing path
+      }
     }
     const docOutDir = path.join(store.outputsDir, `doc_${docId}`);
     if (fs.existsSync(docOutDir)) {
@@ -1106,17 +1117,126 @@ export function createAppServer(customDataDir?: string) {
     }
     delete store.state.documentPages[String(docId)];
     store.state.tables = store.state.tables.filter((t) => t.document_id !== docId);
-    store.state.records = store.state.records.filter((r) => r.document_id !== docId);
-    store.state.signals = store.state.signals.filter((s) => s.document_id !== docId);
+    store.state.records = store.state.records.filter((r) => !(r.document_id === docId && r.session_id === sessionId));
+    store.state.signals = store.state.signals.filter((s) => !(s.document_id === docId && s.session_id === sessionId));
     store.state.diagrams = store.state.diagrams.filter((d) => d.document_id !== docId);
-    store.state.ragChunks = store.state.ragChunks.filter((c) => c.document_id !== docId);
-    store.state.ragLogs = store.state.ragLogs.filter((l) => l.document_id !== docId);
-    store.state.jobs = store.state.jobs.filter((j) => j.document_id !== docId);
-    store.state.syncStatuses = store.state.syncStatuses.filter((s) => s.document_id !== docId);
-    store.state.conflicts = store.state.conflicts.filter((c) => c.document_id !== docId);
+    store.state.ragChunks = store.state.ragChunks.filter((c) => !(c.document_id === docId && c.session_id === sessionId));
+    store.state.ragLogs = store.state.ragLogs.filter((l) => !(l.document_id === docId && l.session_id === sessionId));
+    store.state.jobs = store.state.jobs.filter((j) => !(j.document_id === docId && j.session_id === sessionId));
+    store.state.syncStatuses = store.state.syncStatuses.filter((s) => !(s.document_id === docId && s.session_id === sessionId));
+    store.state.conflicts = store.state.conflicts.filter((c) => !(c.document_id === docId && c.session_id === sessionId));
+    store.state.pendingUpdates = store.state.pendingUpdates.filter((p) => !(p.document_id === docId && p.session_id === sessionId));
+    store.state.audits = store.state.audits.filter((a) => !(a.document_id === docId && a.session_id === sessionId));
     invalidateBm25Cache(sessionId);
     store.saveNow();
     res.json({ deleted: true, id: docId });
+  });
+
+  app.post('/api/workspace/clear', (req, res) => {
+    const { sessionId } = resolveSessionContext(store, req, res);
+    const includeWorkbooks = req.body?.include_workbooks !== false;
+    const includeDatasetsSkills = req.body?.include_datasets_skills === true;
+
+    const sessionDocs = store.state.documents.filter((d) => d.session_id === sessionId);
+    const sessionDocIds = new Set(sessionDocs.map((d) => d.id));
+
+    for (const job of store.state.jobs) {
+      if (job.session_id === sessionId && (job.status === 'queued' || job.status === 'processing')) {
+        job.status = 'cancelled';
+        job.completed_at = new Date().toISOString();
+      }
+    }
+
+    for (const doc of sessionDocs) {
+      if (doc.stored_path && fs.existsSync(doc.stored_path)) {
+        try {
+          const safeUpload = store.assertSafeFilePath(doc.stored_path);
+          fs.unlinkSync(safeUpload);
+        } catch {
+          // ignore path outside data dir
+        }
+      }
+      const docOutDir = path.join(store.outputsDir, `doc_${doc.id}`);
+      if (fs.existsSync(docOutDir)) {
+        fs.rmSync(docOutDir, { recursive: true, force: true });
+      }
+      delete store.state.documentPages[String(doc.id)];
+    }
+
+    const removedCounts = {
+      documents: sessionDocs.length,
+      records: store.state.records.filter((r) => r.session_id === sessionId).length,
+      jobs: store.state.jobs.filter((j) => j.session_id === sessionId).length,
+      workbooks: 0,
+      datasets: 0,
+      skills: 0,
+    };
+
+    store.state.documents = store.state.documents.filter((d) => d.session_id !== sessionId);
+    store.state.tables = store.state.tables.filter((t) => !sessionDocIds.has(t.document_id));
+    store.state.diagrams = store.state.diagrams.filter((d) => !sessionDocIds.has(d.document_id));
+    store.state.records = store.state.records.filter((r) => r.session_id !== sessionId);
+    store.state.signals = store.state.signals.filter((s) => s.session_id !== sessionId);
+    store.state.ragChunks = store.state.ragChunks.filter((c) => c.session_id !== sessionId);
+    store.state.ragLogs = store.state.ragLogs.filter((l) => l.session_id !== sessionId);
+    store.state.jobs = store.state.jobs.filter((j) => j.session_id !== sessionId);
+    store.state.audits = store.state.audits.filter((a) => a.session_id !== sessionId);
+    store.state.pendingUpdates = store.state.pendingUpdates.filter((p) => p.session_id !== sessionId);
+    store.state.conflicts = store.state.conflicts.filter((c) => c.session_id !== sessionId);
+    store.state.syncStatuses = store.state.syncStatuses.filter((s) => s.session_id !== sessionId);
+    store.state.realtimeSignals = store.state.realtimeSignals.filter((rs) => rs.session_id !== sessionId);
+
+    const cfg = store.getOrCreateSettings(sessionId);
+    if (includeWorkbooks) {
+      const sessionWbs = store.state.workbooks.filter((w) => w.session_id === sessionId);
+      removedCounts.workbooks = sessionWbs.length;
+      for (const wb of sessionWbs) {
+        if (wb.file_path && fs.existsSync(wb.file_path)) {
+          try {
+            const safeWb = store.assertSafeFilePath(wb.file_path);
+            if (path.resolve(safeWb).startsWith(path.resolve(store.workbooksDir))) {
+              fs.unlinkSync(safeWb);
+            }
+          } catch {
+            // ignore external workbook paths
+          }
+        }
+      }
+      store.state.workbooks = store.state.workbooks.filter((w) => w.session_id !== sessionId);
+      cfg.default_workbook_path = '';
+      cfg.default_workbook_name = '';
+    }
+
+    if (includeDatasetsSkills) {
+      const sessionDatasets = store.state.datasets.filter((d) => d.session_id === sessionId);
+      const sessionDatasetIds = new Set(sessionDatasets.map((d) => d.id));
+      removedCounts.datasets = sessionDatasets.length;
+      removedCounts.skills = store.state.excelSkills.filter((s) => s.session_id === sessionId).length;
+      for (const ds of sessionDatasets) {
+        if (ds.stored_path && fs.existsSync(ds.stored_path)) {
+          try {
+            const safeDs = store.assertSafeFilePath(ds.stored_path);
+            fs.unlinkSync(safeDs);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      store.state.datasets = store.state.datasets.filter((d) => d.session_id !== sessionId);
+      store.state.datasetItems = store.state.datasetItems.filter((it) => !sessionDatasetIds.has(it.dataset_id) && it.session_id !== sessionId);
+      store.state.referenceChunks = store.state.referenceChunks.filter((rc) => rc.session_id !== sessionId);
+      store.state.excelSkills = store.state.excelSkills.filter((sk) => sk.session_id !== sessionId);
+    }
+
+    invalidateBm25Cache(sessionId);
+    store.saveNow();
+    broadcastEvent({
+      type: 'workspace_cleared',
+      session_id: sessionId,
+      timestamp: new Date().toISOString(),
+      cleared: removedCounts,
+    });
+    res.json({ cleared: true, ...removedCounts });
   });
 
   app.get('/api/documents/:docId/processing-status', (req, res) => {
@@ -1922,13 +2042,16 @@ export function createAppServer(customDataDir?: string) {
   app.post('/api/excel/suggest-mapping', async (req, res) => {
     const { sessionId } = resolveSessionContext(store, req, res);
     const docId = Number(req.body?.document_id);
+    const doc = store.state.documents.find((d) => d.id === docId && d.session_id === sessionId);
     const recs = store.state.records.filter((r) => r.document_id === docId && r.session_id === sessionId);
     const { headers: sourceFields, rows } = recordsToWideRows(recs);
     const activeWb = getActiveWorkbook(sessionId);
 
     let targetHeaders = [...sourceFields];
     let workbookName = activeWb?.workbook_name || 'ExcelFlow_Auto_Output.xlsx';
-    let worksheetName = String(req.body?.worksheet_name || activeWb?.default_worksheet || 'Extracted_Data');
+    let worksheetName = String(
+      req.body?.worksheet_name || doc?.destination_worksheet || activeWb?.default_worksheet || 'Extracted_Data'
+    );
 
     if (activeWb && fs.existsSync(activeWb.file_path)) {
       const insp = await inspectWorkbook(activeWb.file_path, worksheetName);
@@ -2268,6 +2391,7 @@ export function createAppServer(customDataDir?: string) {
           domain: doc.domain,
           filename: doc.filename,
           preferredName: null,
+          titleBanner: buildDocTitleBanner(doc),
         });
         workingBuffer = buffer;
         totalStats.rows_added += stats.rows_added;
@@ -2287,6 +2411,7 @@ export function createAppServer(customDataDir?: string) {
       }
       store.saveNow();
     } else {
+      const firstDoc = store.state.documents.find((d) => docIds.includes(d.id) && d.session_id === sessionId);
       const recs = store.state.records.filter((r) => r.session_id === sessionId && docIds.includes(r.document_id));
       const { headers, rows } = recordsToWideRows(recs);
       const { buffer, stats } = await updateWorkbookBuffer({
@@ -2296,6 +2421,7 @@ export function createAppServer(customDataDir?: string) {
         rows,
         duplicateHandling: (req.body?.duplicate_handling as any) || cfg.duplicate_handling || 'update_existing',
         separateWorksheetPerDoc: false,
+        titleBanner: firstDoc ? buildDocTitleBanner(firstDoc) : null,
       });
       workingBuffer = buffer;
       totalStats.rows_added = stats.rows_added;

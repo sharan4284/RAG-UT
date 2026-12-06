@@ -432,8 +432,9 @@ function applyProfessionalSheetStyling(
         amtCols.push(i + 1);
       }
     });
-    const lastRowText = `${cellToString(ws.getRow(ws.rowCount).getCell(1))} ${cellToString(ws.getRow(ws.rowCount).getCell(2))}`;
-    const alreadyHasTotalFooter = /\b(total|grand total|subtotal)\b/i.test(lastRowText);
+    const alreadyHasTotalFooter = Array.from({ length: headers.length }, (_, idx) =>
+      cellToString(ws.getRow(ws.rowCount).getCell(idx + 1)).trim()
+    ).some((v) => /^(TOTAL|GRAND TOTAL|SUBTOTAL)$/i.test(v));
     if (amtCols.length > 0 && !alreadyHasTotalFooter) {
       const dataEndRow = ws.rowCount;
       const sumRowNum = dataEndRow + 1;
@@ -443,16 +444,27 @@ function applyProfessionalSheetStyling(
       for (const colNum of amtCols) {
         const colLetter = colIndexToLetterStatic(colNum);
         const targetCell = sumRow.getCell(colNum);
-        targetCell.value = { formula: `SUM(${colLetter}${dataStartRow}:${colLetter}${dataEndRow})` };
-        // Preserve currency format from column cells if set, else #,##0.00
+        let colSum = 0;
         let sampleFmt = '';
         for (let r = dataStartRow; r <= dataEndRow; r++) {
-          const cf = String(ws.getRow(r).getCell(colNum).numFmt || '');
-          if (cf && /[$€£₹]/.test(cf)) {
+          const c = ws.getRow(r).getCell(colNum);
+          const cf = String(c.numFmt || '');
+          if (!sampleFmt && cf && /[$€£₹]/.test(cf)) {
             sampleFmt = cf;
-            break;
+          }
+          if (typeof c.value === 'number' && Number.isFinite(c.value)) {
+            colSum += c.value;
+          } else if (c.value && typeof c.value === 'object' && 'result' in c.value && typeof (c.value as any).result === 'number') {
+            colSum += (c.value as any).result;
+          } else {
+            const parsed = Number(cellToString(c).replace(/[$€£₹,\s]/g, ''));
+            if (Number.isFinite(parsed)) colSum += parsed;
           }
         }
+        targetCell.value = {
+          formula: `SUM(${colLetter}${dataStartRow}:${colLetter}${dataEndRow})`,
+          result: Number(colSum.toFixed(2)),
+        };
         targetCell.numFmt = sampleFmt || '#,##0.00';
       }
       for (let c = 1; c <= headers.length; c++) {
@@ -1180,7 +1192,23 @@ export async function writeRowsToWorkbook(params: {
       }
     }
 
-    // Index existing rows for duplicate prevention & PK update (skipping any existing TOTAL summary footer row)
+    // Remove any pre-existing auto TOTAL footer rows before indexing/appending so rows never overwrite or duplicate TOTAL
+    const totalFooterRows: number[] = [];
+    for (let r = dataStartRow; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const vals: string[] = [];
+      for (let c = 1; c <= effectiveHeaders.length; c++) {
+        vals.push(cellToString(row.getCell(c)).trim());
+      }
+      if (vals.some((v) => /^(TOTAL|GRAND TOTAL)$/i.test(v))) {
+        totalFooterRows.push(r);
+      }
+    }
+    for (let i = totalFooterRows.length - 1; i >= 0; i--) {
+      ws.spliceRows(totalFooterRows[i], 1);
+    }
+
+    // Index existing rows for duplicate prevention & PK update
     const pkIdx = pickPrimaryKeyIndex(effectiveHeaders);
     const existingFingerprints = new Set<string>();
     const existingPkToRowNum = new Map<string, number>();
@@ -1193,7 +1221,6 @@ export async function writeRowsToWorkbook(params: {
         vals.push(cellToString(row.getCell(c)));
       }
       if (!vals.some((v) => v.trim())) continue;
-      if (vals.some((v) => /^(TOTAL|GRAND TOTAL)$/i.test(v.trim()))) continue;
       highestNonEmptyRow = r;
       existingFingerprints.add(rowFingerprint(vals));
       const pkVal = (vals[pkIdx] || '').trim().toLowerCase();
@@ -1315,7 +1342,7 @@ export async function writeRowsToWorkbook(params: {
       effectiveHeaders.some((h) => /\b(qty|quantity|rate|unit price|debit|credit|expense|subtotal)\b/i.test(h)) &&
       effectiveHeaders.some((h) => /\b(amount|total|price|debit|credit|subtotal|tax amount)\b/i.test(h));
     applyProfessionalSheetStyling(ws, effectiveHeaders, {
-      addCostSummaryRow: existingHeaders.length === 0 && isSummableSheet,
+      addCostSummaryRow: isSummableSheet,
       skillStyling,
       headerRowNum,
     });
@@ -1389,6 +1416,7 @@ export async function updateWorkbookBuffer(params: {
   domain?: string;
   filename?: string;
   preferredName?: string | null;
+  titleBanner?: WorksheetTitleBanner | null;
 }): Promise<{
   buffer: Buffer;
   stats: { rows_added: number; rows_updated: number; duplicates_skipped: number; worksheet_name: string };
@@ -1418,6 +1446,7 @@ export async function updateWorkbookBuffer(params: {
       rows: params.rows,
       duplicateHandling: params.duplicateHandling || 'update_existing',
       createMissingColumns: true,
+      titleBanner: params.titleBanner ?? null,
     });
     const outBuf = fs.readFileSync(tmpFile);
     return {

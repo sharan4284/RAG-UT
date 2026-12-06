@@ -69,15 +69,30 @@ export default function ExcelPreviewPage() {
         setAudit(null);
       } else {
         const pathToRead = overridePath ?? (selectedPath || d.workbook_path || '');
-        const sheetToRead = overrideSheet ?? (selectedSheet || d.worksheet_name || '');
+        const preferredDocSheet =
+          overrideSheet !== null
+            ? overrideSheet
+            : selectedSheet ||
+              docs.find((doc) => doc.status === 'completed' && doc.destination_worksheet && doc.destination_worksheet !== 'Extracted_Data')?.destination_worksheet ||
+              d.worksheet_name ||
+              '';
         if (pathToRead) {
           setSelectedPath(pathToRead);
-          const [g, aud] = await Promise.all([
-            previewExcelWorkbook(pathToRead, sheetToRead || null, 1000),
-            getExcelFormulaAudit(pathToRead, sheetToRead || null).catch(() => null),
+          let [g, aud] = await Promise.all([
+            previewExcelWorkbook(pathToRead, preferredDocSheet || null, 1000),
+            getExcelFormulaAudit(pathToRead, preferredDocSheet || null).catch(() => null),
           ]);
+          if ((!g.headers || g.headers.length === 0) && overrideSheet === null && !selectedSheet) {
+            const altSheet = (g.sheet_names || []).find((n) => n !== g.active_sheet && n !== 'Extracted_Data' && n !== 'Sheet1');
+            if (altSheet) {
+              [g, aud] = await Promise.all([
+                previewExcelWorkbook(pathToRead, altSheet, 1000),
+                getExcelFormulaAudit(pathToRead, altSheet).catch(() => null),
+              ]);
+            }
+          }
           setGrid(g);
-          setSelectedSheet(g.active_sheet || sheetToRead);
+          setSelectedSheet(g.active_sheet || preferredDocSheet);
           setAudit(aud);
         } else {
           setGrid(null);

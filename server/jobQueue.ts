@@ -619,6 +619,12 @@ export class BackgroundJobWorker {
         nextRecordId: () => this.store.nextId('record'),
       });
       timings.extraction_ms = Number((performance.now() - tExt0).toFixed(1));
+      if (
+        (job.status as string) === 'cancelled' ||
+        !this.store.state.documents.some((d) => d.id === doc.id && d.session_id === doc.session_id)
+      ) {
+        return;
+      }
       this.store.state.records.push(...extracted);
       doc.records_extracted = extracted.length;
       doc.cleaning_report = cleaningTelemetry;
@@ -1056,6 +1062,12 @@ export class BackgroundJobWorker {
         }
       }
 
+      if (
+        (job.status as string) === 'cancelled' ||
+        !this.store.state.documents.some((d) => d.id === doc.id && d.session_id === doc.session_id)
+      ) {
+        return;
+      }
       doc.status = 'completed';
       doc.processing_time_ms = Number((performance.now() - t0).toFixed(2));
       timings.total_ms = doc.processing_time_ms;

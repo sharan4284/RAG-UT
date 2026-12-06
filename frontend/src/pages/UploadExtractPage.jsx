@@ -5,7 +5,7 @@ import {
   Clock, Trash2, RefreshCw, Download
 } from 'lucide-react';
 import {
-  uploadFiles, listDocuments, deleteDocument, processDocument, autoConnectExcel,
+  uploadFiles, listDocuments, deleteDocument, clearWorkspace, processDocument, autoConnectExcel,
   openWorkbookInDesktop, updateExcelWorkbook, getDashboardSummary,
   getProcessingStatus, getWebSocketProcessingUrl, createReconnectingWebSocket,
   downloadActiveExcel, downloadDocumentExcel, downloadDocumentCsv, triggerUnifiedSync, formatApiError
@@ -28,6 +28,8 @@ export default function UploadExtractPage() {
   const [activeDocId, setActiveDocId] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
   const [queueRefreshKey, setQueueRefreshKey] = useState(0);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
   const [error, setError] = useState(null);
   const [successNote, setSuccessNote] = useState(null);
   const fileInputRef = useRef(null);
@@ -368,13 +370,42 @@ export default function UploadExtractPage() {
   };
 
   const handleRemoveUploaded = async (docId) => {
-    await deleteDocument(docId);
-    if (activeDocId === docId) {
+    try {
+      setError(null);
+      await deleteDocument(docId);
+      if (activeDocId === docId) {
+        setActiveDocId(null);
+        setLiveStatus(null);
+      }
+      setQueueRefreshKey((k) => k + 1);
+      await loadWorkspace();
+    } catch (err) {
+      setError(formatApiError(err));
+    }
+  };
+
+  const handleClearAllWorkspace = async () => {
+    try {
+      setClearingAll(true);
+      setError(null);
+      setSuccessNote(null);
+      const res = await clearWorkspace({ include_workbooks: true });
+      queuedFiles.forEach((q) => q.preview && URL.revokeObjectURL(q.preview));
+      setQueuedFiles([]);
       setActiveDocId(null);
       setLiveStatus(null);
+      pendingBrowserSyncDocsRef.current.clear();
+      setConfirmClearAll(false);
+      setQueueRefreshKey((k) => k + 1);
+      await loadWorkspace();
+      setSuccessNote(
+        `Cleared workspace cleanly (${res.documents ?? 0} document(s), ${res.records ?? 0} record(s), ${res.workbooks ?? 0} workbook(s)).`
+      );
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setClearingAll(false);
     }
-    setQueueRefreshKey((k) => k + 1);
-    await loadWorkspace();
   };
 
   return (
@@ -384,9 +415,42 @@ export default function UploadExtractPage() {
           <h2 className="page-title">Upload Documents</h2>
           <p className="page-desc">Upload PDFs or images to run OCR, table & signal extraction, and update your Microsoft Excel workbook.</p>
         </div>
-        <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadWorkspace(); }}>
-          <RefreshCw size={15} /> Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          {(documents.length > 0 || queuedFiles.length > 0 || dash?.workbook_connected) && (
+            confirmClearAll ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={handleClearAllWorkspace}
+                  disabled={clearingAll}
+                >
+                  <Trash2 size={14} /> {clearingAll ? 'Clearing...' : 'Confirm Clear All'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setConfirmClearAll(false)}
+                  disabled={clearingAll}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setConfirmClearAll(true)}
+                title="Clear all uploaded documents, extractions, queue, and generated workbooks in this workspace"
+              >
+                <Trash2 size={14} /> Clear All
+              </button>
+            )
+          )}
+          <button className="btn btn-secondary" onClick={() => { setQueueRefreshKey((k) => k + 1); loadWorkspace(); }}>
+            <RefreshCw size={15} /> Refresh
+          </button>
+        </div>
       </div>
 
       {/* Connected Excel Workbook Status Strip */}

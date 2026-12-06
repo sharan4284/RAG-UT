@@ -87,10 +87,17 @@ export default function ExtractionResultsPage() {
   };
 
   useEffect(() => {
-    listDocuments().then((docs) => {
-      setDocuments(docs);
-      if (!selectedId && docs.length > 0) setSelectedId(String(docs[0].id));
-    });
+    listDocuments()
+      .then((docs) => {
+        setDocuments(docs);
+        if (docs.length === 0) {
+          setSelectedId('');
+          return;
+        }
+        const matchUrl = selectedId && docs.some((d) => String(d.id) === String(selectedId));
+        if (!matchUrl) setSelectedId(String(docs[0].id));
+      })
+      .catch((err) => setBanner({ type: 'danger', text: formatApiError(err) }));
   }, []);
 
   useEffect(() => {
@@ -145,11 +152,15 @@ export default function ExtractionResultsPage() {
   };
 
   const handleSetStatus = async (recId, statusVal) => {
-    await updateExtractedRecord(selectedId, recId, {
-      validation_status: statusVal,
-      is_approved: statusVal === 'approved',
-    });
-    await loadAll(selectedId);
+    try {
+      await updateExtractedRecord(selectedId, recId, {
+        validation_status: statusVal,
+        is_approved: statusVal === 'approved',
+      });
+      await loadAll(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
   };
 
   const handleApproveAllAndUpdate = async () => {
