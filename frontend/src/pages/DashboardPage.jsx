@@ -303,7 +303,7 @@ export default function DashboardPage() {
         <div className="kpi-card">
           <div className="kpi-label">Successful Excel Writes</div>
           <div className="kpi-value" style={{ color: 'var(--success-text)' }}>{data?.successful_excel_writes ?? 0}</div>
-          <div className="kpi-sub">{data?.rows_inserted_excel ?? 0} verified row(s) written</div>
+          <div className="kpi-sub">{data?.rows_inserted_excel ?? 0} verified row(s) · {data?.worksheets_created ?? 0} worksheet(s)</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Failed Jobs</div>

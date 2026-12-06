@@ -355,8 +355,10 @@ export default function ExcelPreviewPage() {
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
           {sourceMode !== 'online' && (
             <div style={{ minWidth: 220, flex: 1 }}>
-              <label className="field-label">Local Backup Workbook</label>
+              <label className="field-label" htmlFor="preview-local-workbook">Local Backup Workbook</label>
               <select
+                id="preview-local-workbook"
+                name="preview_local_workbook"
                 className="input"
                 value={selectedPath}
                 onChange={(e) => loadPreview(e.target.value, null, 'local')}
@@ -369,8 +371,10 @@ export default function ExcelPreviewPage() {
             </div>
           )}
           <div style={{ minWidth: 160 }}>
-            <label className="field-label">Worksheet</label>
+            <label className="field-label" htmlFor="preview-worksheet">Worksheet</label>
             <select
+              id="preview-worksheet"
+              name="preview_worksheet"
               className="input"
               value={selectedSheet}
               onChange={(e) => loadPreview(selectedPath, e.target.value, sourceMode)}
@@ -382,10 +386,12 @@ export default function ExcelPreviewPage() {
             </select>
           </div>
           <div style={{ minWidth: 200, flex: 1 }}>
-            <label className="field-label">Search All Cells</label>
+            <label className="field-label" htmlFor="preview-search-cells">Search All Cells</label>
             <div style={{ position: 'relative' }}>
               <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
               <input
+                id="preview-search-cells"
+                name="preview_search_cells"
                 className="input"
                 style={{ paddingLeft: 30 }}
                 value={search}
@@ -395,8 +401,8 @@ export default function ExcelPreviewPage() {
             </div>
           </div>
           <div style={{ minWidth: 160 }}>
-            <label className="field-label">Filter Column</label>
-            <select className="input" value={filterCol} onChange={(e) => setFilterCol(e.target.value)}>
+            <label className="field-label" htmlFor="preview-filter-col">Filter Column</label>
+            <select id="preview-filter-col" name="preview_filter_col" className="input" value={filterCol} onChange={(e) => setFilterCol(e.target.value)}>
               <option value="all">All Columns</option>
               {(grid?.headers || []).map((h, idx) => (
                 <option key={`${h}-${idx}`} value={idx}>{h}</option>
@@ -405,8 +411,10 @@ export default function ExcelPreviewPage() {
           </div>
           {filterCol !== 'all' && (
             <div style={{ minWidth: 150 }}>
-              <label className="field-label">Contains</label>
+              <label className="field-label" htmlFor="preview-filter-val">Contains</label>
               <input
+                id="preview-filter-val"
+                name="preview_filter_val"
                 className="input"
                 value={filterVal}
                 onChange={(e) => setFilterVal(e.target.value)}

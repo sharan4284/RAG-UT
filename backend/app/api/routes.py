@@ -335,6 +335,41 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
     rows_inserted_excel = sum((a.rows_inserted or 0) + (a.rows_updated or 0) for a in audits) + sum(
         (s.rows_synced or 0) + (s.rows_updated or 0) for s in online_syncs
     )
+    successful_excel_writes = len(audits) + len(online_syncs)
+    worksheets_created = len(
+        {
+            *(a.worksheet_name for a in audits if a.worksheet_name),
+            *(s.target_worksheet for s in online_syncs if s.target_worksheet),
+        }
+    )
+
+    jobs_list = []
+    if doc_ids:
+        jobs_list = (
+            await db.execute(
+                select(ProcessingJob)
+                .where(ProcessingJob.document_id.in_(doc_ids))
+                .order_by(ProcessingJob.created_at.desc())
+            )
+        ).scalars().all()
+
+    job_by_doc: Dict[int, ProcessingJob] = {}
+    durations_ms: List[float] = []
+    failed_jobs = 0
+    for jb in jobs_list:
+        if jb.document_id not in job_by_doc:
+            job_by_doc[jb.document_id] = jb
+        if jb.status == "failed":
+            failed_jobs += 1
+        if jb.started_at and jb.completed_at:
+            dt_ms = max(0.0, (jb.completed_at - jb.started_at).total_seconds() * 1000.0)
+            durations_ms.append(dt_ms)
+
+    avg_processing_ms = round(sum(durations_ms) / len(durations_ms)) if durations_ms else 0
+    last_processing_ms = round(durations_ms[0]) if durations_ms else 0
+
+    audit_sheet_by_doc = {a.document_id: a.worksheet_name for a in audits if a.document_id and a.worksheet_name}
+    online_sheet_by_doc = {s.document_id: s.target_worksheet for s in online_syncs if s.document_id and s.target_worksheet}
 
     online_conn = (
         await db.execute(
@@ -359,6 +394,15 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
         ).all()
         rec_cnt_map = {int(did): int(cnt) for did, cnt in rec_cnt_rows}
         for d in top_docs:
+            latest_job = job_by_doc.get(d.id)
+            dur_ms = 0
+            if latest_job and latest_job.started_at and latest_job.completed_at:
+                dur_ms = max(0, round((latest_job.completed_at - latest_job.started_at).total_seconds() * 1000.0))
+            dest_ws = (
+                online_sheet_by_doc.get(d.id)
+                or audit_sheet_by_doc.get(d.id)
+                or (latest_job.target_worksheet_name if latest_job else None)
+            )
             recent_activity.append({
                 "document_id": d.id,
                 "filename": d.filename,
@@ -366,6 +410,9 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
                 "status": d.status,
                 "sync_status": d.sync_status,
                 "records_extracted": rec_cnt_map.get(d.id, 0),
+                "processing_time_ms": dur_ms,
+                "destination_worksheet": dest_ws,
+                "error_message": (latest_job.error_message if latest_job and latest_job.status == "failed" else d.sync_error),
                 "upload_time": d.upload_time.isoformat(),
                 "last_synced_at": d.last_synced_at.isoformat() if d.last_synced_at else None,
                 "sync_error": d.sync_error,
@@ -395,9 +442,48 @@ async def get_dashboard_summary(request: Request, response: Response, db: AsyncS
 
     open_wbs = excel_env.get("open_workbooks", []) or []
     from app.services.excel_online_service import ExcelOnlineService
+    from app.api.datasets_skills_routes import (
+        CORE_SKILLS_CATALOG,
+        _dataset_summary,
+        _datasets_store_path,
+        _filter_session_items,
+        _load_json_store,
+        _skills_store_path,
+        _skills_summary,
+    )
     ms_cfg = ExcelOnlineService.get_config_status()
+    worker_info = await worker_manager.telemetry()
+    ocr_health = OCRService.get_health()
+    vis_health = vision_service.get_health()
+    rag_health = await asyncio.to_thread(RagDocumentEngine.get_health)
+
+    ds_items = _filter_session_items(_load_json_store(_datasets_store_path(), []), sid)
+    sk_items = _filter_session_items(_load_json_store(_skills_store_path(), []), sid)
+    skills_sum = _skills_summary(sk_items)
+    skills_sum["approved"] = skills_sum.get("approved", 0) + len(CORE_SKILLS_CATALOG)
+    skills_sum["total"] = skills_sum.get("total", 0) + len(CORE_SKILLS_CATALOG)
+
     online_rows_synced = sum((s.rows_synced or 0) + (s.rows_updated or 0) for s in online_syncs)
     return {
+        "backend_health": {
+            "status": "healthy",
+            "worker_status": "running" if worker_info.get("running") else "idle",
+            "active_jobs": int(worker_info.get("active_jobs") or (1 if worker_info.get("active_job_id") else 0)),
+            "queued_jobs": int(worker_info.get("queued_jobs") or 0),
+            "uptime_seconds": round(float(worker_info.get("uptime_seconds") or 0)),
+        },
+        "ai_status": {
+            "vision_model": vis_health.get("provider", "local_cv_opencv"),
+            "ocr_engine": ocr_health.get("active_engine", "auto"),
+            "embedding_model": rag_health.get("embedding_model", "384-d"),
+        },
+        "datasets_summary": _dataset_summary(ds_items),
+        "skills_summary": skills_sum,
+        "avg_processing_ms": avg_processing_ms,
+        "last_processing_ms": last_processing_ms,
+        "successful_excel_writes": successful_excel_writes,
+        "worksheets_created": worksheets_created,
+        "failed_jobs": failed_jobs,
         "excel_installed": excel_env["excel_installed"],
         "execution_mode": excel_env.get("execution_mode", "local_interactive_session"),
         "agent_online": bool(excel_env.get("agent_online")),

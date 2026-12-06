@@ -5,6 +5,7 @@ Excel Formula Audit / Engineering Pack, Railway Signal Master Export, and Local 
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -127,15 +128,43 @@ def _skills_summary(items: List[Dict[str, Any]]) -> Dict[str, int]:
     }
 
 
-def _resolve_workbook_path(raw_path: Optional[str]) -> Path:
+def _filter_session_items(items: List[Dict[str, Any]], sid: str) -> List[Dict[str, Any]]:
+    return [it for it in items if not it.get("session_id") or it.get("session_id") == sid]
+
+
+def _can_access_item(item: Optional[Dict[str, Any]], sid: str) -> bool:
+    if not item:
+        return False
+    owner = item.get("session_id")
+    return (not owner) or owner == sid
+
+
+async def _resolve_workbook_path(raw_path: Optional[str], sid: str, db: AsyncSession) -> Path:
+    allowed_paths = set()
+    rows = (
+        await db.execute(select(ExcelWorkbookConnection).where(ExcelWorkbookConnection.session_id == sid))
+    ).scalars().all()
+    for wb_conn in rows:
+        try:
+            allowed_paths.add(str(Path(wb_conn.file_path).resolve()))
+        except Exception:
+            pass
+
+    out_root = settings.output_path.resolve()
     if raw_path:
         p = Path(raw_path)
-        if p.exists():
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        if p.exists() and (str(rp) in allowed_paths or rp.parent == out_root):
             return p
-        candidate = settings.output_path / p.name
-        if candidate.exists():
+        candidate = (out_root / p.name).resolve()
+        if candidate.parent == out_root and candidate.exists():
             return candidate
-    default_wb = settings.output_path / "ExcelFlow_Auto_Output.xlsx"
+        raise HTTPException(status_code=403, detail="Unauthorized or missing workbook path.")
+
+    default_wb = out_root / "ExcelFlow_Auto_Output.xlsx"
     if default_wb.exists():
         return default_wb
     raise HTTPException(status_code=404, detail="Target Excel workbook not found on server.")
@@ -343,8 +372,14 @@ def _compute_formula_audit(wb_path: Path, worksheet_name: Optional[str] = None) 
 
 
 @datasets_skills_router.post("/excel/rename-worksheet")
-async def rename_excel_worksheet(payload: RenameWorksheetRequest):
-    wb_path = _resolve_workbook_path(payload.file_path)
+async def rename_excel_worksheet(
+    payload: RenameWorksheetRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    sid = get_session_id(request, response)
+    wb_path = await _resolve_workbook_path(payload.file_path, sid, db)
     wb = openpyxl.load_workbook(str(wb_path))
     if payload.old_name not in wb.sheetnames:
         raise HTTPException(status_code=404, detail=f"Worksheet '{payload.old_name}' not found.")
@@ -358,16 +393,26 @@ async def rename_excel_worksheet(payload: RenameWorksheetRequest):
 
 @datasets_skills_router.get("/excel/formula-audit")
 async def get_excel_formula_audit(
+    request: Request,
+    response: Response,
     file_path: Optional[str] = Query(default=None),
     worksheet_name: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
-    wb_path = _resolve_workbook_path(file_path)
+    sid = get_session_id(request, response)
+    wb_path = await _resolve_workbook_path(file_path, sid, db)
     return _compute_formula_audit(wb_path, worksheet_name)
 
 
 @datasets_skills_router.post("/excel/apply-engineering-pack")
-async def apply_excel_engineering_pack(payload: EngineeringPackRequest):
-    wb_path = _resolve_workbook_path(payload.file_path)
+async def apply_excel_engineering_pack(
+    payload: EngineeringPackRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    sid = get_session_id(request, response)
+    wb_path = await _resolve_workbook_path(payload.file_path, sid, db)
     wb = openpyxl.load_workbook(str(wb_path))
     target_name = (
         payload.worksheet_name
@@ -500,10 +545,13 @@ class DatasetSearchRequest(BaseModel):
 
 @datasets_skills_router.get("/datasets")
 async def list_datasets(
+    request: Request,
+    response: Response,
     category: Optional[str] = Query(default=None),
     approval_status: Optional[str] = Query(default=None),
 ):
-    items = _load_json_store(_datasets_store_path(), [])
+    sid = get_session_id(request, response)
+    items = _filter_session_items(_load_json_store(_datasets_store_path(), []), sid)
     filtered = [
         d for d in items
         if (not category or category == "all" or d.get("category") == category)
@@ -513,21 +561,25 @@ async def list_datasets(
 
 
 @datasets_skills_router.get("/datasets/{dataset_id}")
-async def get_dataset_details(dataset_id: str):
+async def get_dataset_details(dataset_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_datasets_store_path(), [])
     ds = next((d for d in items if d.get("id") == dataset_id), None)
-    if not ds:
+    if not _can_access_item(ds, sid):
         raise HTTPException(status_code=404, detail="Dataset not found.")
     return {"dataset": ds}
 
 
 @datasets_skills_router.post("/datasets/upload")
 async def upload_reference_dataset(
+    request: Request,
+    response: Response,
     file: UploadFile = File(...),
     category: str = Form(default="professional_excel"),
     name: str = Form(default=""),
     auto_approve: str = Form(default="false"),
 ):
+    sid = get_session_id(request, response)
     ds_dir = settings.upload_path / "datasets"
     ds_dir.mkdir(parents=True, exist_ok=True)
     ds_id = f"ds_{uuid.uuid4().hex[:10]}"
@@ -536,15 +588,30 @@ async def upload_reference_dataset(
     content = await file.read()
     dest.write_bytes(content)
 
-    parsed = await MultiFormatDocumentParser().parse(dest)
-    text_chunks = [p.get("text", "") for p in (parsed.get("pages") or []) if p.get("text")]
+    parsed = await asyncio.to_thread(
+        MultiFormatDocumentParser().parse_document,
+        dest,
+        ds_dir / "images",
+    )
+    text_pages = parsed.get("text_pages") or parsed.get("pages") or []
+    text_chunks = [
+        (p.get("raw_text") or p.get("text") or "")
+        for p in text_pages
+        if isinstance(p, dict) and (p.get("raw_text") or p.get("text"))
+    ]
     full_text = "\n".join(text_chunks)
+    if not full_text.strip() and content:
+        try:
+            full_text = content.decode("utf-8", errors="ignore")
+        except Exception:
+            full_text = ""
     lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
 
     approved = str(auto_approve).lower() == "true"
     items = _load_json_store(_datasets_store_path(), [])
     record = {
         "id": ds_id,
+        "session_id": sid,
         "name": name.strip() or safe_filename,
         "filename": safe_filename,
         "category": category,
@@ -552,7 +619,6 @@ async def upload_reference_dataset(
         "approval_status": "approved" if approved else "pending_review",
         "records_count": len(lines),
         "chunks_count": max(1, len(text_chunks)),
-        "file_path": str(dest),
         "preview_lines": lines[:25],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -562,10 +628,11 @@ async def upload_reference_dataset(
 
 
 @datasets_skills_router.post("/datasets/{dataset_id}/approve")
-async def approve_dataset(dataset_id: str):
+async def approve_dataset(dataset_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_datasets_store_path(), [])
     ds = next((d for d in items if d.get("id") == dataset_id), None)
-    if not ds:
+    if not _can_access_item(ds, sid):
         raise HTTPException(status_code=404, detail="Dataset not found.")
     ds["approval_status"] = "approved"
     _save_json_store(_datasets_store_path(), items)
@@ -573,10 +640,11 @@ async def approve_dataset(dataset_id: str):
 
 
 @datasets_skills_router.post("/datasets/{dataset_id}/reject")
-async def reject_dataset(dataset_id: str):
+async def reject_dataset(dataset_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_datasets_store_path(), [])
     ds = next((d for d in items if d.get("id") == dataset_id), None)
-    if not ds:
+    if not _can_access_item(ds, sid):
         raise HTTPException(status_code=404, detail="Dataset not found.")
     ds["approval_status"] = "rejected"
     _save_json_store(_datasets_store_path(), items)
@@ -584,10 +652,11 @@ async def reject_dataset(dataset_id: str):
 
 
 @datasets_skills_router.post("/datasets/{dataset_id}/reindex")
-async def reindex_dataset(dataset_id: str):
+async def reindex_dataset(dataset_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_datasets_store_path(), [])
     ds = next((d for d in items if d.get("id") == dataset_id), None)
-    if not ds:
+    if not _can_access_item(ds, sid):
         raise HTTPException(status_code=404, detail="Dataset not found.")
     ds["version"] = int(ds.get("version") or 1) + 1
     _save_json_store(_datasets_store_path(), items)
@@ -595,8 +664,9 @@ async def reindex_dataset(dataset_id: str):
 
 
 @datasets_skills_router.post("/datasets/search")
-async def search_datasets(payload: DatasetSearchRequest):
-    items = _load_json_store(_datasets_store_path(), [])
+async def search_datasets(payload: DatasetSearchRequest, request: Request, response: Response):
+    sid = get_session_id(request, response)
+    items = _filter_session_items(_load_json_store(_datasets_store_path(), []), sid)
     q = payload.query.strip().lower()
     matches: List[Dict[str, Any]] = []
     for ds in items:
@@ -613,11 +683,13 @@ async def search_datasets(payload: DatasetSearchRequest):
 
 
 @datasets_skills_router.delete("/datasets/{dataset_id}")
-async def delete_dataset(dataset_id: str):
+async def delete_dataset(dataset_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_datasets_store_path(), [])
-    remaining = [d for d in items if d.get("id") != dataset_id]
-    if len(remaining) == len(items):
+    target = next((d for d in items if d.get("id") == dataset_id), None)
+    if not _can_access_item(target, sid):
         raise HTTPException(status_code=404, detail="Dataset not found.")
+    remaining = [d for d in items if d.get("id") != dataset_id]
     _save_json_store(_datasets_store_path(), remaining)
     return {"status": "deleted", "id": dataset_id}
 
@@ -636,8 +708,9 @@ async def get_skills_catalog():
 
 
 @datasets_skills_router.get("/skills")
-async def list_excel_skills(category: Optional[str] = Query(default=None)):
-    custom_items = _load_json_store(_skills_store_path(), [])
+async def list_excel_skills(request: Request, response: Response, category: Optional[str] = Query(default=None)):
+    sid = get_session_id(request, response)
+    custom_items = _filter_session_items(_load_json_store(_skills_store_path(), []), sid)
     filtered = [
         s for s in custom_items
         if not category or category == "all" or s.get("category") == category
@@ -670,10 +743,13 @@ async def evaluate_excel_skills():
 
 @datasets_skills_router.post("/skills/learn-workbook")
 async def learn_skill_from_workbook(
+    request: Request,
+    response: Response,
     file: UploadFile = File(...),
     category: str = Form(default=""),
     auto_approve: str = Form(default="true"),
 ):
+    sid = get_session_id(request, response)
     raw_bytes = await file.read()
     wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
     items = _load_json_store(_skills_store_path(), [])
@@ -686,6 +762,7 @@ async def learn_skill_from_workbook(
         headers = [h for h in headers if h]
         skill = {
             "id": f"sk_{uuid.uuid4().hex[:10]}",
+            "session_id": sid,
             "name": f"{Path(file.filename or 'Workbook').stem} · {sheet_name}",
             "category": category or "professional_excel",
             "worksheet_prefix": sheet_name[:31],
@@ -703,10 +780,11 @@ async def learn_skill_from_workbook(
 
 
 @datasets_skills_router.post("/skills/{skill_id}/approve")
-async def approve_excel_skill(skill_id: str):
+async def approve_excel_skill(skill_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_skills_store_path(), [])
     sk = next((s for s in items if s.get("id") == skill_id), None)
-    if not sk:
+    if not _can_access_item(sk, sid):
         raise HTTPException(status_code=404, detail="Skill not found.")
     sk["approval_status"] = "approved"
     _save_json_store(_skills_store_path(), items)
@@ -714,10 +792,11 @@ async def approve_excel_skill(skill_id: str):
 
 
 @datasets_skills_router.post("/skills/{skill_id}/reject")
-async def reject_excel_skill(skill_id: str):
+async def reject_excel_skill(skill_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_skills_store_path(), [])
     sk = next((s for s in items if s.get("id") == skill_id), None)
-    if not sk:
+    if not _can_access_item(sk, sid):
         raise HTTPException(status_code=404, detail="Skill not found.")
     sk["approval_status"] = "rejected"
     _save_json_store(_skills_store_path(), items)
@@ -725,10 +804,11 @@ async def reject_excel_skill(skill_id: str):
 
 
 @datasets_skills_router.put("/skills/{skill_id}")
-async def update_excel_skill(skill_id: str, payload: UpdateSkillRequest):
+async def update_excel_skill(skill_id: str, payload: UpdateSkillRequest, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_skills_store_path(), [])
     sk = next((s for s in items if s.get("id") == skill_id), None)
-    if not sk:
+    if not _can_access_item(sk, sid):
         raise HTTPException(status_code=404, detail="Skill not found.")
     if payload.name is not None:
         sk["name"] = payload.name
@@ -743,10 +823,12 @@ async def update_excel_skill(skill_id: str, payload: UpdateSkillRequest):
 
 
 @datasets_skills_router.delete("/skills/{skill_id}")
-async def delete_excel_skill(skill_id: str):
+async def delete_excel_skill(skill_id: str, request: Request, response: Response):
+    sid = get_session_id(request, response)
     items = _load_json_store(_skills_store_path(), [])
-    remaining = [s for s in items if s.get("id") != skill_id]
-    if len(remaining) == len(items):
+    target = next((s for s in items if s.get("id") == skill_id), None)
+    if not _can_access_item(target, sid):
         raise HTTPException(status_code=404, detail="Skill not found.")
+    remaining = [s for s in items if s.get("id") != skill_id]
     _save_json_store(_skills_store_path(), remaining)
     return {"status": "deleted", "id": skill_id}

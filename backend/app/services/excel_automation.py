@@ -1593,23 +1593,47 @@ class ExcelAutomationEngine:
         jac = len(ta & tb) / max(len(ta | tb), 1)
         return max(seq, jac)
 
+    _INTERNAL_META_KEYS = {
+        "raw_ocr_text", "raw_text", "temp_path", "file_path", "local_path",
+        "ocr_raw", "bounding_box", "bbox", "raw_json", "session_id", "content_hash",
+    }
+
+    @classmethod
+    def _sanitize_export_val(cls, val: Any, key_name: str = "") -> Any:
+        if val is None or isinstance(val, (int, float, date, datetime)):
+            return val
+        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", str(val))
+        s = " ".join(s.split()).strip()
+        if not s:
+            return ""
+        # Strip leaked local/server temp file paths down to basename for business-ready Excel
+        if re.match(r"^(?:[A-Za-z]:\\|/(?:var|tmp|app|home|Users)/)", s) and len(s) < 512:
+            s = Path(s).name
+        is_num = bool(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s.replace(",", "").strip("$€£₹ ")))
+        if not is_num and s and s[0] in ("=", "+", "-", "@"):
+            s = re.sub(r"^[=+\-@]+\s*", "", s).strip() or "-"
+        return s[:32000]
+
     @classmethod
     def _record_to_flat_dict(cls, rec: Dict[str, Any]) -> Dict[str, Any]:
         flat: Dict[str, Any] = {}
         struct = rec.get("structured_row")
         if isinstance(struct, dict):
             for k, v in struct.items():
+                k_str = str(k).strip()
+                if not k_str or cls._norm_name(k_str).replace(" ", "_") in cls._INTERNAL_META_KEYS:
+                    continue
                 if v is not None:
-                    flat[str(k)] = v
+                    flat[k_str] = cls._sanitize_export_val(v, k_str)
         else:
-            flat["Category"] = rec.get("category", "General")
-            flat["Field Name"] = rec.get("field_name", "")
-            flat["Extracted Value"] = rec.get("value", "")
+            flat["Category"] = cls._sanitize_export_val(rec.get("category", "General"))
+            flat["Field Name"] = cls._sanitize_export_val(rec.get("field_name", ""))
+            flat["Extracted Value"] = cls._sanitize_export_val(rec.get("value", ""))
             if rec.get("unit"):
-                flat["Unit"] = rec.get("unit")
+                flat["Unit"] = cls._sanitize_export_val(rec.get("unit"))
 
         if "Source Document" not in flat and rec.get("document_name"):
-            flat["Source Document"] = rec.get("document_name")
+            flat["Source Document"] = cls._sanitize_export_val(rec.get("document_name"))
         if "Page" not in flat and rec.get("page_number") is not None:
             flat["Page"] = f"Page {rec['page_number']}"
         if "Confidence" not in flat and rec.get("confidence") is not None:

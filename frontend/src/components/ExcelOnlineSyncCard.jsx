@@ -787,21 +787,21 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
 
               <div>
                 <form onSubmit={handleCreateOnlineWb} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <label className="field-label">Create New OneDrive Workbook / Worksheet</label>
+                  <label className="field-label" htmlFor="online-new-wb-name">Create New OneDrive Workbook / Worksheet</label>
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <input className="input" value={newWbName} onChange={(e) => setNewWbName(e.target.value)} placeholder="ExcelFlow_Online_Output.xlsx" />
+                    <input id="online-new-wb-name" name="online_new_wb_name" className="input" value={newWbName} onChange={(e) => setNewWbName(e.target.value)} placeholder="ExcelFlow_Online_Output.xlsx" />
                     <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
                       <Plus size={13} /> New Book
                     </button>
                   </div>
                   {conn.selected_item_id && (
                     <div style={{ display: 'flex', gap: 6 }}>
-                      <select className="input" value={conn.selected_worksheet_name || ''} onChange={(e) => handleSelectWorksheet(e.target.value)}>
+                      <select id="online-target-worksheet" name="online_target_worksheet" aria-label="Target Online Worksheet" className="input" value={conn.selected_worksheet_name || ''} onChange={(e) => handleSelectWorksheet(e.target.value)}>
                         {worksheets.map((ws) => (
                           <option key={ws.id || ws.name} value={ws.name}>{ws.name}</option>
                         ))}
                       </select>
-                      <input className="input" value={newSheetName} onChange={(e) => setNewSheetName(e.target.value)} placeholder="New Sheet" />
+                      <input id="online-new-sheet-name" name="online_new_sheet_name" aria-label="New Online Worksheet Name" className="input" value={newSheetName} onChange={(e) => setNewSheetName(e.target.value)} placeholder="New Sheet" />
                       <button type="button" className="btn btn-secondary btn-sm" onClick={handleCreateOnlineSheet} disabled={busy}>
                         <Plus size={13} /> Sheet
                       </button>
