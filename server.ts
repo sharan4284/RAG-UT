@@ -45,7 +45,15 @@ import {
   type WorksheetTitleBanner,
   writeRowsToWorkbook,
 } from './server/excelEngine.ts';
-import { getCategoryDisplayLabel } from './server/dataCleaner.ts';
+import {
+  cleanBusinessText,
+  cleanExtractedTables,
+  enforceStrictPostExtractionCleaning,
+  getCategoryDisplayLabel,
+  isTechnicalMetadataHeader,
+  sanitizeDocumentMetadata,
+  sanitizeWorksheetTitleBanner,
+} from './server/dataCleaner.ts';
 import {
   BackgroundJobWorker,
   CANONICAL_PROCESSING_STAGES,
@@ -354,17 +362,19 @@ export function createAppServer(customDataDir?: string) {
       .trim()
       .toUpperCase()
       .slice(0, 48);
-    return {
+    const cleanMeta = sanitizeDocumentMetadata(doc.document_metadata);
+    const banner: WorksheetTitleBanner = {
       title: `${catLabel.toUpperCase()} — ${stemTitle || 'EXTRACTED REPORT'}`,
       documentName: doc.filename,
       category: catLabel,
       subtitle:
-        doc.document_metadata?.['Invoice Number']
-          ? `Invoice: ${doc.document_metadata['Invoice Number']}`
-          : doc.document_metadata?.['Reference Number']
-            ? `Ref: ${doc.document_metadata['Reference Number']}`
+        cleanMeta['Invoice Number']
+          ? `Invoice: ${cleanMeta['Invoice Number']}`
+          : cleanMeta['Reference Number']
+            ? `Ref: ${cleanMeta['Reference Number']}`
             : undefined,
     };
+    return sanitizeWorksheetTitleBanner(banner) || banner;
   }
 
   async function resolveLocalDocumentWorksheet(params: {
@@ -1328,8 +1338,13 @@ export function createAppServer(customDataDir?: string) {
       res.status(404).json({ detail: 'Document not found.' });
       return;
     }
-    const recs = store.state.records.filter((r) => r.document_id === doc.id);
-    const tbls = store.state.tables.filter((t) => t.document_id === doc.id);
+    const rawRecs = store.state.records.filter((r) => r.document_id === doc.id);
+    const rawTbls = store.state.tables.filter((t) => t.document_id === doc.id);
+    const strictJson = enforceStrictPostExtractionCleaning({
+      records: rawRecs,
+      metadata: doc.document_metadata,
+      tables: rawTbls,
+    });
     const sigs = store.state.signals.filter((s) => s.document_id === doc.id);
     res.json({
       document: {
@@ -1343,10 +1358,11 @@ export function createAppServer(customDataDir?: string) {
         stage_timings_ms: doc.stage_timings_ms || null,
         quality_report: doc.quality_report || null,
         image_quality: doc.image_quality || null,
+        document_metadata: strictJson.metadata,
       },
-      tables: tbls,
+      tables: cleanExtractedTables(strictJson.tables).tables,
       railway_signals: sigs,
-      wide_rows: recordsToWideRows(recs).rows,
+      wide_rows: recordsToWideRows(strictJson.records).rows,
     });
   });
 
@@ -1452,11 +1468,18 @@ export function createAppServer(customDataDir?: string) {
     const patch = req.body || {};
     const previousFieldName = rec.field_name;
     const previousValue = rec.value;
-    if (typeof patch.field_name === 'string') rec.field_name = patch.field_name.trim();
-    if (typeof patch.value === 'string') rec.value = patch.value;
+    if (typeof patch.field_name === 'string') {
+      const cleanedField = cleanBusinessText(patch.field_name).text;
+      if (cleanedField && !isTechnicalMetadataHeader(cleanedField)) {
+        rec.field_name = cleanedField;
+      }
+    }
+    if (typeof patch.value === 'string') {
+      rec.value = cleanBusinessText(patch.value).text;
+    }
     if (typeof patch.validation_status === 'string') rec.validation_status = patch.validation_status;
     if (typeof patch.is_approved === 'boolean') rec.is_approved = patch.is_approved;
-    if (typeof patch.value === 'string' && patch.value !== previousValue) {
+    if (typeof patch.value === 'string' && rec.value !== previousValue) {
       rec.source_origin = 'document_extracted';
     }
     rec.updated_at = new Date().toISOString();
@@ -1667,8 +1690,12 @@ export function createAppServer(customDataDir?: string) {
       ...(sig.route_indication ? { 'Route Indication': sig.route_indication } : {}),
       ...(sig.subsidiary_signal ? { 'Subsidiary Signal': sig.subsidiary_signal } : {}),
       ...(sig.recommended_speed_kmh !== undefined ? { 'Recommended Speed': String(sig.recommended_speed_kmh) } : {}),
-      ...(sig.indicators || sig.annotations
-        ? { 'Visible Label': [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | ') }
+      ...(sig.indicators || sig.annotations || sig.extracted_text
+        ? {
+            'Visible Label': cleanBusinessText(
+              [sig.indicators, sig.annotations, sig.extracted_text].filter(Boolean).join(' | ')
+            ).text,
+          }
         : {}),
     };
     for (const r of store.state.records) {

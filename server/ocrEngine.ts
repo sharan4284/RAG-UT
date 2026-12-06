@@ -2,6 +2,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { createWorker, PSM, type Worker } from 'tesseract.js';
 import type { ExtractedTableRecord } from './store.ts';
+import { cleanBusinessText, isTechnicalMetadataHeader } from './dataCleaner.ts';
 
 export interface OcrBBox {
   x0: number;
@@ -648,11 +649,12 @@ export function reconstructLayoutAndTablesFromOcr(params: {
     // Explicit Key: Value pattern or 2-cell label-value pair outside multi-column tables
     const kvColon = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,36}?)\s*:\s*(.+)$/.exec(rowText);
     if (kvColon && r.cells.length <= 2) {
-      const val = kvColon[2].trim();
-      if (val) {
+      const cleanKey = cleanBusinessText(kvColon[1]).text;
+      const cleanVal = cleanBusinessText(kvColon[2]).text;
+      if (cleanKey && cleanVal && !isTechnicalMetadataHeader(cleanKey)) {
         keyValues.push({
-          key: kvColon[1].trim(),
-          value: val,
+          key: cleanKey,
+          value: cleanVal,
           bbox: {
             x0: r.cells[0]?.x0 ?? 0,
             y0: r.y0,

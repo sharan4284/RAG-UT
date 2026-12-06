@@ -20,7 +20,14 @@ import {
   runHybridRagQuery,
   validateExtractedDataset,
 } from './ragEngine.ts';
-import { getCategoryDisplayLabel } from './dataCleaner.ts';
+import {
+  cleanExtractedTables,
+  enforceStrictPostExtractionCleaning,
+  getCategoryDisplayLabel,
+  sanitizeDocumentMetadata,
+  sanitizeWideDatasetForExcel,
+  sanitizeWorksheetTitleBanner,
+} from './dataCleaner.ts';
 import {
   buildUniqueWorksheetName,
   createOrEnsureWorkbook,
@@ -431,11 +438,13 @@ export class BackgroundJobWorker {
         { stage_timings_ms: timings }
       );
 
-      const storedTables = parsed.tables.map((t) => ({
+      const rawTables = parsed.tables.map((t) => ({
         id: this.store.nextId('table'),
         document_id: doc.id,
         ...t,
       }));
+      const cleanedTblRes = cleanExtractedTables(rawTables);
+      const storedTables = cleanedTblRes.tables;
       this.store.state.tables.push(...storedTables);
       doc.tables_detected = storedTables.length;
       this.recordStage(
@@ -514,11 +523,13 @@ export class BackgroundJobWorker {
       // Classify domain + build structure-aware chunks + 384-d embeddings
       const fullText = parsed.pages.map((p) => p.text).join('\n');
       doc.domain = classifyDocumentDomain(doc.filename, fullText, storedSignals.length);
-      const extractedDocMetadata = extractDocumentMetadata({
-        domain: doc.domain,
-        keyValues: parsed.keyValues,
-        pages: parsed.pages,
-      });
+      const extractedDocMetadata = sanitizeDocumentMetadata(
+        extractDocumentMetadata({
+          domain: doc.domain,
+          keyValues: parsed.keyValues,
+          pages: parsed.pages,
+        })
+      );
       if (Object.keys(extractedDocMetadata).length > 0) {
         doc.document_metadata = extractedDocMetadata;
       }
@@ -604,7 +615,7 @@ export class BackgroundJobWorker {
       // Structured extraction & quality control validation
       const tExt0 = performance.now();
       const columnAliasMap = getApprovedColumnAliases(this.store, doc.session_id, doc.domain);
-      const { records: extracted, telemetry: cleaningTelemetry } = extractStructuredRecordsWithTelemetry({
+      const { records: rawExtracted, telemetry: cleaningTelemetry } = extractStructuredRecordsWithTelemetry({
         documentId: doc.id,
         sessionId: doc.session_id,
         filename: doc.filename,
@@ -625,14 +636,36 @@ export class BackgroundJobWorker {
       ) {
         return;
       }
+      const strictPostClean = enforceStrictPostExtractionCleaning({
+        records: rawExtracted,
+        metadata: doc.document_metadata,
+      });
+      const extracted = strictPostClean.records;
+      if (Object.keys(strictPostClean.metadata).length > 0) {
+        doc.document_metadata = strictPostClean.metadata;
+      }
       this.store.state.records.push(...extracted);
       doc.records_extracted = extracted.length;
-      doc.cleaning_report = cleaningTelemetry;
+      doc.cleaning_report = {
+        ...cleaningTelemetry,
+        artifacts_removed_count:
+          cleaningTelemetry.artifacts_removed_count +
+          cleanedTblRes.artifactsRemoved +
+          strictPostClean.report.artifacts_removed_count,
+        repeated_headers_removed_count:
+          cleaningTelemetry.repeated_headers_removed_count + cleanedTblRes.repeatedHeadersRemoved,
+        noise_rows_removed_count:
+          cleaningTelemetry.noise_rows_removed_count +
+          cleanedTblRes.noiseRowsRemoved +
+          strictPostClean.report.rows_removed,
+        duplicates_removed_count:
+          cleaningTelemetry.duplicates_removed_count + strictPostClean.report.duplicates_removed_count,
+      };
       this.recordStage(
         job,
         'structured_extraction',
         'completed',
-        `Cleaned & structured ${extracted.length} field record(s) [${cleaningTelemetry.category_label}; ${cleaningTelemetry.artifacts_removed_count} noise artifact(s) removed, ${cleaningTelemetry.duplicates_removed_count} duplicate(s) stripped] in ${timings.extraction_ms}ms.`,
+        `Cleaned & structured ${extracted.length} field record(s) [${cleaningTelemetry.category_label}; ${doc.cleaning_report.artifacts_removed_count} noise artifact(s) removed, ${doc.cleaning_report.duplicates_removed_count} duplicate(s) stripped] in ${timings.extraction_ms}ms.`,
         83
       );
 
@@ -668,7 +701,7 @@ export class BackgroundJobWorker {
         this.recordStage(job, 'excel_mapping', 'completed', 'Review mode active — awaiting user approval before Excel sync.', 95, 'awaiting_review');
       } else {
         const tMap0 = performance.now();
-        const { headers: rawHeaders, rows: wideRows } = recordsToWideRows(extracted);
+        const { headers: rawWideHeaders, rows: rawWideRows } = recordsToWideRows(extracted);
         // Build cell warning notes keyed by rowIdx:fieldName matching recordsToWideRows row order
         const rowGroupOrder: string[] = [];
         const seenGroups = new Set<string>();
@@ -680,23 +713,52 @@ export class BackgroundJobWorker {
             rowGroupOrder.push(gid);
           }
         }
-        const cellWarnings: Record<string, string> = {};
+        const rawCellWarnings: Record<string, string> = {};
         for (const rec of extracted) {
           if (rec.validation_note && rec.validation_status === 'needs_review') {
             const gid = rec.row_group_id || `rec_${rec.id}`;
             const rowIdx = rowGroupOrder.indexOf(gid);
             if (rowIdx >= 0) {
-              cellWarnings[`${rowIdx}:${rec.field_name.trim() || 'Field'}`] = rec.validation_note;
+              rawCellWarnings[`${rowIdx}:${rec.field_name.trim() || 'Field'}`] = rec.validation_note;
             }
           }
         }
+        const catLabel = getCategoryDisplayLabel(doc.domain);
+        const stemTitle = path
+          .basename(doc.filename, path.extname(doc.filename))
+          .replace(/[_-]+/g, ' ')
+          .trim()
+          .toUpperCase()
+          .slice(0, 48);
+        const cleanMetaForBanner = sanitizeDocumentMetadata(doc.document_metadata);
+        const rawTitleBanner: WorksheetTitleBanner = {
+          title: `${catLabel.toUpperCase()} — ${stemTitle || 'EXTRACTED REPORT'}`,
+          documentName: doc.filename,
+          category: catLabel,
+          subtitle:
+            cleanMetaForBanner['Invoice Number']
+              ? `Invoice: ${cleanMetaForBanner['Invoice Number']}`
+              : cleanMetaForBanner['Reference Number']
+                ? `Ref: ${cleanMetaForBanner['Reference Number']}`
+                : undefined,
+        };
+        const sanitizedExcel = sanitizeWideDatasetForExcel({
+          headers: rawWideHeaders,
+          rows: rawWideRows,
+          cellWarnings: rawCellWarnings,
+          titleBanner: rawTitleBanner,
+        });
+        const wideRows = sanitizedExcel.rows;
+        const cellWarnings = sanitizedExcel.cellWarnings;
+        const titleBanner = sanitizeWorksheetTitleBanner(sanitizedExcel.titleBanner);
+
         const approvedSkills = matchApprovedSkillsForDomain(this.store, doc.session_id, doc.domain);
         const matchedSkill = skillSelection.matched_template_skill || approvedSkills[0];
-        let sourceHeaders = rawHeaders;
+        let sourceHeaders = sanitizedExcel.headers;
         let skillStyling: ExcelSkillStylingConfig | undefined;
         if (matchedSkill) {
           const preferredOrder = matchedSkill.columns.map((c) => c.header.toLowerCase());
-          sourceHeaders = [...rawHeaders].sort((a, b) => {
+          sourceHeaders = [...sourceHeaders].sort((a, b) => {
             const ia = preferredOrder.indexOf(a.toLowerCase());
             const ib = preferredOrder.indexOf(b.toLowerCase());
             if (ia >= 0 && ib >= 0) return ia - ib;
@@ -928,25 +990,6 @@ export class BackgroundJobWorker {
               });
             }
           }
-
-          const catLabel = getCategoryDisplayLabel(doc.domain);
-          const stemTitle = path
-            .basename(doc.filename, path.extname(doc.filename))
-            .replace(/[_-]+/g, ' ')
-            .trim()
-            .toUpperCase()
-            .slice(0, 48);
-          const titleBanner: WorksheetTitleBanner = {
-            title: `${catLabel.toUpperCase()} — ${stemTitle || 'EXTRACTED REPORT'}`,
-            documentName: doc.filename,
-            category: catLabel,
-            subtitle:
-              doc.document_metadata?.['Invoice Number']
-                ? `Invoice: ${doc.document_metadata['Invoice Number']}`
-                : doc.document_metadata?.['Reference Number']
-                  ? `Ref: ${doc.document_metadata['Reference Number']}`
-                  : undefined,
-          };
 
           if (!onlineAttempted) {
             this.recordStage(job, 'excel_writing', 'running', `Writing ${wideRows.length} row(s) to local backup workbook ${activeWb.workbook_name} [${targetSheet}]...`, 92);

@@ -22,13 +22,20 @@ export interface DataCleaningTelemetry {
   cleaning_notes: string[];
 }
 
-const URL_ANY_RX = /(?:https?:\/\/|file:\/\/|blob:|data:[a-z]+\/[a-z0-9.+-]+;base64,)\S+/gi;
-const UNIX_PATH_RX = /(?:^|[\s(,;])(?:\/(?:tmp|app|var|home|outputs|uploads|usr|etc)\/|(?:uploads|outputs|tmp)\/)[^\s),;]+/gi;
-const WIN_PATH_RX = /(?:^|[\s(,;])[A-Za-z]:\\(?:Users|Windows|Temp|app|ProgramData|Documents)[^\s),;]+/gi;
-const IMAGE_FILENAME_RX = /\b[\w.-]+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)\b/gi;
+const URL_ANY_RX = /(?:https?:\/\/|file:\/\/|blob:|ftp:\/\/|data:[a-z]+\/[a-z0-9.+-]+;base64,)\S+/gi;
+const UNIX_PATH_RX =
+  /(?:^|[\s(,;"'`])(?:\/(?:tmp|app|var|home|Users|mnt|opt|srv|root|data|outputs|uploads|usr|etc|private)\/|(?:uploads|outputs|tmp|data|backend|workbooks|datasets|windows_excel_agent)\/)[^\s)"'`,;\]]+/gi;
+const WIN_PATH_RX = /(?:^|[\s(,;"'`])[A-Za-z]:\\[^\s)"'`,;\]]+/gi;
+const IMAGE_FILENAME_RX = /(?:\b|["'(])[\w.-]+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)(?:["')]|\b)/gi;
 const TECH_LOG_KV_RX =
-  /\b(?:ocr_engine|stored_path|file_path|image_url|original_image_path|image_width|image_height|vision_provider|tesseract|detection_meta|bbox|bounding_box|row_group_id|session_id|vector_id|chunk_index)\s*[:=]\s*[^\n|,;]+/gi;
-const SYNTHETIC_SIGNAL_LOG_RX = /^Signal Head #\d+\s*:\s*ID=.*$/i;
+  /\b(?:ocr_engine|ocr_confidence|ocr_text|raw_ocr|raw_text|stored_path|file_path|image_url|original_image_path|image_path|image_width|image_height|vision_provider|tesseract|detection_meta|bbox|bounding_box|row_group_id|session_id|vector_id|chunk_index|chunk_type|document_id|record_id|job_id|table_index|page_count|extraction_method|source_origin|source_ref|file_size|mime_type|file_type|content_hash|sha256|duplicate_of_document_id|processing_time_ms|stage_timings_ms|sharpness_score|skew_angle(?:_deg)?|scale_factor|brightness_mean|contrast_spread|confidence_score|embedding_dim|vector_store|worker_id|traceback|detected_lenses|detected_boards|cos|bm25|rrf)\s*[:=]\s*(?:\{[^}]*\}|\[[^\]]*\]|[^\n|,;]+)/gi;
+const INTERNAL_ENGINE_NAME_RX =
+  /\b(?:tesseract_js_local_eng|tesseract\.js|pdfjs_coordinate_extractor|local_scanned_pdf_stream_ocr|ooxml_docx_zip_parser|csv_rfc4180_parser|utf8_text_parser|local_cv_hsv_sharp|local_cv_hsv_geometry_v\d+|exceljs_direct_reader|exceljs_atomic_verified|microsoft_graph_excel_online)\b/gi;
+const LOG_PREFIX_RX = /(?:^|\s)(?:%OCR_LINE:|(?:DEBUG|TRACE|LOG|INFO|WARN|ERROR)\s*:\s*)/gi;
+const PIXEL_DIM_RX = /\b\d{2,5}\s*[x×]\s*\d{2,5}\s*(?:px|dpi)\b/gi;
+const BBOX_ARRAY_RX = /\[\s*\d{1,4}\s*,\s*\d{1,4}\s*,\s*\d{1,4}\s*,\s*\d{1,4}\s*\]/g;
+const JSON_BBOX_OBJ_RX = /\{\s*["']?(?:x|x0|cx)["']?\s*:\s*-?\d+(?:\.\d+)?[^}]*\}/gi;
+const SYNTHETIC_SIGNAL_LOG_RX = /^(?:Signal Head #\d+\s*:\s*ID=|Local CV \([^)]+\):)/i;
 const HEADER_COL_TECH_BLOCKLIST = new Set([
   'source document',
   'document path',
@@ -40,9 +47,15 @@ const HEADER_COL_TECH_BLOCKLIST = new Set([
   'image path',
   'image file',
   'image dimensions',
+  'image width',
+  'image height',
   'ocr engine',
   'ocr confidence',
+  'ocr text',
+  'raw ocr',
+  'raw text',
   'vision engine',
+  'vision provider',
   'bbox',
   'bbox coords',
   'bbox coordinates',
@@ -52,12 +65,48 @@ const HEADER_COL_TECH_BLOCKLIST = new Set([
   'internal id',
   'debug log',
   'processing log',
+  'processing time ms',
+  'stage timings',
+  'stage timings ms',
+  'row group id',
+  'session id',
+  'job id',
+  'table index',
+  'extraction method',
+  'source origin',
+  'source ref',
+  'content hash',
+  'sha256',
+  'mime type',
+  'file size',
+  'file type',
+  'sharpness score',
+  'skew angle',
+  'skew angle deg',
+  'scale factor',
+  'brightness mean',
+  'contrast spread',
+  'detected lenses',
+  'detected boards',
+  'worker id',
+  'vector id',
+  'chunk index',
+  'embedding dim',
+  'traceback',
+  'debug',
 ]);
 
-function isTechnicalMetadataHeader(header: string): boolean {
-  const lower = header.trim().toLowerCase();
+const RAW_INTERNAL_KEY_RX =
+  /^(?:document_id|record_id|row_group_id|session_id|job_id|vector_id|worker_id|duplicate_of_document_id|table_index|documentId|recordId|rowGroupId|sessionId|jobId|vectorId|workerId|storedPath|filePath|imageUrl|imagePath|ocrEngine|ocrConfidence|ocrText|rawOcr|rawText|extractionMethod|sourceOrigin|sourceRef|processingTimeMs|stageTimingsMs|sharpnessScore|skewAngle(?:Deg)?|detectedLenses|detectedBoards|contentHash|fileSize|mimeType)$/;
+
+export function isTechnicalMetadataHeader(header: string): boolean {
+  const raw = header.trim();
+  if (!raw) return true;
+  if (RAW_INTERNAL_KEY_RX.test(raw) || RAW_INTERNAL_KEY_RX.test(raw.toLowerCase())) return true;
+  const lower = raw.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  if (!lower) return true;
   if (HEADER_COL_TECH_BLOCKLIST.has(lower)) return true;
-  return /^(?:bbox(?:\s*coord(?:s|inates)?)?|bounding\s*box|ocr\s*(?:engine|log|metadata|confidence)|(?:file|stored|temp|image)\s*(?:path|url|location)|debug\s*log)$/i.test(
+  return /^(?:bbox(?:\s*coord(?:s|inates)?)?|bounding\s*box|ocr\s*(?:engine|log|metadata|confidence|text)|raw\s*(?:ocr|text)|(?:file|stored|temp|image|original\s*image)\s*(?:path|url|location|width|height|size|type)|(?:row\s*group|session|job|vector|worker|internal)\s*id|(?:extraction|vision)\s*(?:method|provider|engine)|(?:content|file)\s*hash|sha256|mime\s*type|processing\s*time(?:\s*ms)?|stage\s*timings(?:\s*ms)?|sharpness\s*score|skew\s*angle(?:\s*deg)?|scale\s*factor|brightness\s*mean|contrast\s*spread|detected\s*(?:lenses|boards)|chunk\s*(?:index|type)|embedding\s*dim|source\s*(?:origin|ref)|x0|y0|x1|y1|cx|cy|debug(?:\s*log)?|traceback)$/i.test(
     lower
   );
 }
@@ -65,13 +114,17 @@ function isTechnicalMetadataHeader(header: string): boolean {
 export function isForbiddenCellArtifact(val: string): boolean {
   const s = String(val ?? '').trim();
   if (!s) return false;
-  if (/^(?:https?:\/\/|file:\/\/|blob:|data:)\S+/i.test(s)) return true;
-  if (/^(?:\/)?(?:tmp|app|var|home|outputs|uploads|usr|etc)\//i.test(s)) return true;
-  if (/^[A-Za-z]:\\(?:Users|Windows|Temp|app)/i.test(s)) return true;
-  if (/^[\w.-]+\.(?:png|jpe?g|webp|bmp|tiff?|svg)$/i.test(s)) return true;
+  if (/^(?:https?:\/\/|file:\/\/|blob:|ftp:\/\/|data:)\S+/i.test(s)) return true;
+  if (/^(?:\/)?(?:tmp|app|var|home|Users|mnt|opt|srv|root|data|outputs|uploads|usr|etc|private|backend|workbooks|datasets|windows_excel_agent)\//i.test(s)) return true;
+  if (/^[A-Za-z]:\\[^\s]+/i.test(s)) return true;
+  if (/^[\w.-]+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)$/i.test(s)) return true;
   if (SYNTHETIC_SIGNAL_LOG_RX.test(s)) return true;
+  if (INTERNAL_ENGINE_NAME_RX.test(s) && s.replace(INTERNAL_ENGINE_NAME_RX, '').trim().length < 4) return true;
+  if (/^[│┃┆┇┊┋┌┐└┘├┤┬┴┼─━═╔╗╚╝╠╣╦╩╬\s|+.~_-]{2,}$/.test(s) && !/^[-+]?\d/.test(s) && s !== '-') return true;
   if (
-    /^(?:\[(?:DEBUG|OCR|LOG|TRACE|INFO)\]|ocr_engine\s*[:=]|stored_path\s*[:=]|image_url\s*[:=]|bbox\s*[:=])/i.test(s)
+    /^(?:%OCR_LINE:|\[(?:DEBUG|OCR|CV|LOG|TRACE|INFO|WARN|ERR|BBOX|PATH|FILE)[^\]]*\]|(?:DEBUG|TRACE|LOG|WARN)\s*:|(?:ocr_engine|ocr_confidence|ocr_text|raw_ocr|raw_text|stored_path|file_path|image_url|image_path|image_width|image_height|vision_provider|detection_meta|bbox|bounding_box|row_group_id|session_id|document_id|record_id|job_id|extraction_method|source_origin|source_ref|content_hash|sha256|processing_time_ms|stage_timings_ms|sharpness_score|skew_angle|traceback)\s*[:=])/i.test(
+      s
+    )
   ) {
     return true;
   }
@@ -101,8 +154,19 @@ export function cleanBusinessText(raw: unknown): { text: string; strippedCount: 
   s = s.replace(/[\uFFFD\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ');
   if (s !== beforeCtrl) strippedCount++;
 
-  // Strip embedded URLs & local/temp file paths & image filenames & OCR debug logs
-  const replacers: RegExp[] = [URL_ANY_RX, UNIX_PATH_RX, WIN_PATH_RX, IMAGE_FILENAME_RX, TECH_LOG_KV_RX];
+  // Strip embedded URLs, file paths, image filenames, OCR/CV telemetry, engine IDs, pixel dims, bbox JSON/arrays
+  const replacers: RegExp[] = [
+    URL_ANY_RX,
+    UNIX_PATH_RX,
+    WIN_PATH_RX,
+    IMAGE_FILENAME_RX,
+    TECH_LOG_KV_RX,
+    INTERNAL_ENGINE_NAME_RX,
+    LOG_PREFIX_RX,
+    PIXEL_DIM_RX,
+    JSON_BBOX_OBJ_RX,
+    BBOX_ARRAY_RX,
+  ];
   for (const rx of replacers) {
     const next = s.replace(rx, ' ');
     if (next !== s) {
@@ -112,7 +176,7 @@ export function cleanBusinessText(raw: unknown): { text: string; strippedCount: 
   }
 
   // Strip bracketed debug markers e.g. [OCR 82%] or [bbox: 10,20,30,40]
-  const nextBracket = s.replace(/\[(?:OCR|CV|DEBUG|LOG|BBOX|PATH|FILE)[^\]]*\]/gi, ' ');
+  const nextBracket = s.replace(/\[(?:OCR|CV|DEBUG|LOG|BBOX|PATH|FILE|TRACE|INFO|WARN|ERR)[^\]]*\]/gi, ' ');
   if (nextBracket !== s) {
     strippedCount++;
     s = nextBracket;
@@ -120,9 +184,11 @@ export function cleanBusinessText(raw: unknown): { text: string; strippedCount: 
 
   // Normalize stray pipe/box-drawing OCR debris and excessive whitespace
   s = s
-    .replace(/[│┃┆┇┊┋]/g, ' ')
+    .replace(/[│┃┆┇┊┋┌┐└┘├┤┬┴┼─━═╔╗╚╝╠╣╦╩╬]/g, ' ')
+    .replace(/\s*\|\s*(?:\|\s*)+/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[\s|;:,.-]+(?=[A-Za-z0-9$€£₹(])/, (m) => (m.includes('-') && /^\s*-\d/.test(s) ? '-' : ''))
+    .replace(/[\s|;:,]+$/, '')
     .trim();
 
   // Avoid leaving orphan empty punctuation after stripping
@@ -138,10 +204,13 @@ export function isNoiseOrBannerLine(line: string): boolean {
   if (!s) return true;
   if (SYNTHETIC_SIGNAL_LOG_RX.test(s)) return true;
   if (/^page\s+\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(s)) return true;
-  if (/^(?:confidential|internal\s+use\s+only|generated\s+(?:by|on|at)|printed\s+on|exported\s+from)\b/i.test(s)) {
+  if (/^(?:confidential|internal\s+use\s+only|generated\s+(?:by|on|at)|printed\s+on|exported\s+from|scanned\s+(?:by|with))\b/i.test(s)) {
     return true;
   }
-  if (/^[-=_*.\s|+]{3,}$/.test(s)) return true;
+  if (/^(?:ocr\s*confidence|processing\s*time|stage\s*timings|tesseract|extraction\s*method)\b/i.test(s)) {
+    return true;
+  }
+  if (/^[-=_*.\s|+│┃─═]{3,}$/.test(s)) return true;
   if (isForbiddenCellArtifact(s)) return true;
   return false;
 }
@@ -531,10 +600,18 @@ export function buildEnterpriseRecords(params: {
       });
     }
 
+    const cleanSourceLabel = cleanBusinessText(sourceLabel).text || 'Extracted Record';
     for (const c of withStatus) {
+      const resolvedField = resolveAlias(cleanBusinessText(c.field).text || c.field);
+      if (!resolvedField || isTechnicalMetadataHeader(resolvedField)) {
+        artifactsRemoved += 1;
+        continue;
+      }
       const cleanedValRes = cleanBusinessText(c.value);
-      artifactsRemoved += cleanedValRes.strippedCount;
-      const valOut = cleanedValRes.text || (c.field === 'Validation Status' ? overallBizStatus : '');
+      const cleanedUnitRes = cleanBusinessText(c.unit || '');
+      const cleanedNoteRes = cleanBusinessText(c.note || '');
+      artifactsRemoved += cleanedValRes.strippedCount + cleanedUnitRes.strippedCount;
+      const valOut = cleanedValRes.text || (resolvedField === 'Validation Status' ? overallBizStatus : '');
       const vs: ExtractedDataRecord['validation_status'] =
         c.vStatus || (overallBizStatus === 'VERIFIED' ? 'valid' : 'needs_review');
       records.push({
@@ -542,16 +619,16 @@ export function buildEnterpriseRecords(params: {
         document_id: documentId,
         session_id: sessionId,
         row_group_id: groupId,
-        field_name: resolveAlias(c.field),
+        field_name: resolvedField,
         value: valOut,
-        unit: c.unit || '',
+        unit: cleanedUnitRes.text,
         category: categoryTag,
         page_number: pageNum,
         confidence: Number((c.confidence ?? 0.91).toFixed(3)),
         validation_status: vs,
-        validation_note: c.note || '',
+        validation_note: cleanedNoteRes.text,
         is_approved: vs === 'valid',
-        source_ref: sourceLabel,
+        source_ref: cleanSourceLabel,
         source_origin: c.origin || (vs === 'needs_review' ? 'uncertain' : 'document_extracted'),
         reference_dataset_id: null,
         synced_to_excel: false,
@@ -1300,3 +1377,491 @@ export function deduplicateBusinessRowGroups(records: ExtractedDataRecord[]): {
 
   return { records: kept, duplicatesRemoved };
 }
+
+export interface PostExtractionCleaningReport {
+  records_in: number;
+  records_out: number;
+  rows_removed: number;
+  technical_columns_stripped: number;
+  artifacts_removed_count: number;
+  duplicates_removed_count: number;
+  metadata_fields_sanitized: number;
+}
+
+export function sanitizeDocumentMetadata(metadata?: Record<string, string> | null): Record<string, string> {
+  if (!metadata || typeof metadata !== 'object') return {};
+  const cleaned: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(metadata)) {
+    const res = validateExtractedDictionaryEntry(rawKey, rawVal);
+    if (!res.valid || typeof res.cleanValue !== 'string') continue;
+    cleaned[res.cleanKey] = res.cleanValue;
+  }
+  return cleaned;
+}
+
+export function sanitizeWorksheetTitleBanner<
+  T extends { title: string; documentName?: string; category?: string; subtitle?: string }
+>(banner?: T | null): T | null {
+  if (!banner) return null;
+  const cleanTitle = cleanBusinessText(banner.title).text || 'EXTRACTED BUSINESS REPORT';
+  const cleanCat = banner.category ? cleanBusinessText(banner.category).text : undefined;
+  const cleanSub = banner.subtitle ? cleanBusinessText(banner.subtitle).text : undefined;
+  let cleanDocName = banner.documentName ? String(banner.documentName).trim() : undefined;
+  if (cleanDocName) {
+    // Strip directory paths cleanly while preserving human-readable filename (e.g. invoice_01.pdf, SIG_201_red.png)
+    cleanDocName = cleanDocName.replace(/^[A-Za-z]:\\(?:[^\\]+\\)*/i, '').replace(/^\/?(?:[^/]+\/)+/, '').trim();
+    cleanDocName = cleanDocName.replace(/[\uFFFD\x00-\x1F\x7F]/g, '').trim();
+    if (/^(?:https?:\/\/|file:\/\/|blob:|data:)/i.test(cleanDocName)) cleanDocName = '';
+  }
+  return {
+    ...banner,
+    title: cleanTitle,
+    ...(cleanDocName ? { documentName: cleanDocName } : {}),
+    ...(cleanCat ? { category: cleanCat } : {}),
+    ...(cleanSub ? { subtitle: cleanSub } : { subtitle: undefined }),
+  };
+}
+
+/**
+ * Strict Post-Extraction Cleaning Gate (Firewall before Persistence / RAG / Excel Generation)
+ * - Strips technical metadata fields (ocr_engine, stored_path, bbox, row_group_id, file_path, etc.)
+ * - Scrubs embedded URLs, filesystem paths, CV coordinates, debug markers, and broken OCR characters
+ * - Drops collapsed empty/noise-only row groups while preserving explicit Empty Document Notice placeholders
+ * - Deduplicates identical business rows and sanitizes document metadata & tables
+ */
+export function enforceStrictPostExtractionCleaning(params: {
+  records: ExtractedDataRecord[];
+  metadata?: Record<string, string> | null;
+  tables?: ExtractedTableRecord[];
+}): {
+  records: ExtractedDataRecord[];
+  metadata: Record<string, string>;
+  tables: ExtractedTableRecord[];
+  report: PostExtractionCleaningReport;
+} {
+  const rawRecords = Array.isArray(params.records) ? params.records : [];
+  let artifactsRemoved = 0;
+  let techColsStripped = 0;
+  let rowsRemoved = 0;
+
+  const cleanedTblRes = cleanExtractedTables(Array.isArray(params.tables) ? params.tables : []);
+  artifactsRemoved += cleanedTblRes.artifactsRemoved;
+
+  const rawMeta = params.metadata || {};
+  const cleanMeta = sanitizeDocumentMetadata(rawMeta);
+  const metadataFieldsSanitized = Object.keys(rawMeta).reduce((cnt, k) => {
+    const ck = cleanBusinessText(k).text;
+    const rawV = String(rawMeta[k] ?? '').trim();
+    const cleanV = ck ? cleanMeta[ck] ?? '' : '';
+    return cnt + (cleanV !== rawV ? 1 : 0);
+  }, 0);
+
+  const byGroup = new Map<string, ExtractedDataRecord[]>();
+  const groupOrder: string[] = [];
+
+  for (const rec of rawRecords) {
+    const cleanField = cleanBusinessText(rec.field_name).text;
+    if (!cleanField || isTechnicalMetadataHeader(cleanField)) {
+      techColsStripped += 1;
+      artifactsRemoved += 1;
+      continue;
+    }
+
+    const valRes = cleanBusinessText(rec.value);
+    const unitRes = cleanBusinessText(rec.unit || '');
+    const noteRes = cleanBusinessText(rec.validation_note || '');
+    const refRes = cleanBusinessText(rec.source_ref || '');
+    artifactsRemoved += valRes.strippedCount + unitRes.strippedCount;
+
+    const sanitizedRec: ExtractedDataRecord = {
+      ...rec,
+      field_name: cleanField,
+      value: valRes.text,
+      unit: unitRes.text,
+      validation_note: noteRes.text,
+      source_ref: refRes.text || 'Extracted Record',
+    };
+
+    const gid = sanitizedRec.row_group_id || `rec_${sanitizedRec.id}`;
+    if (!byGroup.has(gid)) {
+      byGroup.set(gid, []);
+      groupOrder.push(gid);
+    }
+    byGroup.get(gid)!.push(sanitizedRec);
+  }
+
+  const keptRecords: ExtractedDataRecord[] = [];
+  for (const gid of groupOrder) {
+    const grp = byGroup.get(gid)!;
+    const businessCells = grp.filter(
+      (r) => !/^(validation status|record number)$/i.test(r.field_name.trim())
+    );
+    const isEmptyDocNotice = businessCells.some((r) =>
+      /no structured business records detected/i.test(r.value)
+    );
+    const hasMeaningfulValue = businessCells.some((r) => {
+      const v = r.value.trim();
+      if (!v) return false;
+      if (v === 'NOT_DETECTED' && businessCells.every((c) => !c.value.trim() || c.value.trim() === 'NOT_DETECTED')) {
+        return false;
+      }
+      return !isNoiseOrBannerLine(v);
+    });
+
+    if (!hasMeaningfulValue && !isEmptyDocNotice) {
+      rowsRemoved += 1;
+      continue;
+    }
+    keptRecords.push(...grp);
+  }
+
+  const deduped = deduplicateBusinessRowGroups(keptRecords);
+  rowsRemoved += deduped.duplicatesRemoved;
+
+  return {
+    records: deduped.records,
+    metadata: cleanMeta,
+    tables: cleanedTblRes.tables,
+    report: {
+      records_in: rawRecords.length,
+      records_out: deduped.records.length,
+      rows_removed: rowsRemoved,
+      technical_columns_stripped: techColsStripped,
+      artifacts_removed_count: artifactsRemoved,
+      duplicates_removed_count: deduped.duplicatesRemoved,
+      metadata_fields_sanitized: metadataFieldsSanitized,
+    },
+  };
+}
+
+/**
+ * Last-mile Excel Firewall operating directly on wide headers + rows + cellWarnings + titleBanner
+ * immediately before ExcelJS workbook generation or Microsoft Graph Excel Online sync.
+ */
+export function sanitizeWideDatasetForExcel<
+  B extends { title: string; documentName?: string; category?: string; subtitle?: string }
+>(params: {
+  headers: string[];
+  rows: Array<Record<string, string>>;
+  cellWarnings?: Record<string, string>;
+  titleBanner?: B | null;
+}): {
+  headers: string[];
+  rows: Array<Record<string, string>>;
+  cellWarnings: Record<string, string>;
+  titleBanner: B | null;
+  strippedHeaders: string[];
+  artifactsRemoved: number;
+  rowsRemoved: number;
+} {
+  const cleanHeaders: string[] = [];
+  const headerMapping = new Map<string, string>();
+  const strippedHeaders: string[] = [];
+  let artifactsRemoved = 0;
+
+  for (const rawHdr of params.headers || []) {
+    const hdrRes = cleanBusinessText(rawHdr);
+    artifactsRemoved += hdrRes.strippedCount;
+    const cleanHdr = hdrRes.text;
+    if (!cleanHdr || isTechnicalMetadataHeader(cleanHdr)) {
+      strippedHeaders.push(rawHdr);
+      artifactsRemoved += 1;
+      continue;
+    }
+    if (!cleanHeaders.includes(cleanHdr)) {
+      cleanHeaders.push(cleanHdr);
+    }
+    headerMapping.set(rawHdr, cleanHdr);
+  }
+
+  const sanitizedRows: Array<Record<string, string>> = [];
+  const seenRowFingerprints = new Set<string>();
+  const oldToNewRowIdx = new Map<number, number>();
+  let rowsRemoved = 0;
+
+  for (let rIdx = 0; rIdx < (params.rows || []).length; rIdx++) {
+    const rawRow = params.rows[rIdx] || {};
+    const outRow: Record<string, string> = {};
+    for (const h of cleanHeaders) outRow[h] = '';
+
+    for (const [origHdr, cleanHdr] of headerMapping.entries()) {
+      if (!(origHdr in rawRow)) continue;
+      const cellRes = cleanBusinessText(rawRow[origHdr] ?? '');
+      artifactsRemoved += cellRes.strippedCount;
+      if (cellRes.text && !outRow[cleanHdr]) {
+        outRow[cleanHdr] = cellRes.text;
+      }
+    }
+
+    const bizEntries = cleanHeaders
+      .filter((h) => !/^(validation status|record number)$/i.test(h))
+      .map((h) => outRow[h] || '');
+    const isEmptyNotice = bizEntries.some((v) => /no structured business records detected/i.test(v));
+    const hasMeaningfulCell = bizEntries.some((v) => v && v !== 'NOT_DETECTED' && !isNoiseOrBannerLine(v));
+
+    if (!hasMeaningfulCell && !isEmptyNotice) {
+      rowsRemoved += 1;
+      continue;
+    }
+
+    const fp = cleanHeaders.map((h) => (outRow[h] || '').trim().toLowerCase()).join('\u001f');
+    if (fp && seenRowFingerprints.has(fp)) {
+      rowsRemoved += 1;
+      continue;
+    }
+    if (fp) seenRowFingerprints.add(fp);
+
+    const newIdx = sanitizedRows.length;
+    oldToNewRowIdx.set(rIdx, newIdx);
+    sanitizedRows.push(outRow);
+  }
+
+  const remappedWarnings: Record<string, string> = {};
+  if (params.cellWarnings) {
+    for (const [key, note] of Object.entries(params.cellWarnings)) {
+      const sep = key.indexOf(':');
+      if (sep <= 0) continue;
+      const oldIdx = Number(key.slice(0, sep));
+      const origHdr = key.slice(sep + 1);
+      const newIdx = oldToNewRowIdx.get(oldIdx);
+      const mappedHdr = headerMapping.get(origHdr) || cleanBusinessText(origHdr).text;
+      const cleanNote = cleanBusinessText(note).text;
+      if (newIdx !== undefined && mappedHdr && cleanNote && !isTechnicalMetadataHeader(mappedHdr)) {
+        remappedWarnings[`${newIdx}:${mappedHdr}`] = cleanNote;
+      }
+    }
+  }
+
+  return {
+    headers: cleanHeaders,
+    rows: sanitizedRows,
+    cellWarnings: remappedWarnings,
+    titleBanner: sanitizeWorksheetTitleBanner(params.titleBanner ?? null),
+    strippedHeaders,
+    artifactsRemoved,
+    rowsRemoved,
+  };
+}
+
+export interface DictionarySanitizationReport {
+  keys_inspected: number;
+  keys_stripped: number;
+  image_references_stripped: number;
+  ocr_artifacts_stripped: number;
+  technical_metadata_stripped: number;
+  empty_entries_removed: number;
+}
+
+const IMAGE_REFERENCE_KEY_RX =
+  /^(?:image(?:_?(?:url|path|uri|src|file|ref|refs|width|height|dims|dimensions|data|blob|hash|preview|thumbnail))?|img(?:_?(?:url|path|src|file))?|page_?images?|thumbnail(?:_?url|_?path)?|cropped_?image|annotated_?image|screenshot|snapshot)$/i;
+
+function isImageReferenceKey(key: string): boolean {
+  const norm = key.trim().replace(/[\s-]+/g, '_');
+  return IMAGE_REFERENCE_KEY_RX.test(norm);
+}
+
+function isImageReferenceValue(val: string): boolean {
+  const s = val.trim();
+  if (!s) return false;
+  if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(s)) return true;
+  if (/^(?:https?:\/\/|file:\/\/|blob:)\S+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)(?:\?\S*)?$/i.test(s)) return true;
+  if (/^(?:[A-Za-z]:\\|\/)[^\s]+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)$/i.test(s)) return true;
+  if (/^[\w.-]+\.(?:png|jpe?g|webp|bmp|tiff?|svg|gif)$/i.test(s)) return true;
+  return false;
+}
+
+function sanitizeDictionaryValueRecursive(
+  val: unknown,
+  report: DictionarySanitizationReport
+): unknown {
+  if (val === null || val === undefined) return undefined;
+
+  if (typeof val === 'number' || typeof val === 'boolean') {
+    return val;
+  }
+
+  if (typeof val === 'string') {
+    if (isImageReferenceValue(val)) {
+      report.image_references_stripped += 1;
+      return undefined;
+    }
+    const cleaned = cleanBusinessText(val);
+    if (cleaned.strippedCount > 0) {
+      report.ocr_artifacts_stripped += cleaned.strippedCount;
+    }
+    if (!cleaned.text || isForbiddenCellArtifact(cleaned.text) || isNoiseOrBannerLine(cleaned.text)) {
+      report.empty_entries_removed += 1;
+      return undefined;
+    }
+    return cleaned.text;
+  }
+
+  if (Array.isArray(val)) {
+    const outArr: unknown[] = [];
+    const seenPrimitives = new Set<string>();
+    for (const item of val) {
+      const cleanedItem = sanitizeDictionaryValueRecursive(item, report);
+      if (cleanedItem === undefined) continue;
+      if (typeof cleanedItem === 'string' || typeof cleanedItem === 'number' || typeof cleanedItem === 'boolean') {
+        const key = `${typeof cleanedItem}:${String(cleanedItem).trim().toLowerCase()}`;
+        if (seenPrimitives.has(key)) continue;
+        seenPrimitives.add(key);
+      }
+      outArr.push(cleanedItem);
+    }
+    return outArr.length > 0 ? outArr : undefined;
+  }
+
+  if (typeof val === 'object') {
+    const nested = sanitizeExtractedDocumentDictionary(val as Record<string, unknown>, report);
+    return Object.keys(nested.dictionary).length > 0 ? nested.dictionary : undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates and sanitizes a single key-value entry from an AI-extracted document dictionary
+ * before Excel formatting. Rejects technical metadata keys, image reference keys/URLs,
+ * and scrubs OCR artifacts from values.
+ */
+export function validateExtractedDictionaryEntry(
+  key: string,
+  value: unknown,
+  sharedReport?: DictionarySanitizationReport
+): {
+  valid: boolean;
+  cleanKey: string;
+  cleanValue: unknown;
+  reason?: string;
+} {
+  const report: DictionarySanitizationReport = sharedReport || {
+    keys_inspected: 0,
+    keys_stripped: 0,
+    image_references_stripped: 0,
+    ocr_artifacts_stripped: 0,
+    technical_metadata_stripped: 0,
+    empty_entries_removed: 0,
+  };
+  report.keys_inspected += 1;
+
+  const cleanKeyRes = cleanBusinessText(key);
+  const cleanKey = cleanKeyRes.text;
+  if (cleanKeyRes.strippedCount > 0) {
+    report.ocr_artifacts_stripped += cleanKeyRes.strippedCount;
+  }
+
+  if (!cleanKey) {
+    report.keys_stripped += 1;
+    report.empty_entries_removed += 1;
+    return { valid: false, cleanKey: '', cleanValue: undefined, reason: 'empty_or_artifact_key' };
+  }
+
+  if (isImageReferenceKey(cleanKey) || isImageReferenceKey(key)) {
+    report.keys_stripped += 1;
+    report.image_references_stripped += 1;
+    return { valid: false, cleanKey, cleanValue: undefined, reason: 'image_reference_key' };
+  }
+
+  if (isTechnicalMetadataHeader(cleanKey) || isTechnicalMetadataHeader(key)) {
+    report.keys_stripped += 1;
+    report.technical_metadata_stripped += 1;
+    return { valid: false, cleanKey, cleanValue: undefined, reason: 'technical_metadata_key' };
+  }
+
+  const sanitizedVal = sanitizeDictionaryValueRecursive(value, report);
+  if (sanitizedVal === undefined) {
+    report.keys_stripped += 1;
+    return { valid: false, cleanKey, cleanValue: undefined, reason: 'empty_or_forbidden_value' };
+  }
+
+  return { valid: true, cleanKey, cleanValue: sanitizedVal };
+}
+
+/**
+ * Validates and deeply sanitizes an AI-extracted document dictionary (nested objects, arrays,
+ * tables, line items, and scalar attributes), removing all OCR artifacts, image references,
+ * filesystem paths, bounding boxes, and technical metadata prior to Excel formatting.
+ */
+export function sanitizeExtractedDocumentDictionary<T extends Record<string, unknown>>(
+  docDict: T | null | undefined,
+  sharedReport?: DictionarySanitizationReport
+): {
+  dictionary: Record<string, unknown>;
+  telemetry: DictionarySanitizationReport;
+} {
+  const telemetry: DictionarySanitizationReport = sharedReport || {
+    keys_inspected: 0,
+    keys_stripped: 0,
+    image_references_stripped: 0,
+    ocr_artifacts_stripped: 0,
+    technical_metadata_stripped: 0,
+    empty_entries_removed: 0,
+  };
+
+  if (!docDict || typeof docDict !== 'object' || Array.isArray(docDict)) {
+    return { dictionary: {}, telemetry };
+  }
+
+  const cleanedDict: Record<string, unknown> = {};
+  for (const [rawKey, rawVal] of Object.entries(docDict)) {
+    const res = validateExtractedDictionaryEntry(rawKey, rawVal, telemetry);
+    if (!res.valid) continue;
+    cleanedDict[res.cleanKey] = res.cleanValue;
+  }
+
+  return { dictionary: cleanedDict, telemetry };
+}
+
+/**
+ * Validation gate asserting an extracted dictionary contains no residual OCR artifacts,
+ * image references, filesystem paths, or technical metadata before entering the Excel formatter.
+ */
+export function assertCleanExcelDictionary(docDict: Record<string, unknown>): {
+  valid: boolean;
+  violations: string[];
+} {
+  const violations: string[] = [];
+
+  const scan = (node: unknown, pathPrefix: string) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      if (isImageReferenceValue(node)) {
+        violations.push(`${pathPrefix}: residual image reference`);
+        return;
+      }
+      if (isForbiddenCellArtifact(node)) {
+        violations.push(`${pathPrefix}: forbidden OCR/path/metadata artifact`);
+        return;
+      }
+      const cleaned = cleanBusinessText(node);
+      if (cleaned.strippedCount > 0) {
+        violations.push(`${pathPrefix}: embedded OCR/path/CV artifact`);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => scan(item, `${pathPrefix}[${idx}]`));
+      return;
+    }
+    if (typeof node === 'object') {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        const keyPath = pathPrefix ? `${pathPrefix}.${k}` : k;
+        if (isImageReferenceKey(k)) {
+          violations.push(`${keyPath}: forbidden image reference key`);
+          continue;
+        }
+        if (isTechnicalMetadataHeader(k)) {
+          violations.push(`${keyPath}: forbidden technical metadata key`);
+          continue;
+        }
+        scan(v, keyPath);
+      }
+    }
+  };
+
+  scan(docDict, '');
+  return { valid: violations.length === 0, violations };
+}
+
+

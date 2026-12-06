@@ -3,7 +3,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { ConfidentialClientApplication, CryptoProvider, type INetworkModule } from '@azure/msal-node';
-import { cleanBusinessText, isForbiddenCellArtifact } from './dataCleaner.ts';
+import {
+  assertCleanExcelDictionary,
+  cleanBusinessText,
+  enforceStrictPostExtractionCleaning,
+  isForbiddenCellArtifact,
+  isTechnicalMetadataHeader,
+  sanitizeDocumentMetadata,
+  sanitizeExtractedDocumentDictionary,
+  sanitizeWideDatasetForExcel,
+  sanitizeWorksheetTitleBanner,
+} from './dataCleaner.ts';
 import type { ExtractedDataRecord, PersistentStore, RailwaySignalRecord, RealtimeSignalEventRecord } from './store.ts';
 
 export interface SheetInspection {
@@ -687,19 +697,21 @@ export function recordsToWideRows(records: ExtractedDataRecord[]): {
   headers: string[];
   rows: Array<Record<string, string>>;
 } {
+  const strict = enforceStrictPostExtractionCleaning({ records });
   const groups = new Map<string, Record<string, string>>();
   const headerOrder: string[] = [];
   const headerSet = new Set<string>();
 
-  for (const rec of records) {
+  for (const rec of strict.records) {
     if (rec.validation_status === 'rejected') continue;
+    const colName = cleanBusinessText(rec.field_name).text || rec.field_name.trim() || 'Field';
+    if (!colName || isTechnicalMetadataHeader(colName)) continue;
     const gid = rec.row_group_id || `rec_${rec.id}`;
     let rowObj = groups.get(gid);
     if (!rowObj) {
       rowObj = {};
       groups.set(gid, rowObj);
     }
-    const colName = rec.field_name.trim() || 'Field';
     const rawCombined = rec.unit ? `${rec.value} ${rec.unit}`.trim() : rec.value;
     const formattedVal = scrubForbiddenCellText(rawCombined);
     if (!headerSet.has(colName)) {
@@ -709,9 +721,14 @@ export function recordsToWideRows(records: ExtractedDataRecord[]): {
     rowObj[colName] = formattedVal;
   }
 
-  return {
+  const sanitized = sanitizeWideDatasetForExcel({
     headers: headerOrder,
     rows: Array.from(groups.values()),
+  });
+
+  return {
+    headers: sanitized.headers,
+    rows: sanitized.rows,
   };
 }
 
@@ -1130,15 +1147,26 @@ export async function writeRowsToWorkbook(params: {
     const {
       filePath,
       worksheetName,
-      sourceHeaders,
-      rows,
+      sourceHeaders: rawSourceHeaders,
+      rows: rawRows,
       columnMapping,
       duplicateHandling = 'update_existing',
       createMissingColumns = true,
       skillStyling,
-      cellWarnings = {},
-      titleBanner,
+      cellWarnings: rawCellWarnings = {},
+      titleBanner: rawTitleBanner,
     } = params;
+
+    const sanitizedPayload = sanitizeWideDatasetForExcel({
+      headers: rawSourceHeaders,
+      rows: rawRows,
+      cellWarnings: rawCellWarnings,
+      titleBanner: rawTitleBanner ?? null,
+    });
+    const sourceHeaders = sanitizedPayload.headers;
+    const rows = sanitizedPayload.rows;
+    const cellWarnings = sanitizedPayload.cellWarnings;
+    const titleBanner = sanitizedPayload.titleBanner;
 
     try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -1439,14 +1467,20 @@ export async function updateWorkbookBuffer(params: {
       });
     }
 
+    const sanitizedUpdate = sanitizeWideDatasetForExcel({
+      headers: params.sourceHeaders,
+      rows: params.rows,
+      titleBanner: params.titleBanner ?? null,
+    });
+
     const res = await writeRowsToWorkbook({
       filePath: tmpFile,
       worksheetName: targetSheet,
-      sourceHeaders: params.sourceHeaders,
-      rows: params.rows,
+      sourceHeaders: sanitizedUpdate.headers,
+      rows: sanitizedUpdate.rows,
       duplicateHandling: params.duplicateHandling || 'update_existing',
       createMissingColumns: true,
-      titleBanner: params.titleBanner ?? null,
+      titleBanner: sanitizedUpdate.titleBanner,
     });
     const outBuf = fs.readFileSync(tmpFile);
     return {
@@ -1471,13 +1505,15 @@ export async function buildXlsxBufferFromRecords(
   titleBanner?: WorksheetTitleBanner | null
 ): Promise<Buffer> {
   const { headers, rows } = recordsToWideRows(records);
+  const cleanBanner = sanitizeWorksheetTitleBanner(titleBanner ?? null);
+  const cleanMeta = sanitizeDocumentMetadata(documentMetadata);
   const wb = new ExcelJS.Workbook();
   const safeDataName = sheetName.slice(0, 31) || 'Extracted_Data';
   const ws = wb.addWorksheet(safeDataName);
   let headerRowNum = 1;
   if (headers.length > 0) {
-    if (titleBanner) {
-      headerRowNum = writeWorksheetTitleBanner(ws, titleBanner, headers.length, rows.length);
+    if (cleanBanner) {
+      headerRowNum = writeWorksheetTitleBanner(ws, cleanBanner, headers.length, rows.length);
     }
     const hRow = ws.getRow(headerRowNum);
     headers.forEach((h, idx) => {
@@ -1570,8 +1606,8 @@ export async function buildXlsxBufferFromRecords(
         ]);
       }
     }
-    if (documentMetadata && Object.keys(documentMetadata).length > 0) {
-      for (const [k, v] of Object.entries(documentMetadata)) {
+    if (Object.keys(cleanMeta).length > 0) {
+      for (const [k, v] of Object.entries(cleanMeta)) {
         if (v && String(v).trim()) {
           sumWs.addRow([k, String(v).trim(), 'Document header / financial metadata']);
         }
@@ -1582,6 +1618,105 @@ export async function buildXlsxBufferFromRecords(
 
   const arr = await wb.xlsx.writeBuffer();
   return Buffer.from(arr);
+}
+
+/**
+ * Validates and sanitizes an AI-extracted document dictionary before formatting
+ * its scalar summary attributes and tabular rows into an Excel workbook.
+ */
+export async function formatDocumentDictionaryToXlsxBuffer(
+  docDictionary: Record<string, unknown>,
+  options?: { sheetName?: string; titleBanner?: WorksheetTitleBanner | null }
+): Promise<{ buffer: Buffer; cleanDictionary: Record<string, unknown> }> {
+  const { dictionary: cleanDict } = sanitizeExtractedDocumentDictionary(docDictionary);
+  const check = assertCleanExcelDictionary(cleanDict);
+  if (!check.valid) {
+    throw new Error(`Sanitization gate rejected residual artifacts: ${check.violations.join('; ')}`);
+  }
+
+  const wb = new ExcelJS.Workbook();
+  const safeSheet = (options?.sheetName || 'Extracted_Data').slice(0, 31) || 'Extracted_Data';
+  const cleanBanner = sanitizeWorksheetTitleBanner(options?.titleBanner ?? null);
+
+  const scalarMeta: Array<[string, string]> = [];
+  const tableRows: Array<Record<string, string>> = [];
+
+  for (const [k, v] of Object.entries(cleanDict)) {
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const flatRow: Record<string, string> = {};
+          for (const [col, cellVal] of Object.entries(item as Record<string, unknown>)) {
+            if (cellVal !== undefined && cellVal !== null && typeof cellVal !== 'object') {
+              flatRow[col] = String(cellVal);
+            }
+          }
+          if (Object.keys(flatRow).length > 0) tableRows.push(flatRow);
+        }
+      }
+    } else if (v && typeof v === 'object') {
+      for (const [nk, nv] of Object.entries(v as Record<string, unknown>)) {
+        if (nv !== undefined && nv !== null && typeof nv !== 'object') {
+          scalarMeta.push([`${k} - ${nk}`, String(nv)]);
+        }
+      }
+    } else if (v !== undefined && v !== null) {
+      scalarMeta.push([k, String(v)]);
+    }
+  }
+
+  const rawHeaders = Array.from(new Set(tableRows.flatMap((r) => Object.keys(r))));
+  const sanitizedGrid = sanitizeWideDatasetForExcel({
+    headers: rawHeaders.length > 0 ? rawHeaders : ['Field', 'Value'],
+    rows:
+      rawHeaders.length > 0
+        ? tableRows
+        : scalarMeta.map(([Field, Value]) => ({ Field, Value })),
+    titleBanner: cleanBanner,
+  });
+
+  const ws = wb.addWorksheet(safeSheet);
+  let headerRowNum = 1;
+  if (sanitizedGrid.titleBanner) {
+    headerRowNum = writeWorksheetTitleBanner(
+      ws,
+      sanitizedGrid.titleBanner,
+      Math.max(1, sanitizedGrid.headers.length),
+      sanitizedGrid.rows.length
+    );
+  }
+  const hRow = ws.getRow(headerRowNum);
+  sanitizedGrid.headers.forEach((h, idx) => {
+    hRow.getCell(idx + 1).value = h;
+  });
+  hRow.commit();
+
+  let rNum = headerRowNum + 1;
+  for (const r of sanitizedGrid.rows) {
+    const added = ws.getRow(rNum++);
+    sanitizedGrid.headers.forEach((h, idx) => {
+      const typed = parseTypedExcelValue(h, r[h] ?? '');
+      added.getCell(idx + 1).value = typed.value;
+      if (typed.numFmt) added.getCell(idx + 1).numFmt = typed.numFmt;
+    });
+    added.commit();
+  }
+
+  if (sanitizedGrid.headers.length > 0) {
+    applyProfessionalSheetStyling(ws, sanitizedGrid.headers, { headerRowNum });
+  }
+
+  if (rawHeaders.length > 0 && scalarMeta.length > 0) {
+    const metaWs = wb.addWorksheet('Document_Details');
+    metaWs.addRow(['Attribute', 'Value']);
+    for (const [k, v] of scalarMeta) {
+      metaWs.addRow([k, v]);
+    }
+    applyProfessionalSheetStyling(metaWs, ['Attribute', 'Value'], { headerRowNum: 1 });
+  }
+
+  const outBuf = await wb.xlsx.writeBuffer();
+  return { buffer: Buffer.from(outBuf), cleanDictionary: cleanDict };
 }
 
 export async function syncAppRecordsFromWorkbook(params: {
@@ -2473,8 +2608,10 @@ export async function buildSignalMasterWorkbookBuffer(
     margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.25, footer: 0.25 },
   };
 
+  const cleanReportTitle =
+    scrubForbiddenCellText(options.title || '') || 'RAILWAY SIGNAL TELEMETRY & EXCEL ENGINEERING MASTER REPORT';
   const titleRow = dash.addRow([
-    options.title || 'RAILWAY SIGNAL TELEMETRY & EXCEL ENGINEERING MASTER REPORT',
+    cleanReportTitle,
     '',
     '',
     '',
@@ -2633,20 +2770,20 @@ export async function buildSignalMasterWorkbookBuffer(
   const logRows = sortedEvents.map((ev) => [
     ev.id,
     ev.captured_at,
-    ev.station_code,
-    ev.signal_id,
-    ev.track_circuit,
-    ev.signal_aspect,
-    ev.signal_status,
-    ev.visible_light_color,
+    scrubForbiddenCellText(ev.station_code) || ev.station_code,
+    scrubForbiddenCellText(ev.signal_id) || 'UNREAD',
+    scrubForbiddenCellText(ev.track_circuit),
+    scrubForbiddenCellText(ev.signal_aspect) || ev.signal_aspect,
+    scrubForbiddenCellText(ev.signal_status) || ev.signal_status,
+    scrubForbiddenCellText(ev.visible_light_color) || ev.visible_light_color,
     ev.illumination_status,
     ev.speed_limit_kmh,
     Number((ev.confidence_score || 0).toFixed(4)),
-    ev.source_mode,
+    scrubForbiddenCellText(ev.source_mode) || ev.source_mode,
     ev.alert_level,
-    ev.aspect_changed ? `YES (from ${ev.previous_aspect})` : 'NO',
+    ev.aspect_changed ? `YES (from ${scrubForbiddenCellText(ev.previous_aspect) || ev.previous_aspect})` : 'NO',
     ev.verification_status,
-    ev.safety_notice,
+    scrubForbiddenCellText(ev.safety_notice),
   ]);
 
   if (logRows.length > 0) {
@@ -2806,11 +2943,11 @@ export async function buildSignalMasterWorkbookBuffer(
   latestList.forEach((ev, idx) => {
     const rowNum = idx + 2;
     const r = matrixWs.addRow([
-      ev.station_code,
-      ev.signal_id,
-      ev.track_circuit,
-      ev.signal_aspect,
-      ev.previous_aspect,
+      scrubForbiddenCellText(ev.station_code) || ev.station_code,
+      scrubForbiddenCellText(ev.signal_id) || 'UNREAD',
+      scrubForbiddenCellText(ev.track_circuit),
+      scrubForbiddenCellText(ev.signal_aspect) || ev.signal_aspect,
+      scrubForbiddenCellText(ev.previous_aspect),
       ev.alert_level,
       ev.speed_limit_kmh,
       Number((ev.confidence_score || 0).toFixed(4)),
@@ -2852,14 +2989,14 @@ export async function buildSignalMasterWorkbookBuffer(
       const rNum = idx + 2;
       const mapped = mapSignalAspectFallback(sig.visible_light_color, sig.illumination_status);
       return [
-        sig.signal_id || 'UNREAD',
+        scrubForbiddenCellText(sig.signal_id) || 'UNREAD',
         sig.document_id,
         sig.signal_head_number,
-        sig.signal_type,
-        sig.signal_aspect || mapped.aspect,
-        sig.route_indication || sig.indicators || 'MAIN_LINE / NONE',
-        sig.subsidiary_signal || 'NONE',
-        (sig.marker_plates || []).join(', '),
+        scrubForbiddenCellText(sig.signal_type) || sig.signal_type,
+        scrubForbiddenCellText(sig.signal_aspect || mapped.aspect) || mapped.aspect,
+        scrubForbiddenCellText(sig.route_indication || sig.indicators || '') || 'MAIN_LINE / NONE',
+        scrubForbiddenCellText(sig.subsidiary_signal || '') || 'NONE',
+        (sig.marker_plates || []).map((m) => scrubForbiddenCellText(m)).filter(Boolean).join(', '),
         sig.recommended_speed_kmh ?? 0,
         sig.alert_level || 'CAUTION',
         sig.verification_status,
@@ -4761,12 +4898,19 @@ export class MicrosoftGraphExcelClient {
     const t0 = performance.now();
     const {
       sessionId,
-      sourceHeaders,
-      rows,
+      sourceHeaders: rawSourceHeaders,
+      rows: rawRows,
       worksheetNameOverride,
       duplicateHandling = 'update_existing',
       createMissingColumns = true,
     } = params;
+
+    const sanitizedOnline = sanitizeWideDatasetForExcel({
+      headers: rawSourceHeaders,
+      rows: rawRows,
+    });
+    const sourceHeaders = sanitizedOnline.headers;
+    const rows = sanitizedOnline.rows;
 
     const conn = this.store.state.onlineConnections[sessionId];
     const requestedSheet = (worksheetNameOverride || conn?.selected_worksheet_name || 'Extracted_Data').trim().slice(0, 31) || 'Extracted_Data';

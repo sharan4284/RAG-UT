@@ -1,6 +1,7 @@
 import path from 'node:path';
 import sharp from 'sharp';
 import type { DetectedBoard, DetectedLens } from './store.ts';
+import { cleanBusinessText } from './dataCleaner.ts';
 
 export interface RouteFeatherObservation {
   direction:
@@ -984,7 +985,7 @@ export async function analyzeRailwaySignalImage(
       number_of_visible_aspects: mainLenses.length,
       confidence_score: Number(avgConf.toFixed(3)),
       verification_status: 'REVIEW_REQUIRED',
-      extracted_text: extractedTextHint.slice(0, 200),
+      extracted_text: cleanBusinessText(extractedTextHint).text.slice(0, 200),
       signal_aspect: interpreted.signal_aspect,
       signal_status: interpreted.signal_status,
       ...(routeIndStr ? { route_indication: routeIndStr } : {}),
@@ -1023,7 +1024,7 @@ export async function analyzeRailwaySignalImage(
       number_of_visible_aspects: feather.lamp_count,
       confidence_score: feather.confidence,
       verification_status: 'REVIEW_REQUIRED',
-      extracted_text: extractedTextHint.slice(0, 200),
+      extracted_text: cleanBusinessText(extractedTextHint).text.slice(0, 200),
       signal_aspect: interpreted.signal_aspect,
       signal_status: interpreted.signal_status,
       route_indication: feather.direction,
@@ -1097,7 +1098,7 @@ export async function analyzeRailwaySignalImage(
       number_of_visible_aspects: 0,
       confidence_score: unlitConf,
       verification_status: 'REVIEW_REQUIRED',
-      extracted_text: extractedTextHint.slice(0, 200),
+      extracted_text: cleanBusinessText(extractedTextHint).text.slice(0, 200),
       signal_aspect: interpreted.signal_aspect,
       signal_status: interpreted.signal_status,
       recommended_speed_kmh: 0,

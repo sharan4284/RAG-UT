@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import {
   buildEnterpriseRecords,
   classifyEnterpriseCategory,
+  cleanBusinessText,
+  enforceStrictPostExtractionCleaning,
   isForbiddenCellArtifact as isForbiddenArtifactStrict,
+  sanitizeDocumentMetadata,
   type DataCleaningTelemetry,
 } from './dataCleaner.ts';
 import type {
@@ -622,7 +625,7 @@ export function extractStructuredRecordsWithTelemetry(params: {
   records: ExtractedDataRecord[];
   telemetry: DataCleaningTelemetry;
 } {
-  return buildEnterpriseRecords({
+  const built = buildEnterpriseRecords({
     documentId: params.documentId,
     sessionId: params.sessionId,
     filename: params.filename,
@@ -635,6 +638,16 @@ export function extractStructuredRecordsWithTelemetry(params: {
     columnAliasMap: params.columnAliasMap,
     nextRecordId: params.nextRecordId,
   });
+  const strict = enforceStrictPostExtractionCleaning({ records: built.records });
+  return {
+    records: strict.records,
+    telemetry: {
+      ...built.telemetry,
+      artifacts_removed_count: built.telemetry.artifacts_removed_count + strict.report.artifacts_removed_count,
+      noise_rows_removed_count: built.telemetry.noise_rows_removed_count + strict.report.rows_removed,
+      duplicates_removed_count: built.telemetry.duplicates_removed_count + strict.report.duplicates_removed_count,
+    },
+  };
 }
 
 export function extractStructuredRecords(params: {
@@ -705,8 +718,8 @@ export function extractDocumentMetadata(params: {
 
   for (const kv of params.keyValues || []) {
     const canon = mapCanonicalKey(kv.key);
-    const val = String(kv.value || '').trim();
-    if (canon && val && !isForbiddenCellArtifact(val) && !meta[canon]) {
+    const val = cleanBusinessText(kv.value).text;
+    if (canon && val && !isForbiddenArtifactStrict(val) && !meta[canon]) {
       meta[canon] = val;
     }
   }
@@ -718,15 +731,15 @@ export function extractDocumentMetadata(params: {
         const m = /^([A-Za-z][A-Za-z0-9\s/_#()-]{1,40}?)\s*[:=]+\s*(.+)$/.exec(seg.trim());
         if (!m) continue;
         const canon = mapCanonicalKey(m[1]);
-        const val = m[2].trim();
-        if (canon && val && val.length <= 120 && !isForbiddenCellArtifact(val) && !meta[canon]) {
+        const val = cleanBusinessText(m[2]).text;
+        if (canon && val && val.length <= 120 && !isForbiddenArtifactStrict(val) && !meta[canon]) {
           meta[canon] = val;
         }
       }
     }
   }
 
-  return meta;
+  return sanitizeDocumentMetadata(meta);
 }
 
 /**
