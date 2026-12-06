@@ -79,6 +79,10 @@ export default function UploadExtractPage() {
       }
       setDocuments(docs);
       setDash(d);
+      // Auto-clear temporary unreachable / 502 banners as soon as live backend polling succeeds again
+      setError((prev) => (
+        prev && /unreachable|interrupted|timed out|retrying|502|503|network/i.test(prev) ? null : prev
+      ));
       if (pendingBrowserSyncDocsRef.current.size > 0 && Array.isArray(docs)) {
         for (const docItem of docs) {
           if (

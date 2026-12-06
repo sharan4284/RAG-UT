@@ -12,6 +12,7 @@ Implements the complete end-to-end RAG stack:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -507,10 +508,10 @@ class RagDocumentEngine:
             logger.debug(f"ChromaDB vector delete note for doc {document_id}: {exc}")
 
     @classmethod
-    def get_health(cls) -> Dict[str, Any]:
+    def get_health(cls, fast: bool = False) -> Dict[str, Any]:
         try:
             col, settings = cls._get_collection()
-            vec_count = col.count()
+            vec_count = -1 if fast else col.count()
             emb_info = EmbeddingProvider.get_health(settings.embedding_model)
             return {
                 "status": "READY",
@@ -755,7 +756,8 @@ class RagDocumentEngine:
         retrieval_logs_to_add: List[RagRetrievalLog] = []
 
         for q_tag, q_text, c_type in retrieval_queries:
-            hits = cls.hybrid_retrieve(
+            hits = await asyncio.to_thread(
+                cls.hybrid_retrieve,
                 query=q_text,
                 session_id=session_id,
                 document_id=document_id,
@@ -802,7 +804,8 @@ class RagDocumentEngine:
         for chk in indexed_chunks:
             chunks_by_page.setdefault(int(chk["page_number"]), []).append(chk)
 
-        enriched_records = cls._ground_records_with_rag_evidence(
+        enriched_records = await asyncio.to_thread(
+            cls._ground_records_with_rag_evidence,
             existing_records=existing_records,
             indexed_chunks=indexed_chunks,
             chunks_by_page=chunks_by_page,
@@ -825,8 +828,9 @@ class RagDocumentEngine:
                 for r in enriched_records
             }
             existing_vals = {str(r.get("value") or "").strip().lower() for r in enriched_records if r.get("value")}
+            verified_llm = await asyncio.to_thread(cls._verify_records_against_chunks, llm_records, indexed_chunks)
             non_dup_llm = [
-                r for r in cls._verify_records_against_chunks(llm_records, indexed_chunks)
+                r for r in verified_llm
                 if (str(r.get("field_name") or "").strip().lower(), str(r.get("value") or "").strip().lower()) not in existing_sigs
                 and not (str(r.get("field_name") or "").strip().lower().startswith("row ") and any(str(r.get("value") or "").strip().lower() in ev or ev in str(r.get("value") or "").strip().lower() for ev in existing_vals))
             ]
@@ -839,7 +843,8 @@ class RagDocumentEngine:
             enriched_records.extend(non_dup_llm)
 
         if cleaned_targets:
-            target_hits = cls._extract_requested_fields(
+            target_hits = await asyncio.to_thread(
+                cls._extract_requested_fields,
                 cleaned_targets, indexed_chunks, enriched_records, session_id, document_id
             )
             if target_hits:

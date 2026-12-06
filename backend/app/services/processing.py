@@ -423,7 +423,8 @@ class DocumentProcessor:
             await self._check_cancelled(db_session, job)
             all_scanned_pages = bool(text_pages) and all(bool(tp.get("is_scanned")) for tp in text_pages)
             has_form_fields = any(bool(tp.get("form_fields")) for tp in text_pages)
-            classification = self.classifier.classify(
+            classification = await asyncio.to_thread(
+                self.classifier.classify,
                 full_text,
                 document.filename,
                 tables=tables,
@@ -691,30 +692,30 @@ class DocumentProcessor:
             specialized_recs: List[Dict[str, Any]] = []
             if domain == "academic_attendance":
                 from app.services.academic_extractor import AcademicReportExtractor
-                acad_res = AcademicReportExtractor.extract_reports(text_pages, persisted_tables)
+                acad_res = await asyncio.to_thread(AcademicReportExtractor.extract_reports, text_pages, persisted_tables)
                 specialized_recs = acad_res.get("records", [])
             elif domain == "banking_statement":
-                specialized_recs = self.specialized_extractor.extract_banking_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_banking_records, text_pages, persisted_tables)
             elif domain == "railway_signalling":
-                specialized_recs = self.specialized_extractor.extract_railway_records(text_pages, persisted_tables, diagram_analyses)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_railway_records, text_pages, persisted_tables, diagram_analyses)
             elif domain == "financial_invoice":
-                specialized_recs = self.specialized_extractor.extract_invoice_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_invoice_records, text_pages, persisted_tables)
             elif domain == "financial_statement":
-                specialized_recs = self.specialized_extractor.extract_financial_statement_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_financial_statement_records, text_pages, persisted_tables)
             elif domain == "inventory_stock":
-                specialized_recs = self.specialized_extractor.extract_inventory_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_inventory_records, text_pages, persisted_tables)
             elif domain == "expense_report":
-                specialized_recs = self.specialized_extractor.extract_expense_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_expense_records, text_pages, persisted_tables)
             elif domain == "medical_lab":
-                specialized_recs = self.specialized_extractor.extract_medical_lab_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_medical_lab_records, text_pages, persisted_tables)
             elif domain == "legal_contract":
-                specialized_recs = self.specialized_extractor.extract_legal_contract_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_legal_contract_records, text_pages, persisted_tables)
             elif domain == "hr_payroll":
-                specialized_recs = self.specialized_extractor.extract_hr_payroll_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_hr_payroll_records, text_pages, persisted_tables)
             elif domain == "form_application":
-                specialized_recs = self.specialized_extractor.extract_form_application_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_form_application_records, text_pages, persisted_tables)
             elif domain == "report_narrative":
-                specialized_recs = self.specialized_extractor.extract_narrative_report_records(text_pages, persisted_tables)
+                specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_narrative_report_records, text_pages, persisted_tables)
 
             has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
             skip_gen_tables = has_specialized_rows or bool(vision_signals)
@@ -749,7 +750,7 @@ class DocumentProcessor:
                 else:
                     raw_records.extend(general_records)
                 raw_records.extend(specialized_recs)
-            deduped = self.extractor._deduplicate_records(raw_records)
+            deduped = await asyncio.to_thread(self.extractor._deduplicate_records, raw_records)
 
             rag_analysis = await RagDocumentEngine.analyze_with_rag(
                 db_session=db_session,

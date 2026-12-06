@@ -137,9 +137,13 @@ async def health_check():
 async def readiness_check(response: Response):
     from app.services.rag_engine import RagDocumentEngine
 
-    db_ok = await ensure_db_connected(max_retries=2)
-    rag = await asyncio.to_thread(RagDocumentEngine.get_health)
-    worker_info = await worker_manager.telemetry()
+    # Keep Render's 5s readiness probe non-blocking during heavy background OCR/RAG execution
+    try:
+        db_ok = await asyncio.wait_for(ensure_db_connected(max_retries=1), timeout=2.5)
+    except Exception:
+        db_ok = False
+    rag = await asyncio.to_thread(RagDocumentEngine.get_health, True)
+    worker_info = await worker_manager.telemetry(fast=True)
     ready = db_ok and rag.get("status") == "READY"
     if not ready:
         response.status_code = 503

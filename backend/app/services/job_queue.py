@@ -430,23 +430,24 @@ class PersistentWorkerManager:
             release_process_memory()
             await self._write_heartbeat("idle")
 
-    async def telemetry(self) -> Dict[str, Any]:
+    async def telemetry(self, fast: bool = False) -> Dict[str, Any]:
         queued_cnt = 0
-        running_cnt = 0
-        try:
-            async with _db_mod.async_session_factory() as db:
-                queued_cnt = (
-                    await db.execute(
-                        select(func.count(ProcessingJob.id)).where(ProcessingJob.status.in_(["queued", "retrying"]))
-                    )
-                ).scalar() or 0
-                running_cnt = (
-                    await db.execute(
-                        select(func.count(ProcessingJob.id)).where(ProcessingJob.status.in_(["running", "processing"]))
-                    )
-                ).scalar() or 0
-        except Exception:
-            pass
+        running_cnt = 1 if self._active_job_id else 0
+        if not fast:
+            try:
+                async with _db_mod.async_session_factory() as db:
+                    queued_cnt = (
+                        await db.execute(
+                            select(func.count(ProcessingJob.id)).where(ProcessingJob.status.in_(["queued", "retrying"]))
+                        )
+                    ).scalar() or 0
+                    running_cnt = (
+                        await db.execute(
+                            select(func.count(ProcessingJob.id)).where(ProcessingJob.status.in_(["running", "processing"]))
+                        )
+                    ).scalar() or 0
+            except Exception:
+                pass
         return {
             "worker_id": self.worker_id,
             "worker_status": "running" if self._active_job_id else ("idle" if (self._task and not self._task.done()) else "stopped"),
