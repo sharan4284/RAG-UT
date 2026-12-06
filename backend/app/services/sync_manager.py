@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
+from app.core.config import get_settings, get_session_auto_workbook_path
 from app.models.database_models import (
     Document,
     ExcelSyncAudit,
@@ -232,7 +232,7 @@ class UnifiedSyncManager:
             )
         ).scalar_one_or_none()
 
-        dest_path = active_wb.file_path if active_wb else str((get_settings().output_path / "ExcelFlow_Auto_Output.xlsx").resolve())
+        dest_path = active_wb.file_path if active_wb else str(get_session_auto_workbook_path(session_id))
         per_doc = bool(user_cfg.separate_worksheet_per_doc) if user_cfg else True
         dest_tab = (
             target_worksheet

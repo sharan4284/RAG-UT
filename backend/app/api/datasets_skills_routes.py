@@ -25,7 +25,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_session_id
-from app.core.config import get_settings
+from app.core.config import get_settings, get_session_auto_workbook_path
 from app.core.database import get_db
 from app.models.database_models import (
     Document,
@@ -157,16 +157,19 @@ async def _resolve_workbook_path(raw_path: Optional[str], sid: str, db: AsyncSes
             rp = p.resolve()
         except Exception:
             rp = p
-        if p.exists() and (str(rp) in allowed_paths or rp.parent == out_root):
+        if p.exists() and (str(rp) in allowed_paths or rp.parent == out_root or rp.parent.parent == (out_root / "workspaces")):
             return p
         candidate = (out_root / p.name).resolve()
         if candidate.parent == out_root and candidate.exists():
             return candidate
         raise HTTPException(status_code=403, detail="Unauthorized or missing workbook path.")
 
-    default_wb = out_root / "ExcelFlow_Auto_Output.xlsx"
+    default_wb = get_session_auto_workbook_path(sid)
     if default_wb.exists():
         return default_wb
+    legacy_wb = out_root / "ExcelFlow_Auto_Output.xlsx"
+    if sid == "default" and legacy_wb.exists():
+        return legacy_wb
     raise HTTPException(status_code=404, detail="Target Excel workbook not found on server.")
 
 

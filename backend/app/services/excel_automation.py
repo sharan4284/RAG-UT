@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import logging
+import zipfile
 from contextlib import contextmanager
 from datetime import datetime, date
 from difflib import SequenceMatcher
@@ -69,6 +70,20 @@ class ExcelAutomationEngine:
     _env_cache: Optional[Dict[str, Any]] = None
     _env_cache_ts: float = 0.0
     _ENV_CACHE_TTL_SEC: float = 3.0
+    _file_locks_guard = threading.Lock()
+    _file_locks: Dict[str, threading.RLock] = {}
+
+    @classmethod
+    @contextmanager
+    def _file_lock(cls, path: Path):
+        key = str(Path(path).resolve())
+        with cls._file_locks_guard:
+            lock = cls._file_locks.setdefault(key, threading.RLock())
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
     @classmethod
     def invalidate_env_cache(cls) -> None:
@@ -570,46 +585,47 @@ class ExcelAutomationEngine:
                 except Exception as e:
                     logger.debug(f"Live Excel inspect fallback to openpyxl: {e}")
 
-        # Closed workbook -> read cleanly via openpyxl read_only
-        wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
-        sheets_meta = []
-        try:
-            for sname in wb.sheetnames:
-                ws = wb[sname]
-                rows_iter = ws.iter_rows(values_only=True)
-                all_rows = []
-                for r_idx, r in enumerate(rows_iter):
-                    if r_idx > 2500:
-                        break
-                    all_rows.append(r)
+        # Closed workbook -> read cleanly via openpyxl read_only under file lock
+        with cls._file_lock(p):
+            wb = openpyxl.load_workbook(str(p), data_only=False, read_only=True)
+            sheets_meta = []
+            try:
+                for sname in wb.sheetnames:
+                    ws = wb[sname]
+                    rows_iter = ws.iter_rows(values_only=True)
+                    all_rows = []
+                    for r_idx, r in enumerate(rows_iter):
+                        if r_idx > 2500:
+                            break
+                        all_rows.append(r)
 
-                headers: List[str] = []
-                if all_rows:
-                    headers = [str(c).strip() for c in all_rows[0] if c is not None and str(c).strip()]
+                    headers: List[str] = []
+                    if all_rows:
+                        headers = [str(c).strip() for c in all_rows[0] if c is not None and str(c).strip()]
 
-                preview_rows: List[List[str]] = []
-                non_empty_data = 0
-                has_formulas = False
-                for row in all_rows[1:]:
-                    if any(c is not None and str(c).strip() != "" for c in row):
-                        non_empty_data += 1
-                        if any(isinstance(c, str) and c.strip().startswith("=") for c in row):
-                            has_formulas = True
-                        if len(preview_rows) < 8:
-                            col_lim = len(headers) or len(row)
-                            preview_rows.append(["" if c is None else str(c) for c in row[:col_lim]])
+                    preview_rows: List[List[str]] = []
+                    non_empty_data = 0
+                    has_formulas = False
+                    for row in all_rows[1:]:
+                        if any(c is not None and str(c).strip() != "" for c in row):
+                            non_empty_data += 1
+                            if any(isinstance(c, str) and c.strip().startswith("=") for c in row):
+                                has_formulas = True
+                            if len(preview_rows) < 8:
+                                col_lim = len(headers) or len(row)
+                                preview_rows.append(["" if c is None else str(c) for c in row[:col_lim]])
 
-                col_types = cls._infer_column_types(headers, preview_rows)
-                sheets_meta.append({
-                    "sheet_name": sname,
-                    "headers": headers,
-                    "column_types": col_types,
-                    "row_count": non_empty_data,
-                    "has_formulas": has_formulas,
-                    "preview_rows": preview_rows,
-                })
-        finally:
-            wb.close()
+                    col_types = cls._infer_column_types(headers, preview_rows)
+                    sheets_meta.append({
+                        "sheet_name": sname,
+                        "headers": headers,
+                        "column_types": col_types,
+                        "row_count": non_empty_data,
+                        "has_formulas": has_formulas,
+                        "preview_rows": preview_rows,
+                    })
+            finally:
+                wb.close()
 
         return {
             "workbook_name": p.name,
@@ -644,8 +660,7 @@ class ExcelAutomationEngine:
             ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
             cls._autofit_columns(ws)
 
-        wb.save(str(p))
-        wb.close()
+        cls._atomic_save_openpyxl(wb, p)
         return cls.inspect_workbook(str(p), approved_paths=approved_paths)
 
     @classmethod
@@ -820,15 +835,16 @@ class ExcelAutomationEngine:
                         force_incompatible_columns=force_incompatible_columns,
                     )
 
-        return cls._update_via_openpyxl_closed(
-            path=p,
-            sheet_name=clean_tab,
-            records=records_to_insert,
-            column_mapping=column_mapping,
-            duplicate_handling=duplicate_handling,
-            create_missing_columns=create_missing_columns,
-            force_incompatible_columns=force_incompatible_columns,
-        )
+        with cls._file_lock(p):
+            return cls._update_via_openpyxl_closed(
+                path=p,
+                sheet_name=clean_tab,
+                records=records_to_insert,
+                column_mapping=column_mapping,
+                duplicate_handling=duplicate_handling,
+                create_missing_columns=create_missing_columns,
+                force_incompatible_columns=force_incompatible_columns,
+            )
 
     # ── OpenPyXL Atomic Closed-Workbook Writer ───────────────────────────
 
@@ -1466,29 +1482,30 @@ class ExcelAutomationEngine:
 
     @classmethod
     def _atomic_save_openpyxl(cls, wb: openpyxl.Workbook, path: Path):
-        tmp_path = path.with_name(f".~tmp_{os.getpid()}_{path.name}")
-        try:
-            wb.save(str(tmp_path))
-            wb.close()
-            os.replace(str(tmp_path), str(path))
-        except PermissionError as pe:
+        tmp_path = path.with_name(f".~tmp_{os.getpid()}_{threading.get_ident()}_{path.name}")
+        with cls._file_lock(path):
             try:
+                wb.save(str(tmp_path))
                 wb.close()
+                os.replace(str(tmp_path), str(path))
+            except PermissionError as pe:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise PermissionError(
+                    f"Workbook '{path.name}' is locked or read-only ({pe}). Close conflicting processes and retry."
+                ) from pe
             except Exception:
-                pass
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise PermissionError(
-                f"Workbook '{path.name}' is locked or read-only ({pe}). Close conflicting processes and retry."
-            ) from pe
-        except Exception:
-            try:
-                wb.close()
-            except Exception:
-                pass
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
     @classmethod
     def _write_report_metadata_banner_openpyxl(cls, ws, meta: Dict[str, str], span_cols: int) -> int:

@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, text
 
 from app.core.database import get_db, async_session_factory
-from app.core.config import get_settings, BACKEND_DIR, PROJECT_ROOT
+from app.core.config import get_settings, get_session_auto_workbook_path, BACKEND_DIR, PROJECT_ROOT
 from app.core.security import (
     ACCESS_COOKIE_NAME,
     create_signed_token,
@@ -1902,7 +1902,7 @@ async def auto_connect_excel_workbook(
         target_path = open_books[0]["file_path"]
         target_sheet = open_books[0].get("active_sheet")
     else:
-        target_path = str((settings.output_path / "ExcelFlow_Auto_Output.xlsx").resolve())
+        target_path = str(get_session_auto_workbook_path(sid))
 
     approved_all = list(set(approved + [target_path]))
     try:
@@ -1915,7 +1915,12 @@ async def auto_connect_excel_workbook(
                 target_path,
                 approved_all,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, zipfile.BadZipFile) as wb_err:
+            if isinstance(wb_err, zipfile.BadZipFile):
+                try:
+                    Path(target_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
             info = await excel_dispatch(
                 sid,
                 "create_workbook",

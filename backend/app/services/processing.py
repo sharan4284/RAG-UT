@@ -29,6 +29,7 @@ import re
 import sys
 import time
 import uuid
+import zipfile
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +52,7 @@ from app.models.database_models import (
     PendingExcelUpdate,
     UserSettings,
 )
+from app.core.config import get_settings, get_session_auto_workbook_path
 from app.services.document_parser import MultiFormatDocumentParser, PDFPasswordRequiredError
 from app.services.document_classifier import DocumentClassifier, SpecializedDomainExtractor
 from app.services.diagram_analyzer import DiagramAnalyzer
@@ -823,13 +825,48 @@ class DocumentProcessor:
             ]
             payload = self._to_excel_payload(approved_recs, document.filename)
             struct_rows = [p for p in payload if "structured_row" in p]
-            to_insert = struct_rows if struct_rows else payload
+            non_table_rows = [p for p in payload if "structured_row" not in p]
+            if struct_rows:
+                # Preserve every detected table row in its exact table sheet AND also append
+                # distinct RAG/contextual findings into a clean companion RAG sheet so nothing is dropped.
+                table_val_norms = {
+                    str(v).strip().lower()
+                    for p in struct_rows
+                    for k, v in (p.get("structured_row") or {}).items()
+                    if not str(k).startswith("_") and v is not None and str(v).strip()
+                }
+                rag_tab = (
+                    f"RAG_Doc{document_id}"
+                    if (not worksheet_name and len(struct_rows) > 0)
+                    else ""
+                )[:31]
+                extra_rag_rows: List[Dict[str, Any]] = []
+                for p in non_table_rows:
+                    val_txt = str(p.get("value") or "").strip()
+                    if not val_txt or val_txt.lower() in table_val_norms:
+                        continue
+                    enriched_p = dict(p)
+                    sr_payload: Dict[str, Any] = {
+                        "Category": p.get("category") or "RAG Finding",
+                        "Field Name": p.get("field_name") or "Field",
+                        "Extracted Value": val_txt,
+                        "Unit": p.get("unit") or "",
+                        "Page": p.get("page_number", 1),
+                        "Confidence": p.get("confidence", 0.85),
+                    }
+                    if rag_tab:
+                        sr_payload["_worksheet"] = rag_tab
+                    enriched_p["structured_row"] = sr_payload
+                    extra_rag_rows.append(enriched_p)
+                to_insert = struct_rows + extra_rag_rows
+            else:
+                to_insert = payload
 
             # Zero-config automation when user has NOT explicitly disconnected and NO workbook is set yet
             auto_provisioned = False
             if eff_mode == "auto" and not dest_path and not excel_explicit_disconnected:
                 target_auto_sheet = "Extracted_Data"
-                auto_wb = (get_settings().output_path / "ExcelFlow_Auto_Output.xlsx").resolve()
+                auto_wb = get_session_auto_workbook_path(sid_scope)
                 try:
                     live_env = await excel_dispatch(
                         sid_scope,
@@ -854,7 +891,13 @@ class DocumentProcessor:
                         str(auto_wb),
                         [str(auto_wb)],
                     )
-                except FileNotFoundError:
+                except (FileNotFoundError, zipfile.BadZipFile) as missing_or_corrupt_err:
+                    if isinstance(missing_or_corrupt_err, zipfile.BadZipFile):
+                        logger.warning(f"Corrupted auto-workbook detected at {auto_wb} ({missing_or_corrupt_err}); recreating cleanly.")
+                        try:
+                            auto_wb.unlink(missing_ok=True)
+                        except Exception:
+                            pass
                     info = await excel_dispatch(
                         sid_scope,
                         "create_workbook",
@@ -960,13 +1003,18 @@ class DocumentProcessor:
                             except Exception:
                                 saved_map = None
 
-                        # Group multi-section reports (e.g. 9 separate CIA attendance/marksheets) into per-report worksheets
+                        # Group multi-section reports (e.g. 9 separate CIA attendance/marksheets + companion RAG sheet)
+                        has_ws_hints = any(
+                            isinstance(x.get("structured_row"), dict) and str(x["structured_row"].get("_worksheet") or "").strip()
+                            for x in to_insert
+                        )
                         sheet_buckets: Dict[str, List[Dict[str, Any]]] = {}
-                        for item_p in to_insert:
-                            sr_p = item_p.get("structured_row") if isinstance(item_p.get("structured_row"), dict) else {}
-                            ws_hint = str(sr_p.get("_worksheet") or "").strip() if sr_p else ""
-                            if ws_hint:
-                                sheet_buckets.setdefault(ws_hint[:31], []).append(item_p)
+                        if has_ws_hints:
+                            for item_p in to_insert:
+                                sr_p = item_p.get("structured_row") if isinstance(item_p.get("structured_row"), dict) else {}
+                                ws_hint = str(sr_p.get("_worksheet") or "").strip() if sr_p else ""
+                                target_b = ws_hint[:31] if ws_hint else dest_tab[:31]
+                                sheet_buckets.setdefault(target_b, []).append(item_p)
 
                         if len(sheet_buckets) > 1 or (len(sheet_buckets) == 1 and not worksheet_name):
                             agg_added = 0

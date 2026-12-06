@@ -4,6 +4,7 @@ Restricts workbook access strictly to approved user/project directories.
 """
 
 import os
+import re
 from pathlib import Path
 from functools import lru_cache
 from typing import List, Optional
@@ -150,6 +151,12 @@ class Settings(BaseSettings):
         tmp_dir = os.environ.get("TEMP") or os.environ.get("TMP")
         if tmp_dir:
             roots.append(Path(tmp_dir).resolve())
+        try:
+            out_dir = self.output_path
+            if out_dir not in roots:
+                roots.append(out_dir)
+        except Exception:
+            pass
         return roots
 
 
@@ -192,3 +199,12 @@ def resolve_local_workbook_path(
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
+
+
+def get_session_auto_workbook_path(session_id: Optional[str] = None) -> Path:
+    """Returns a tenant-isolated auto-provisioned Excel workbook path preserving basename ExcelFlow_Auto_Output.xlsx."""
+    safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", (session_id or "default").strip())[:64] or "default"
+    out_root = get_settings().output_path
+    if safe_sid == "default":
+        return (out_root / "ExcelFlow_Auto_Output.xlsx").resolve()
+    return (out_root / "workspaces" / safe_sid / "ExcelFlow_Auto_Output.xlsx").resolve()
