@@ -2280,6 +2280,24 @@ async def update_excel_workbook(
     to_write = struct_only if struct_only else payload
     approved = await _approved_paths_for_session(db, sid)
 
+    if dest_path and Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx" and not Path(dest_path).exists() and not agent_relay.has_online_agent(sid):
+        dest_path = str(get_session_auto_workbook_path(sid))
+        if dest_path not in approved:
+            approved.append(dest_path)
+        await excel_dispatch(
+            sid,
+            "create_workbook",
+            {"file_path": dest_path, "worksheet_name": tab, "headers": None, "approved_paths": approved},
+            ExcelAutomationEngine.create_new_workbook,
+            dest_path,
+            tab,
+            None,
+            approved,
+        )
+        if active_wb is not None:
+            active_wb.file_path = dest_path
+        cfg.default_workbook_path = dest_path
+
     doc.sync_status = "writing_to_excel"
     doc.sync_error = None
     await db.commit()
@@ -2351,8 +2369,14 @@ async def update_excel_workbook(
         await ws_manager.broadcast_stage_event(doc.id, "save_and_verify", "completed", result.get("verification_details", "Verified"), result)
         return result
     except FileNotFoundError as e:
+        doc.sync_status = "failed"
+        doc.sync_error = str(e)
+        await db.commit()
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
+        doc.sync_status = "failed"
+        doc.sync_error = str(e)
+        await db.commit()
         msg = str(e)
         code = 423 if ("locked" in msg.lower() or "errno 13" in msg.lower() or "permission denied" in msg.lower()) else 403
         raise HTTPException(status_code=code, detail=msg)

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings, get_session_auto_workbook_path
+from app.services.agent_relay import agent_relay
 from app.models.database_models import (
     Document,
     ExcelSyncAudit,
@@ -264,7 +265,10 @@ class UnifiedSyncManager:
         )
 
         try:
-            if active_wb is None and not Path(dest_path).exists():
+            if Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx" and not Path(dest_path).exists() and not agent_relay.has_online_agent(session_id):
+                dest_path = str(get_session_auto_workbook_path(session_id))
+                if dest_path not in approved_paths:
+                    approved_paths.append(dest_path)
                 await excel_dispatch(
                     session_id,
                     "create_workbook",
@@ -280,6 +284,8 @@ class UnifiedSyncManager:
                     None,
                     approved_paths,
                 )
+                if active_wb is not None:
+                    active_wb.file_path = dest_path
             res = await excel_dispatch(
                 session_id,
                 "update_workbook",
@@ -438,14 +444,6 @@ class UnifiedSyncManager:
                 "error": err_msg,
             }
 
-        # Group multi-section reports (e.g. academic attendance sections) into separate worksheets cleanly
-        sheet_buckets: Dict[str, List[Dict[str, Any]]] = {}
-        for item in payload:
-            sr = item.get("structured_row") if isinstance(item.get("structured_row"), dict) else {}
-            ws_hint = str(sr.get("_worksheet") or "").strip() if sr else ""
-            if ws_hint:
-                sheet_buckets.setdefault(ws_hint[:31], []).append(item)
-
         per_doc_sheet = bool(getattr(user_cfg, "separate_worksheet_per_doc", True)) if user_cfg else True
         default_tab_name = (
             target_worksheet
@@ -456,6 +454,20 @@ class UnifiedSyncManager:
             )
             or "Extracted_Data"
         )[:31]
+
+        # Group multi-section reports (e.g. academic attendance sections + companion RAG sheet) cleanly
+        has_ws_hints = any(
+            isinstance(item.get("structured_row"), dict) and str(item["structured_row"].get("_worksheet") or "").strip()
+            for item in payload
+        )
+        sheet_buckets: Dict[str, List[Dict[str, Any]]] = {}
+        if has_ws_hints:
+            for item in payload:
+                sr = item.get("structured_row") if isinstance(item.get("structured_row"), dict) else {}
+                ws_hint = str(sr.get("_worksheet") or "").strip() if sr else ""
+                target_b = ws_hint[:31] if ws_hint else default_tab_name[:31]
+                sheet_buckets.setdefault(target_b, []).append(item)
+
         is_multi_sheet = len(sheet_buckets) > 1
         primary_tab_label = (list(sheet_buckets.keys())[0] if sheet_buckets else default_tab_name)[:31]
 

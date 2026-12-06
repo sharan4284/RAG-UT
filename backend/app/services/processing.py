@@ -862,10 +862,22 @@ class DocumentProcessor:
             else:
                 to_insert = payload
 
-            # Zero-config automation when user has NOT explicitly disconnected and NO workbook is set yet
+            # Zero-config automation when user has NOT explicitly disconnected and NO workbook is set yet,
+            # OR when an auto-provisioned /tmp workbook vanished after a Render container restart.
+            from app.services.agent_relay import agent_relay
+            is_missing_auto_wb = bool(
+                dest_path
+                and Path(dest_path).name == "ExcelFlow_Auto_Output.xlsx"
+                and not Path(dest_path).exists()
+                and not agent_relay.has_online_agent(sid_scope)
+            )
             auto_provisioned = False
-            if eff_mode == "auto" and not dest_path and not excel_explicit_disconnected:
-                target_auto_sheet = "Extracted_Data"
+            if eff_mode == "auto" and (not dest_path or is_missing_auto_wb) and not excel_explicit_disconnected:
+                target_auto_sheet = (
+                    (active_conn.default_worksheet if active_conn else None)
+                    or (user_cfg.default_worksheet_name if user_cfg else None)
+                    or "Extracted_Data"
+                )
                 auto_wb = get_session_auto_workbook_path(sid_scope)
                 try:
                     live_env = await excel_dispatch(
@@ -942,6 +954,10 @@ class DocumentProcessor:
                         is_active=True,
                     )
                     db_session.add(active_conn)
+                else:
+                    active_conn.file_path = dest_path
+                    active_conn.workbook_name = info["workbook_name"]
+                    active_conn.sheets_json = json.dumps(info.get("sheets", []), default=str)
                 if user_cfg:
                     user_cfg.default_workbook_path = dest_path
                     user_cfg.default_workbook_name = info["workbook_name"]
