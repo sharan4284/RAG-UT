@@ -1388,6 +1388,22 @@ class ExcelOnlineService:
                     pass
                 return s
 
+            def _cells_match(act_v: Any, exp_v: Any) -> bool:
+                na, ne = _norm_cell(act_v), _norm_cell(exp_v)
+                if na == ne:
+                    return True
+                # Excel Online auto-converts ISO YYYY-MM-DD strings into 1900-epoch serial numbers (e.g. 46362)
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ne) or re.fullmatch(r"\d{4}/\d{2}/\d{2}", ne):
+                    try:
+                        ser = float(na)
+                        if 20000 <= ser <= 80000:
+                            iso_dt = (datetime(1899, 12, 30) + timedelta(days=int(round(ser)))).strftime("%Y-%m-%d")
+                            if iso_dt == ne.replace("/", "-"):
+                                return True
+                    except Exception:
+                        pass
+                return False
+
             # Actual cell-by-cell Read-Back Verification against Microsoft Graph API
             verified = True
             matched_cells = 0
@@ -1414,7 +1430,7 @@ class ExcelOnlineService:
                             continue
                         checked_cells += 1
                         act_cell = act_row[c_i] if c_i < len(act_row) else ""
-                        if _norm_cell(act_cell) == _norm_cell(exp_cell):
+                        if _cells_match(act_cell, exp_cell):
                             matched_cells += 1
                         elif len(mismatches) < 3:
                             mismatches.append(f"{rng_addr}[r{r_i+1},c{c_i+1}]: expected '{exp_cell}', got '{act_cell}'")

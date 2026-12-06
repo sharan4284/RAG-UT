@@ -70,7 +70,8 @@ class UnifiedSyncManager:
                 except Exception:
                     pass
             payload.append(item)
-        return payload
+        struct_rows = [p for p in payload if "structured_row" in p]
+        return struct_rows if struct_rows else payload
 
     @staticmethod
     async def _upsert_status(
