@@ -21,17 +21,34 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+
 def normalize_async_database_url(raw_url: str) -> str:
     """
-    Normalizes Render/Heroku PostgreSQL URLs (`postgres://` or `postgresql://`)
-    to SQLAlchemy asyncpg (`postgresql+asyncpg://`), while preserving SQLite URLs.
+    Normalizes Render/Heroku/Neon PostgreSQL URLs (`postgres://` or `postgresql://`)
+    to SQLAlchemy asyncpg (`postgresql+asyncpg://`) and strips libpq-only query params
+    (`sslmode`, `channel_binding`) that asyncpg rejects in the URL string.
     """
     url = (raw_url or "").strip()
     if url.startswith("postgres://"):
-        return "postgresql+asyncpg://" + url[len("postgres://"):]
-    if url.startswith("postgresql://") and "+asyncpg" not in url and "+psycopg" not in url:
-        return "postgresql+asyncpg://" + url[len("postgresql://"):]
+        url = "postgresql+asyncpg://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://") and "+asyncpg" not in url and "+psycopg" not in url:
+        url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+    if url.startswith("postgresql+asyncpg://") and "?" in url:
+        parsed = urlparse(url)
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in ("sslmode", "channel_binding")
+        ]
+        url = urlunparse(parsed._replace(query=urlencode(kept)))
     return url
+
+
+def _postgres_requires_ssl(raw_url: str) -> bool:
+    low = (raw_url or "").lower()
+    return any(tok in low for tok in ("sslmode=require", "sslmode=verify-full", "sslmode=verify-ca", "ssl=true"))
 
 
 def attach_sqlite_pragmas(target_engine) -> None:
@@ -66,6 +83,8 @@ else:
     _engine_kwargs["pool_size"] = max(2, settings.db_pool_size)
     _engine_kwargs["max_overflow"] = max(2, settings.db_max_overflow)
     _engine_kwargs["pool_timeout"] = max(5, settings.db_pool_timeout)
+    if _postgres_requires_ssl(settings.database_url):
+        _engine_kwargs["connect_args"] = {"ssl": "require"}
 
 # ── Engine ───────────────────────────────────────────────────────────────
 engine = create_async_engine(DATABASE_URL, **_engine_kwargs)
