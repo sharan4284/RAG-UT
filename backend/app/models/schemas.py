@@ -52,6 +52,7 @@ class DocumentDetail(BaseModel):
     page_count: Optional[int] = None
     domain: Optional[str] = None
     domain_confidence: Optional[float] = 0.0
+    records_extracted: int = 0
     classification_summary: Optional[str] = None
     text_content_summary: Optional[str] = None
     extracted_records_count: int = 0
@@ -89,6 +90,7 @@ class DocumentListItem(BaseModel):
     page_count: Optional[int] = None
     domain: Optional[str] = None
     domain_confidence: Optional[float] = 0.0
+    records_extracted: int = 0
 
 
 class ProcessingStage(BaseModel):
@@ -126,6 +128,7 @@ class ProcessingJobItem(BaseModel):
     started_at: Optional[datetime.datetime] = None
     completed_at: Optional[datetime.datetime] = None
     created_at: datetime.datetime
+    records_extracted: int = 0
 
 
 class ExtractedRecord(BaseModel):

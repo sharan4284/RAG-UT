@@ -228,10 +228,13 @@ export default function ExcelPreviewPage() {
     });
   }, [grid, search, filterCol, filterVal, sortCol, sortDir]);
 
+  const isSummaryRow = (row) => /^(total|grand total|subtotal|summary total)$/i.test(String(row?.[0] ?? '').trim());
+
   const missingCellCount = useMemo(() => {
     if (!filteredRows.length || !grid?.headers?.length) return 0;
     let cnt = 0;
     filteredRows.forEach((r) => {
+      if (isSummaryRow(r)) return;
       for (let i = 0; i < grid.headers.length; i += 1) {
         if (!String(r[i] ?? '').trim()) cnt += 1;
       }
@@ -586,8 +589,13 @@ export default function ExcelPreviewPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredRows.map((row, rIdx) => (
-                    <tr key={rIdx}>
+                  {filteredRows.map((row, rIdx) => {
+                    const summaryRow = isSummaryRow(row);
+                    return (
+                    <tr
+                      key={rIdx}
+                      style={summaryRow ? { background: 'var(--bg-subtle, #f8fafc)', fontWeight: 600, borderTop: '2px solid var(--border-color)' } : undefined}
+                    >
                       <td style={{ color: 'var(--text-muted)', fontSize: '0.76rem', textAlign: 'center' }}>{rIdx + 1}</td>
                       {grid.headers.map((hdr, cIdx) => {
                         const val = row[cIdx] ?? '';
@@ -596,11 +604,12 @@ export default function ExcelPreviewPage() {
                         const hLow = String(hdr || '').toLowerCase();
                         const isNum = !isEmpty && /^[+-]?[$€£₹]?\s*\d[\d,]*(?:\.\d+)?%?$/.test(raw) && !/(id|code|phone|date|timestamp)/i.test(hLow);
                         const isCentered = !isEmpty && (/(status|date|timestamp|verification|illumination|head number|aspects)/i.test(hLow) || /^\d{4}-\d{2}-\d{2}/.test(raw));
+                        const showMissingBadge = isEmpty && !summaryRow;
                         return (
                           <td
                             key={cIdx}
                             style={
-                              isEmpty
+                              showMissingBadge
                                 ? { background: 'var(--warning-bg)', color: 'var(--warning-text)', fontStyle: 'italic' }
                                 : {
                                     textAlign: isNum ? 'right' : isCentered ? 'center' : 'left',
@@ -608,12 +617,13 @@ export default function ExcelPreviewPage() {
                                   }
                             }
                           >
-                            {isEmpty ? 'Missing' : val}
+                            {showMissingBadge ? 'Missing' : val}
                           </td>
                         );
                       })}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

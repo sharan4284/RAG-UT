@@ -8,6 +8,7 @@ Tesseract OCR as optional fallback. Zero external binary requirement on Windows.
 import importlib.util
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -417,8 +418,38 @@ class OCRService:
             if not matched:
                 rows_raw.append([b])
 
+        # Merge single-space adjacent word boxes into logical multi-word cell spans BEFORE counting columns
+        def _is_pure_num_tok(txt: str) -> bool:
+            return bool(re.fullmatch(r"[+-]?[$€£₹]?\d[\d,]*(?:\.\d+)?%?", txt.strip()))
+
+        merged_rows_raw: List[List[Dict[str, Any]]] = []
+        for r in rows_raw:
+            sr = sorted(r, key=lambda x: x["bbox"][0])
+            merged: List[Dict[str, Any]] = [dict(sr[0])]
+            for nxt in sr[1:]:
+                prev = merged[-1]
+                px0, py0, pw, ph = prev["bbox"]
+                nx0, ny0, nw, nh = nxt["bbox"]
+                gap = nx0 - (px0 + pw)
+                avg_h = max(10.0, (ph + nh) / 2.0)
+                both_num = _is_pure_num_tok(prev["text"]) and _is_pure_num_tok(nxt["text"])
+                if gap <= max(7.5, avg_h * 0.78) and not (both_num and gap > avg_h * 0.35):
+                    nx1 = max(px0 + pw, nx0 + nw)
+                    ny1 = max(py0 + ph, ny0 + nh)
+                    new_x0 = min(px0, nx0)
+                    new_y0 = min(py0, ny0)
+                    merged[-1] = {
+                        "text": f"{prev['text']} {nxt['text']}".strip(),
+                        "bbox": [new_x0, new_y0, max(1, nx1 - new_x0), max(1, ny1 - new_y0)],
+                        "center": [int((new_x0 + nx1) / 2), int((new_y0 + ny1) / 2)],
+                        "confidence": min(prev.get("confidence", 0.9), nxt.get("confidence", 0.9)),
+                    }
+                else:
+                    merged.append(dict(nxt))
+            merged_rows_raw.append(merged)
+
         # Filter to multi-cell rows
-        multi_rows = [sorted(r, key=lambda x: x["bbox"][0]) for r in rows_raw if len(r) >= min_cols]
+        multi_rows = [sorted(r, key=lambda x: x["bbox"][0]) for r in merged_rows_raw if len(r) >= min_cols]
         if len(multi_rows) < min_rows:
             return None
 

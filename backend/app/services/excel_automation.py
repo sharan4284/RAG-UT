@@ -1899,6 +1899,7 @@ class ExcelAutomationEngine:
             ws = wb[chosen]
             headers: List[str] = []
             rows_out: List[List[str]] = []
+            row_indices_1based: List[int] = []
             total_data = 0
             for idx, r in enumerate(ws.iter_rows(values_only=True)):
                 if idx == 0:
@@ -1908,6 +1909,43 @@ class ExcelAutomationEngine:
                     total_data += 1
                     if len(rows_out) < max_rows:
                         rows_out.append(["" if c is None else str(c) for c in r[:len(headers) or len(r)]])
+                        row_indices_1based.append(idx + 1)
+
+            # Evaluate cached-empty summary formulas (e.g. SUBTOTAL(109,...)/SUM(...)) so previews show totals before Excel opens the file
+            needs_formula_eval = [
+                pos for pos, r_vals in enumerate(rows_out)
+                if r_vals and str(r_vals[0]).strip().lower() in ("total", "grand total", "subtotal", "summary total")
+                and any(not str(c).strip() for c in r_vals[1:])
+            ]
+            if needs_formula_eval:
+                wb_f = openpyxl.load_workbook(str(p), read_only=True, data_only=False)
+                try:
+                    ws_f = wb_f[chosen]
+                    target_rows_map = {row_indices_1based[pos]: pos for pos in needs_formula_eval}
+                    for f_idx, f_row in enumerate(ws_f.iter_rows(values_only=True), start=1):
+                        if f_idx not in target_rows_map:
+                            continue
+                        pos = target_rows_map[f_idx]
+                        for c_i in range(len(headers)):
+                            if str(rows_out[pos][c_i]).strip():
+                                continue
+                            f_val = f_row[c_i] if c_i < len(f_row) else None
+                            if isinstance(f_val, str) and f_val.startswith("=") and ("SUBTOTAL(" in f_val.upper() or "SUM(" in f_val.upper()):
+                                col_sum = 0.0
+                                has_num = False
+                                for prev_pos in range(pos):
+                                    raw_num = str(rows_out[prev_pos][c_i] if c_i < len(rows_out[prev_pos]) else "").replace(",", "").strip("$€£₹ ")
+                                    try:
+                                        if raw_num:
+                                            col_sum += float(raw_num)
+                                            has_num = True
+                                    except ValueError:
+                                        pass
+                                if has_num:
+                                    rows_out[pos][c_i] = str(int(col_sum) if col_sum.is_integer() else round(col_sum, 2))
+                finally:
+                    wb_f.close()
+
             return {
                 "workbook_name": p.name,
                 "file_path": str(p),

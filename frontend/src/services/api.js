@@ -86,10 +86,16 @@ export function clearAuthTokens() {
 }
 
 export function appendPreviewToken(rawUrl) {
-  if (!rawUrl || !memoryPreviewToken) return rawUrl;
-  const sep = rawUrl.includes('?') ? '&' : '?';
-  if (/[?&]pt=/.test(rawUrl)) return rawUrl;
-  return `${rawUrl}${sep}pt=${encodeURIComponent(memoryPreviewToken)}`;
+  if (!rawUrl) return rawUrl;
+  let url = rawUrl;
+  if (memoryPreviewToken && !/[?&]pt=/.test(url)) {
+    url += `${url.includes('?') ? '&' : '?'}pt=${encodeURIComponent(memoryPreviewToken)}`;
+  }
+  const wsSid = getWorkspaceSessionHeader();
+  if (wsSid && !/[?&]ws=/.test(url)) {
+    url += `${url.includes('?') ? '&' : '?'}ws=${encodeURIComponent(wsSid)}`;
+  }
+  return url;
 }
 
 const WORKSPACE_SID_KEY = 'excelflow_ws_sid';

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -30,12 +31,14 @@ from app.core import database as _db_mod
 from app.models.database_models import Document, ProcessingJob, WorkerHeartbeat
 
 logger = logging.getLogger(__name__)
+_PROCESS_START_MONOTONIC = time.monotonic()
 
 
 def get_process_telemetry() -> Dict[str, Optional[float]]:
-    """Returns real current process RSS memory (MB) and CPU % without raising."""
+    """Returns real current process RSS memory (MB), CPU %, and uptime_seconds without raising."""
     mem_mb: Optional[float] = None
     cpu_pct: Optional[float] = None
+    uptime_s = round(max(0.0, time.monotonic() - _PROCESS_START_MONOTONIC), 1)
     try:
         import psutil
         proc = psutil.Process(os.getpid())
@@ -49,7 +52,7 @@ def get_process_telemetry() -> Dict[str, Optional[float]]:
             mem_mb = round(usage / 1024.0, 1)
         except Exception:
             pass
-    return {"memory_mb": mem_mb, "cpu_percent": cpu_pct}
+    return {"memory_mb": mem_mb, "cpu_percent": cpu_pct, "uptime_seconds": uptime_s}
 
 
 def release_process_memory() -> None:

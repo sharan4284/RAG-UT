@@ -85,6 +85,15 @@ app.add_middleware(
     expose_headers=["Content-Disposition", "X-ExcelFlow-Sync-Stats"],
 )
 
+
+@app.middleware("http")
+async def _cross_origin_image_corp_middleware(request, call_next):
+    response = await call_next(request)
+    p = request.url.path or ""
+    if p.startswith("/outputs/") or p.endswith("/preview"):
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+    return response
+
 output_dir = settings.output_path
 output_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/outputs", StaticFiles(directory=str(output_dir)), name="outputs")

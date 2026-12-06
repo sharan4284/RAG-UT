@@ -966,6 +966,19 @@ class DocumentProcessor:
                                 active_conn.last_saved_at = datetime.now()
                                 active_conn.total_rows_inserted += total_added
                                 active_conn.column_mappings_json = json.dumps(excel_result.get("mapping_used", {}))
+                                try:
+                                    fresh_info = await excel_dispatch(
+                                        sid_scope,
+                                        "inspect",
+                                        {"file_path": active_conn.file_path, "approved_paths": all_approved_paths},
+                                        ExcelAutomationEngine.inspect_workbook,
+                                        active_conn.file_path,
+                                        all_approved_paths,
+                                    )
+                                    if fresh_info and fresh_info.get("sheets") is not None:
+                                        active_conn.sheets_json = json.dumps(fresh_info["sheets"], default=str)
+                                except Exception:
+                                    pass
                                 await capture_workbook_snapshot(db_session, sid_scope, active_conn, all_approved_paths, commit=False)
 
                             db_session.add(ExcelSyncAudit(

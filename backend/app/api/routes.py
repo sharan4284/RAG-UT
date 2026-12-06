@@ -928,7 +928,21 @@ async def list_jobs(request: Request, response: Response, limit: int = Query(30,
             .limit(limit)
         )
     ).scalars().all()
-    return rows
+    if not rows:
+        return []
+    doc_ids = list({j.document_id for j in rows})
+    rec_rows = (
+        await db.execute(
+            select(ExtractedData.document_id, func.count(ExtractedData.id))
+            .where(ExtractedData.document_id.in_(doc_ids))
+            .group_by(ExtractedData.document_id)
+        )
+    ).all()
+    rec_map = {int(did): int(cnt) for did, cnt in rec_rows}
+    return [
+        ProcessingJobItem.model_validate(j).model_copy(update={"records_extracted": rec_map.get(j.document_id, 0)})
+        for j in rows
+    ]
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=MessageResponse)
@@ -957,9 +971,24 @@ def _parse_id_csv(raw_ids: Optional[str]) -> Optional[List[int]]:
 @router.get("/documents", response_model=List[DocumentListItem])
 async def list_documents(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     sid = get_session_id(request, response)
-    return (
+    docs = (
         await db.execute(select(Document).where(Document.session_id == sid).order_by(Document.upload_time.desc()))
     ).scalars().all()
+    if not docs:
+        return []
+    doc_ids = [d.id for d in docs]
+    rec_rows = (
+        await db.execute(
+            select(ExtractedData.document_id, func.count(ExtractedData.id))
+            .where(ExtractedData.document_id.in_(doc_ids))
+            .group_by(ExtractedData.document_id)
+        )
+    ).all()
+    rec_map = {int(did): int(cnt) for did, cnt in rec_rows}
+    return [
+        DocumentListItem.model_validate(d).model_copy(update={"records_extracted": rec_map.get(d.id, 0)})
+        for d in docs
+    ]
 
 
 @router.get("/documents/export-dataset")
@@ -1117,8 +1146,24 @@ async def get_document_content(document_id: int, request: Request, response: Res
 
 
 @router.get("/documents/{document_id}/pages/{page_num}/preview")
-async def get_document_page_preview(document_id: int, page_num: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
-    sid = get_session_id(request, response)
+async def get_document_page_preview(
+    document_id: int,
+    page_num: int,
+    request: Request,
+    response: Response,
+    ws: Optional[str] = Query(None),
+    pt: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    sid = ""
+    if pt:
+        claims = decode_signed_token(pt)
+        if claims and claims.get("sid"):
+            sid = str(claims["sid"])[:64]
+    if not sid and ws and len(ws.strip()) >= 8:
+        sid = ws.strip()[:64]
+    if not sid:
+        sid = get_session_id(request, response)
     doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -1126,7 +1171,10 @@ async def get_document_page_preview(document_id: int, page_num: int, request: Re
     for ext in ("png", "jpg", "jpeg", "webp"):
         cand = images_dir / f"page_{page_num}.{ext}"
         if cand.exists():
-            return FileResponse(str(cand))
+            return FileResponse(
+                str(cand),
+                headers={"Cross-Origin-Resource-Policy": "cross-origin", "Cache-Control": "private, max-age=300"},
+            )
     raise HTTPException(status_code=404, detail=f"Preview for page {page_num} not found.")
 
 
@@ -2010,13 +2058,28 @@ async def open_workbook_in_excel_desktop(
 @router.get("/excel/workbooks", response_model=List[ExcelWorkbookConnectionItem])
 async def list_connected_workbooks(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     sid = get_session_id(request, response)
-    return (
+    conns = (
         await db.execute(
             select(ExcelWorkbookConnection)
             .where(ExcelWorkbookConnection.session_id == sid)
             .order_by(ExcelWorkbookConnection.created_at.desc())
         )
     ).scalars().all()
+    dirty = False
+    approved = [c.file_path for c in conns]
+    for conn in conns:
+        if conn.file_path and not agent_relay.has_online_agent(sid) and Path(conn.file_path).exists():
+            try:
+                info = await asyncio.to_thread(ExcelAutomationEngine.inspect_workbook, conn.file_path, approved)
+                fresh_json = json.dumps(info.get("sheets", []), default=str)
+                if fresh_json != conn.sheets_json:
+                    conn.sheets_json = fresh_json
+                    dirty = True
+            except Exception:
+                pass
+    if dirty:
+        await db.commit()
+    return conns
 
 
 @router.delete("/excel/workbooks/{workbook_id}", response_model=MessageResponse)
