@@ -300,6 +300,7 @@ export const cancelJob = async (jobId) => (await api.post(`/jobs/${jobId}/cancel
 export const getDocumentContent = async (docId) => (await api.get(`/documents/${docId}/content`)).data;
 export const getDocumentTables = async (docId) => (await api.get(`/documents/${docId}/tables`)).data;
 export const getDocumentStructuredJson = async (docId) => (await api.get(`/documents/${docId}/structured-json`)).data;
+export const getDocumentEngineeringInsights = async (docId) => (await api.get(`/documents/${docId}/engineering-insights`)).data;
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;

@@ -26,12 +26,22 @@ class DocumentClassifier:
         "axle counter", "block section", "shunt signal", "fail-safe", "station master",
         "route setting", "signal number", "calling-on", "track clearance", "home signal",
         "starter signal", "cenelec", "sil-4", "railway signal", "signal aspect", "semaphor",
+        "signal aspect control chart", "l-xing", "lc gate", "ohe mast", "chainage",
+        "n.f. railway", "signalling plan", "si plan", "sip", "list of route",
+        "adv. str", "block joint", "sliding boom", "crank handle", "csl=",
     ]
 
     ENGINEERING_KEYWORDS = [
         "schematic", "tolerance", "drawing", "dimension", "bom", "bill of materials",
         "voltage", "quiescent", "resistor", "capacitor", "operating temperature",
-        "pinout", "dielectric", "chassis", "torque", "cad", "assembly", "microcontroller"
+        "pinout", "dielectric", "chassis", "torque", "cad", "assembly", "microcontroller",
+        "drg. no", "drg no", "deviation", "gradient", "scale:", "elevation", "blueprint",
+    ]
+
+    COST_ESTIMATION_KEYWORDS = [
+        "cost estimation", "cost estimate", "bill of quantities", "boq",
+        "abstract of cost", "schedule of rates", "estimated cost", "unit rate",
+        "material cost", "labour cost", "contingency", "tender estimate",
     ]
 
     INVOICE_KEYWORDS = [
@@ -99,6 +109,29 @@ class DocumentClassifier:
         "syllabus", "curriculum", "transcript", "ordinance", "circular", "gazette"
     ]
 
+    DOMAIN_CATEGORY_LABELS = {
+        "railway_signalling": "Railway Signalling Plan",
+        "engineering_drawing": "Engineering Drawing",
+        "engineering_spec": "Engineering Drawing / Spec",
+        "academic_attendance": "Academic / Attendance Report",
+        "financial_invoice": "Invoice",
+        "cost_estimation": "Cost Estimation",
+        "financial_statement": "Financial Statement",
+        "expense_report": "Expense Report",
+        "inventory_stock": "Inventory Report",
+        "banking_statement": "Banking Statement",
+        "medical_lab": "Medical / Lab Report",
+        "legal_contract": "Legal Contract",
+        "hr_payroll": "HR / Payroll Document",
+        "form_application": "Form / Application",
+        "spreadsheet_tabular": "Spreadsheet / Excel Workbook",
+        "scanned_document": "Scanned PDF",
+        "image_document": "Image",
+        "word_document": "Word Document",
+        "report_narrative": "Ordinary PDF",
+        "general_technical": "Other Technical Document",
+    }
+
     def classify(
         self,
         text: str,
@@ -106,18 +139,37 @@ class DocumentClassifier:
         tables: Optional[List[Dict[str, Any]]] = None,
         is_scanned_doc: bool = False,
         has_form_fields: bool = False,
+        file_type: str = "",
+        page_metrics: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        top_text = text[:2000].lower()
+        fn_lower = str(filename or "").lower()
+        ft_lower = str(file_type or "").lower()
+        top_text = (text or "")[:3000].lower()
         table_header_text = " ".join(
             " ".join(str(h or "") for h in (t.get("headers") or []))
             for t in (tables or [])[:12]
         ).lower()
-        combined = f"{filename.lower()} {top_text} {table_header_text} {text.lower()}"
+        combined = f"{fn_lower} {top_text} {table_header_text} {(text or '').lower()}"
+
+        # Geometry & vector signals from PDF inspection
+        metrics = page_metrics or []
+        total_drawings = sum(int(m.get("vector_drawing_count") or 0) for m in metrics)
+        max_aspect = max((float(m.get("aspect_ratio") or 1.0) for m in metrics), default=1.0)
+        large_sheet = any(bool(m.get("is_large_engineering_sheet")) for m in metrics)
+        max_page_dim = max(
+            (max(float(m.get("width_pt") or 0.0), float(m.get("height_pt") or 0.0)) for m in metrics),
+            default=0.0,
+        )
+
+        is_excel_file = ft_lower in {"excel", "xlsx", "xls", "csv"} or fn_lower.endswith((".xlsx", ".xls", ".xlsm", ".csv"))
+        is_word_file = ft_lower in {"docx", "doc", "word"} or fn_lower.endswith((".docx", ".doc"))
+        is_image_file = ft_lower == "image" or fn_lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"))
 
         banking_score = sum(1 for kw in self.BANKING_KEYWORDS if kw in combined)
         railway_score = sum(1 for kw in self.RAILWAY_KEYWORDS if kw in combined)
         eng_score = sum(1 for kw in self.ENGINEERING_KEYWORDS if kw in combined)
         invoice_score = sum(1 for kw in self.INVOICE_KEYWORDS if kw in combined)
+        cost_est_score = sum(1 for kw in self.COST_ESTIMATION_KEYWORDS if kw in combined)
         fin_stmt_score = sum(1 for kw in self.FINANCIAL_STATEMENT_KEYWORDS if kw in combined)
         inventory_score = sum(1 for kw in self.INVENTORY_KEYWORDS if kw in combined)
         expense_score = sum(1 for kw in self.EXPENSE_KEYWORDS if kw in combined)
@@ -128,10 +180,10 @@ class DocumentClassifier:
         academic_score = sum(1 for kw in self.ACADEMIC_KEYWORDS if kw in combined)
         gov_acad_score = sum(1 for kw in self.GOVERNMENT_ACADEMIC_KEYWORDS if kw in combined)
 
-        # Strong structural boosts from title + actual extracted table headers
+        # Strong structural boosts from title + actual extracted table headers + page geometry
         title_boost_acad = sum(
             1.2 for kw in ("assessment report", "attendance details", "attendence details", "mark details", "cia ")
-            if kw in top_text or kw in filename.lower()
+            if kw in top_text or kw in fn_lower
         )
         hdr_boost_acad = sum(
             1.2 for kw in ("register", "name of the student", "atten", "mark", "subject")
@@ -139,15 +191,33 @@ class DocumentClassifier:
         )
         hdr_boost_bank = sum(1.0 for kw in ("debit", "credit", "balance") if kw in table_header_text)
         hdr_boost_inv = sum(1.0 for kw in ("qty", "unit price", "invoice", "hsn", "gst", "subtotal") if kw in table_header_text)
+        hdr_boost_cost = sum(1.2 for kw in ("boq", "rate", "estimate", "quantity", "amount") if kw in table_header_text)
         hdr_boost_fin = sum(1.0 for kw in ("revenue", "assets", "liabilities", "net income", "variance", "fy") if kw in table_header_text)
         hdr_boost_med = sum(1.1 for kw in ("test", "reference range", "result", "unit", "normal") if kw in table_header_text)
         hdr_boost_hr = sum(1.0 for kw in ("earnings", "deductions", "net pay", "basic", "salary", "hours") if kw in table_header_text)
         form_widget_boost = 5.0 if has_form_fields else 0.0
 
-        scores = {
+        railway_visual_boost = 0.0
+        eng_drawing_boost = 0.0
+        classification_signals: List[str] = []
+
+        if large_sheet or max_page_dim >= 1500.0 or total_drawings >= 1500:
+            eng_drawing_boost += 3.2
+            classification_signals.append(f"large_vector_sheet(drawings={total_drawings}, max_dim={int(max_page_dim)}pt)")
+        if max_aspect >= 2.2 and total_drawings >= 400:
+            eng_drawing_boost += 1.5
+            classification_signals.append(f"wide_engineering_aspect({round(max_aspect, 2)})")
+        if re.search(r"\b(?:sip|ei\s+sip|l-xing|sk[-/]\d{2,4}|signal\s+aspect\s+control|ch[:.]?\s*\d+(?:\.\d+)?\s*(?:km|m))\b", combined, re.I):
+            railway_visual_boost += 3.5
+            classification_signals.append("railway_sip_identifiers")
+        if "railway" in combined or "n.f. railway" in combined or "interlocking" in combined:
+            railway_visual_boost += 1.6
+
+        scores: Dict[str, float] = {
             "academic_attendance": academic_score * 1.6 + title_boost_acad + hdr_boost_acad + (gov_acad_score * 0.4 if academic_score >= 2 else 0.0),
             "banking_statement": banking_score * 1.5 + hdr_boost_bank,
             "financial_invoice": invoice_score * 1.45 + hdr_boost_inv,
+            "cost_estimation": cost_est_score * 1.65 + (hdr_boost_cost if cost_est_score >= 1 else 0.0),
             "financial_statement": fin_stmt_score * 1.55 + hdr_boost_fin,
             "expense_report": expense_score * 1.45,
             "inventory_stock": inventory_score * 1.45,
@@ -155,48 +225,92 @@ class DocumentClassifier:
             "legal_contract": legal_score * 1.55,
             "hr_payroll": hr_score * 1.5 + hdr_boost_hr,
             "form_application": form_score * 1.4 + form_widget_boost,
-            "railway_signalling": railway_score * 1.8,
-            "engineering_spec": eng_score * 1.2,
+            "railway_signalling": railway_score * 1.8 + railway_visual_boost + (1.8 if large_sheet and (railway_score >= 2 or railway_visual_boost > 0) else 0.0),
+            "engineering_drawing": (eng_score * 1.35 + eng_drawing_boost) if (large_sheet or total_drawings >= 400 or eng_score >= 3) else eng_score * 0.8,
+            "engineering_spec": eng_score * 1.2 if not (large_sheet or total_drawings >= 400) else eng_score * 0.5,
             "government_academic": gov_acad_score * 1.2,
         }
 
-        # Guard: Do not let minor stray railway words hijack strongly academic/financial/medical/legal/form documents
+        # Strict guards: Excel workbooks must NEVER be forced into railway signal / engineering drawing
+        if is_excel_file:
+            scores["railway_signalling"] = 0.0
+            scores["engineering_drawing"] = 0.0
+            classification_signals.append("excel_file_guard")
+
+        # Never let minor stray railway words hijack strongly academic/financial/medical/legal/form/invoice docs
         if max(
             scores["academic_attendance"],
             scores["financial_invoice"],
+            scores["cost_estimation"],
             scores["financial_statement"],
             scores["banking_statement"],
             scores["medical_lab"],
             scores["legal_contract"],
             scores["hr_payroll"],
             scores["form_application"],
-        ) >= 4.0 and scores["railway_signalling"] < 5.0:
+        ) >= 4.0 and scores["railway_signalling"] < 6.0:
             scores["railway_signalling"] = 0.0
 
-        top_domain, top_score = max(scores.items(), key=lambda x: x[1])
+        # Never classify an invoice as an engineering drawing unless zero invoice signal
+        if scores["financial_invoice"] >= 3.5 and total_drawings < 1000:
+            scores["engineering_drawing"] = 0.0
+
+        sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        top_domain, top_score = sorted_scores[0]
+        second_score = sorted_scores[1][1] if len(sorted_scores) > 1 else 0.0
         total_table_rows = sum(len(t.get("rows") or []) for t in (tables or []))
 
-        if top_score < 2.5:
+        needs_manual_review = False
+        uncertainty_reason: Optional[str] = None
+
+        if is_excel_file and top_score < 4.0:
+            domain = "spreadsheet_tabular"
+            confidence = 0.93
+        elif is_word_file and top_score < 3.0:
+            domain = "word_document"
+            confidence = 0.84
+        elif top_score < 2.5:
             if total_table_rows >= 3:
                 domain = "spreadsheet_tabular"
                 confidence = min(0.92, round(0.76 + min(total_table_rows, 50) * 0.003, 2))
+            elif large_sheet or total_drawings >= 1500:
+                domain = "engineering_drawing"
+                confidence = 0.78
             elif is_scanned_doc:
                 domain = "scanned_document"
                 confidence = 0.74
-            elif len(text.split()) >= 35 and eng_score < 2 and railway_score == 0:
+            elif is_image_file:
+                domain = "image_document"
+                confidence = 0.66
+                needs_manual_review = True
+                uncertainty_reason = "Image uploaded with insufficient textual markers for specialized domain routing."
+            elif len((text or "").split()) >= 35 and eng_score < 2 and railway_score == 0:
                 domain = "report_narrative"
                 confidence = 0.78
             else:
                 domain = "general_technical"
-                confidence = 0.72
+                confidence = 0.64
+                needs_manual_review = True
+                uncertainty_reason = "Low keyword & structural confidence; routed to general document extraction for manual check."
         else:
             domain = top_domain
             confidence = min(0.98, round(0.70 + (top_score * 0.03), 2))
+            if (top_score - second_score) < 0.65 and top_score < 5.0:
+                needs_manual_review = True
+                uncertainty_reason = f"Close classification tie between '{domain}' ({round(top_score, 2)}) and '{sorted_scores[1][0]}' ({round(second_score, 2)})."
+
+        category_label = self.DOMAIN_CATEGORY_LABELS.get(domain, domain.replace("_", " ").title())
+        if is_excel_file and domain == "spreadsheet_tabular":
+            category_label = "Excel Workbook"
 
         return {
             "domain": domain,
             "confidence": confidence,
-            "domain_label": domain.replace("_", " ").title(),
+            "domain_label": category_label,
+            "category_label": category_label,
+            "needs_manual_review": needs_manual_review,
+            "uncertainty_reason": uncertainty_reason,
+            "classification_signals": classification_signals,
             "target_columns": self._get_target_columns(domain),
             "scores": {k: round(v, 2) for k, v in scores.items()},
         }
@@ -219,6 +333,16 @@ class DocumentClassifier:
             return [
                 "Invoice Number", "Invoice Date", "Vendor", "Item / Description",
                 "Quantity", "Unit Price", "Total Amount", "Validation Status"
+            ]
+        if domain == "cost_estimation":
+            return [
+                "Item No.", "Description", "Unit", "Quantity",
+                "Unit Rate", "Total Estimated Cost", "Page Reference", "Validation Status"
+            ]
+        if domain == "engineering_drawing":
+            return [
+                "Element Type", "Identifier", "Specification / Value", "Unit / Dimension",
+                "Spatial BBox", "Page Reference", "Verification Status"
             ]
         if domain == "financial_statement":
             return [

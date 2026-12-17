@@ -1907,22 +1907,58 @@ class ExcelAutomationEngine:
         import io
 
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Extracted_Data"
-        ws.views.sheetView[0].showGridLines = True
+        has_ws_buckets = any(
+            isinstance(r.get("structured_row"), dict) and str(r["structured_row"].get("_worksheet") or "").strip()
+            for r in (records or [])
+        )
+        used_names = set()
 
-        source_headers = cls._collect_source_fields(records) if records else ["Field Name", "Extracted Value", "Page", "Source Document"]
-        cls._write_styled_headers_openpyxl(ws, source_headers)
-        for idx, rec in enumerate(records, start=2):
-            flat = cls._record_to_flat_dict(rec)
-            vals = [cls._parse_typed_cell(h, flat.get(h, "")) for h in source_headers]
-            cls._write_row_openpyxl(ws, idx, source_headers, vals, rec)
-        ws.freeze_panes = "A2"
-        if source_headers:
-            ws.auto_filter.ref = f"A1:{get_column_letter(len(source_headers))}{max(1, len(records) + 1)}"
-        cls._autofit_columns(ws)
+        if has_ws_buckets:
+            buckets: Dict[str, List[Dict[str, Any]]] = {}
+            for r in records:
+                sr = r.get("structured_row") if isinstance(r.get("structured_row"), dict) else {}
+                ws_hint = str(sr.get("_worksheet") or "Extracted_Data").strip()
+                sname = cls.sanitize_sheet_name(ws_hint)
+                buckets.setdefault(sname, []).append(r)
 
-        used_names = {ws.title.lower()}
+            first_ws = wb.active
+            for idx_b, (b_name, b_recs) in enumerate(buckets.items()):
+                target_name = b_name
+                sfx = 1
+                while target_name.lower() in used_names:
+                    target_name = cls.sanitize_sheet_name(f"{b_name[:26]}_{sfx}")
+                    sfx += 1
+                used_names.add(target_name.lower())
+
+                cur_ws = first_ws if idx_b == 0 else wb.create_sheet(title=target_name)
+                cur_ws.title = target_name
+                cur_ws.views.sheetView[0].showGridLines = True
+                headers_b = cls._collect_source_fields(b_recs)
+                cls._write_styled_headers_openpyxl(cur_ws, headers_b)
+                for r_idx, rec in enumerate(b_recs, start=2):
+                    flat = cls._record_to_flat_dict(rec)
+                    vals = [cls._parse_typed_cell(h, flat.get(h, "")) for h in headers_b]
+                    cls._write_row_openpyxl(cur_ws, r_idx, headers_b, vals, rec)
+                cur_ws.freeze_panes = "A2"
+                if headers_b:
+                    cur_ws.auto_filter.ref = f"A1:{get_column_letter(len(headers_b))}{max(1, len(b_recs) + 1)}"
+                cls._autofit_columns(cur_ws)
+        else:
+            ws = wb.active
+            ws.title = "Extracted_Data"
+            ws.views.sheetView[0].showGridLines = True
+
+            source_headers = cls._collect_source_fields(records) if records else ["Field Name", "Extracted Value", "Page", "Source Document"]
+            cls._write_styled_headers_openpyxl(ws, source_headers)
+            for idx, rec in enumerate(records, start=2):
+                flat = cls._record_to_flat_dict(rec)
+                vals = [cls._parse_typed_cell(h, flat.get(h, "")) for h in source_headers]
+                cls._write_row_openpyxl(ws, idx, source_headers, vals, rec)
+            ws.freeze_panes = "A2"
+            if source_headers:
+                ws.auto_filter.ref = f"A1:{get_column_letter(len(source_headers))}{max(1, len(records) + 1)}"
+            cls._autofit_columns(ws)
+            used_names = {ws.title.lower()}
         for t_idx, tbl in enumerate(tables or [], start=1):
             headers = [str(h) for h in (tbl.get("headers") or []) if str(h).strip()]
             rows = tbl.get("rows") or []

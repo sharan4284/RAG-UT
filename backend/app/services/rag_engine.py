@@ -117,6 +117,7 @@ class StructureAwareChunker:
         text_pages: List[Dict[str, Any]],
         tables: List[Dict[str, Any]],
         diagram_analyses: List[Dict[str, Any]],
+        engineering_report: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         chunks: List[Dict[str, Any]] = []
         chunk_idx = 0
@@ -286,6 +287,118 @@ class StructureAwareChunker:
                 },
             })
             chunk_idx += 1
+
+        # 4. Coordinate-aware Engineering & Railway Signalling structured RAG chunks
+        if engineering_report is not None:
+            rep = engineering_report.model_dump() if hasattr(engineering_report, "model_dump") else dict(engineering_report)
+            ov = rep.get("overview") or {}
+            geom = rep.get("geometry_summary") or {}
+
+            def _add_eng_chunk(c_type: str, heading: str, page_no: int, body_lines: List[str]):
+                nonlocal chunk_idx
+                body_str = "\n".join(ln for ln in body_lines if ln and str(ln).strip()).strip()
+                if not body_str:
+                    return
+                content = f"[Document: {filename} | Page {page_no} | Engineering Section: {heading}]\n{body_str}"
+                chunks.append({
+                    "chunk_index": chunk_idx,
+                    "chunk_type": c_type,
+                    "page_number": page_no,
+                    "section_heading": heading,
+                    "table_title": heading,
+                    "headers": [],
+                    "content": content,
+                    "token_count": len(content.split()),
+                    "metadata": {
+                        "document_id": document_id,
+                        "session_id": session_id,
+                        "filename": filename,
+                        "content_hash": content_hash or "",
+                        "domain": domain,
+                        "page_number": page_no,
+                        "chunk_index": chunk_idx,
+                        "chunk_type": c_type,
+                        "section_heading": heading,
+                        "table_title": heading,
+                        "headers_csv": "",
+                        "source_ref": f"{filename} · Page {page_no} ({heading})",
+                    },
+                })
+                chunk_idx += 1
+
+            _add_eng_chunk("engineering_overview", "Document Overview & Title Block", 1, [
+                f"Drawing Title: {ov.get('drawing_title', 'NOT FOUND')}",
+                f"Drawing Number: {ov.get('drawing_number', 'NOT FOUND')} | Revision: {ov.get('revision_number', 'NOT FOUND')}",
+                f"Railway Station: {ov.get('railway_station_name', 'NOT FOUND')} ({ov.get('station_code', 'NOT FOUND')})",
+                f"Railway Zone: {ov.get('railway_zone', 'NOT FOUND')} | Division: {ov.get('division', 'NOT FOUND')}",
+                f"Department: {ov.get('department', 'NOT FOUND')} | Project / Scope: {ov.get('project_name', 'NOT FOUND')}",
+                f"Location / Scale / Gauge: {ov.get('location_info', 'NOT FOUND')}",
+                f"Page Dimensions: {ov.get('page_dimensions', 'NOT FOUND')} | Approval Status: {ov.get('approval_status', 'NOT FOUND')}",
+                f"Vector Geometry: Red strokes={geom.get('red_strokes', 0)}, Black strokes={geom.get('black_strokes', 0)}, Green strokes={geom.get('green_strokes', 0)}",
+            ])
+
+            lcs = rep.get("level_crossings") or []
+            if lcs:
+                lc_lines = [
+                    f"LC {lc['lc_number']}: Class={lc.get('classification')}, Manning={lc.get('manning_status')}, "
+                    f"Chainage={lc.get('chainage')}, Km={lc.get('km_reference')}, OHE={lc.get('ohe_mast_ref')}, "
+                    f"TVU={lc.get('tvu_details')}, Page={lc.get('page_number', 1)}"
+                    + (f" @(x={int(lc['position_bbox']['x'])}, y={int(lc['position_bbox']['y'])})" if lc.get("position_bbox") else "")
+                    for lc in lcs
+                ]
+                _add_eng_chunk("engineering_lc", "Level Crossing References (L-Xing)", 1, lc_lines)
+
+            charts = rep.get("aspect_charts") or []
+            if charts:
+                chart_lines = [
+                    f"{c['chart_name']} ({c['direction']}) Row={c['line_no']}: "
+                    + ", ".join(f"{k}={v}" for k, v in (c.get("signal_columns") or {}).items() if v)
+                    for c in charts
+                ]
+                _add_eng_chunk("engineering_chart", "Signal Aspect Control Chart (UP & DN)", 1, chart_lines)
+
+            routes = rep.get("routes") or []
+            if routes:
+                rt_lines = [
+                    f"Route {r['route_id']} [{r.get('section_mapping', '')}] Source={r.get('source_signal')}: "
+                    f"{r.get('destination_or_overlap')} ({r.get('related_chart_ref')}) [Page {r.get('page_number', 1)}]"
+                    for r in routes[:60]
+                ]
+                _add_eng_chunk("engineering_route", "Route Information & Signal Overlaps", 1, rt_lines)
+
+            signals = rep.get("signals") or []
+            if signals:
+                sig_lines = [
+                    f"Signal {s['signal_id']}: Category={s.get('signal_category')}, Direction={s.get('signal_direction')}, "
+                    f"Line={s.get('associated_line')}, Chainage={s.get('associated_chainage')}, Page={s.get('page_number', 1)}"
+                    for s in signals[:80]
+                ]
+                _add_eng_chunk("engineering_signals", "Railway Signals Inventory", 1, sig_lines)
+
+            tracks = rep.get("tracks") or []
+            if tracks:
+                trk_lines = [
+                    f"{t['track_id']} [{t.get('track_layout', '')}] ({t.get('direction', '')}): "
+                    f"{t.get('track_relationships', '')} | Meas={t.get('measurements', '')}"
+                    for t in tracks[:50]
+                ]
+                _add_eng_chunk("engineering_tracks", "Track Layout, Platforms & Turnouts", 1, trk_lines)
+
+            meas = rep.get("measurements") or []
+            if meas:
+                ms_lines = [
+                    f"{m['measurement_type']}: {m['raw_value']} (unit={m.get('unit', '')}) | Context={m.get('context_label', '')[:80]}"
+                    for m in meas[:80]
+                ]
+                _add_eng_chunk("engineering_measurement", "Chainage & Engineering Measurements", 1, ms_lines)
+
+            approvals = rep.get("approvals") or []
+            if approvals:
+                ap_lines = [
+                    f"{ap['designation']} | {ap['name']} | {ap.get('digital_signature_text', '')} | Date={ap.get('signature_date', '')} [Page {ap.get('page_number', 1)}]"
+                    for ap in approvals
+                ]
+                _add_eng_chunk("engineering_approval", "Approval Information & Digital Signatures", 1, ap_lines)
 
         return chunks
 
@@ -822,7 +935,7 @@ class RagDocumentEngine:
         )
 
         has_structured_domain_rows = any(r.get("structured_row") is not None for r in enriched_records)
-        if llm_records and not (domain == "academic_attendance" and has_structured_domain_rows and not cleaned_targets):
+        if llm_records and not (domain in ("academic_attendance", "railway_signalling", "engineering_drawing") and has_structured_domain_rows and not cleaned_targets):
             existing_sigs = {
                 (str(r.get("field_name") or "").strip().lower(), str(r.get("value") or "").strip().lower())
                 for r in enriched_records

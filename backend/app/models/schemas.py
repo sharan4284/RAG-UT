@@ -64,6 +64,7 @@ class DocumentDetail(BaseModel):
     rag_chunk_count: int = 0
     rag_retrieval_count: int = 0
     failed_pages: List[Dict[str, Any]] = Field(default_factory=list)
+    engineering_summary: Optional[Dict[str, Any]] = None
 
 
 class RagQueryRequest(BaseModel):

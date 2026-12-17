@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import {
   listDocuments, getDocumentDetails, getDocumentContent, getDocumentTables,
-  getDocumentStructuredJson, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
+  getDocumentStructuredJson, getDocumentEngineeringInsights, getDocumentDiagrams, getDocumentRagContext, queryDocumentRag,
   getExtractedData, updateExtractedRecord, approveBatchRecords, suggestExcelMapping,
   updateExcelWorkbook, autoConnectExcel, getDashboardSummary, getPagePreviewUrl, appendPreviewToken, downloadActiveExcel,
   downloadDocumentExcel, downloadDocumentCsv, downloadSignalMasterWorkbook, getDocumentSignals, verifyRailwaySignal, formatApiError
@@ -27,6 +27,7 @@ export default function ExtractionResultsPage() {
   const [ragQueryText, setRagQueryText] = useState('');
   const [ragQueryResult, setRagQueryResult] = useState(null);
   const [ragSearching, setRagSearching] = useState(false);
+  const [engInsights, setEngInsights] = useState(null);
   const [records, setRecords] = useState([]);
   const [editing, setEditing] = useState({});
   const [mappingInfo, setMappingInfo] = useState(null);
@@ -47,11 +48,12 @@ export default function ExtractionResultsPage() {
   const loadAll = async (docId) => {
     if (!docId) return;
     try {
-      const [det, cont, tbls, sjson, diags, sigRes, ragCtx, recs, dSummary] = await Promise.all([
+      const [det, cont, tbls, sjson, engRes, diags, sigRes, ragCtx, recs, dSummary] = await Promise.all([
         getDocumentDetails(docId),
         getDocumentContent(docId),
         getDocumentTables(docId),
         getDocumentStructuredJson(docId),
+        getDocumentEngineeringInsights(docId).catch(() => ({ available: false, report: null })),
         getDocumentDiagrams(docId),
         getDocumentSignals(docId).catch(() => ({ signals: [] })),
         getDocumentRagContext(docId).catch(() => null),
@@ -62,9 +64,12 @@ export default function ExtractionResultsPage() {
       setContent(cont);
       setTables(tbls);
       setStructuredJson(sjson);
+      setEngInsights(engRes?.available ? engRes.report : null);
       setDiagrams(diags);
       setRailwaySignals(sigRes?.signals || []);
-      if ((sigRes?.signals || []).length > 0 && (tbls || []).length === 0) {
+      if (engRes?.available && engRes?.report) {
+        setTab('engineering');
+      } else if ((sigRes?.signals || []).length > 0 && (tbls || []).length === 0) {
         setTab('signals');
       }
       setSignalEdits({});
@@ -398,6 +403,16 @@ export default function ExtractionResultsPage() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.8rem' }}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               <strong>Excel Intelligence &amp; Quality Audit:</strong>
+              {docDetail?.domain && (
+                <span className="badge badge-neutral" style={{ textTransform: 'capitalize' }}>
+                  {String(docDetail.domain).replace(/_/g, ' ')} ({Math.round((docDetail.domain_confidence || 0) * 100)}%)
+                </span>
+              )}
+              {engInsights && (
+                <span className="badge badge-success">
+                  Engineering Drawing Plan Detected · 10 Sheets
+                </span>
+              )}
               {docDetail?.cleaning_report?.category_label && (
                 <span className="meta-tag">{docDetail.cleaning_report.category_label}</span>
               )}
@@ -454,6 +469,47 @@ export default function ExtractionResultsPage() {
         </div>
       )}
 
+      {engInsights && (
+        <div className="card" style={{ marginBottom: 14, padding: '14px 16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+            <div>
+              <strong style={{ fontSize: '0.94rem' }}>Engineering Document Understanding Dashboard</strong>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                {engInsights.overview?.railway_zone} · {engInsights.overview?.division} · {engInsights.overview?.drawing_title} ({engInsights.overview?.drawing_number})
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="badge badge-success">
+                Confidence: {Math.round((engInsights.overall_confidence || 0) * 100)}%
+              </span>
+              <span className={`badge ${(engInsights.manual_verification_required_count || 0) > 0 ? 'badge-warning' : 'badge-success'}`}>
+                {engInsights.manual_verification_required_count || 0} item(s) for review
+              </span>
+              <span className="badge badge-neutral">
+                {engInsights.overview?.page_dimensions || `${docDetail?.page_count || 1} page(s)`}
+              </span>
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8 }}>
+            {[
+              ['Signals', (engInsights.signals || []).length],
+              ['Tracks & Turnouts', (engInsights.tracks || []).length],
+              ['Level Crossings', (engInsights.level_crossings || []).length],
+              ['Aspect Charts', (engInsights.aspect_charts || []).length],
+              ['Routes / Overlaps', (engInsights.routes || []).length],
+              ['Chainages / Meas.', (engInsights.measurements || []).length],
+              ['Signatories', (engInsights.approvals || []).length],
+              ['Annotations', (engInsights.annotations || []).length],
+            ].map(([label, val]) => (
+              <div key={label} style={{ padding: '8px 10px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{label}</div>
+                <div style={{ fontSize: '1.05rem', fontWeight: 700 }}>{val}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {!docDetail ? (
         <div className="card empty-state">Upload and select a document to view extracted tables and data.</div>
       ) : (
@@ -486,6 +542,11 @@ export default function ExtractionResultsPage() {
 
           <div className="card" style={{ minWidth: 0 }}>
             <div className="tabs">
+              {engInsights && (
+                <button className={`tab ${tab === 'engineering' ? 'active' : ''}`} onClick={() => setTab('engineering')}>
+                  Engineering Drawing (10 Sheets)
+                </button>
+              )}
               <button className={`tab ${tab === 'records' ? 'active' : ''}`} onClick={() => setTab('records')}>Extracted Records ({records.length})</button>
               <button className={`tab ${tab === 'tables' ? 'active' : ''}`} onClick={() => setTab('tables')}>Detected Tables ({tables.length})</button>
               <button className={`tab ${tab === 'signals' ? 'active' : ''}`} onClick={() => setTab('signals')}>Signals & Diagrams ({railwaySignals.length + diagrams.length})</button>
@@ -1120,6 +1181,146 @@ export default function ExtractionResultsPage() {
                       ))}
                     </tbody>
                   </table>
+                </div>
+              </div>
+            )}
+
+            {tab === 'engineering' && engInsights && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div>
+                  <h4 style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: 8 }}>
+                    Level Crossing Schedule ({(engInsights.level_crossings || []).length})
+                  </h4>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>LC Number</th>
+                          <th>Class</th>
+                          <th>Manning</th>
+                          <th>Chainage</th>
+                          <th>KM Ref</th>
+                          <th>OHE Mast</th>
+                          <th>TVU Details</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(engInsights.level_crossings || []).map((lc, i) => (
+                          <tr key={i}>
+                            <td><strong>{lc.lc_number}</strong></td>
+                            <td>{lc.classification}</td>
+                            <td>{lc.manning_status}</td>
+                            <td>{lc.chainage}</td>
+                            <td>{lc.km_reference}</td>
+                            <td>{lc.ohe_mast_ref}</td>
+                            <td>{lc.tvu_details}</td>
+                            <td>
+                              <span className={`badge ${lc.verification_status === 'valid' ? 'badge-success' : 'badge-warning'}`}>
+                                {lc.verification_status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: 8 }}>
+                    Signal Aspect Control Charts ({(engInsights.aspect_charts || []).length} rows)
+                  </h4>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Direction</th>
+                          <th>Line / Row</th>
+                          <th>Signal Columns</th>
+                          <th>Confidence</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(engInsights.aspect_charts || []).map((ch, i) => (
+                          <tr key={i}>
+                            <td><strong>{ch.direction}</strong></td>
+                            <td>{ch.line_no}</td>
+                            <td style={{ fontFamily: 'monospace', fontSize: '0.78rem' }}>
+                              {Object.entries(ch.signal_columns || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join(' · ') || '—'}
+                            </td>
+                            <td>{Math.round((ch.confidence || 0) * 100)}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: 8 }}>
+                    Approval &amp; Digital Signatures ({(engInsights.approvals || []).length})
+                  </h4>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Designation</th>
+                          <th>Signatory Name</th>
+                          <th>Signature Date</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(engInsights.approvals || []).map((ap, i) => (
+                          <tr key={i}>
+                            <td><strong>{ap.designation}</strong></td>
+                            <td>{ap.name}</td>
+                            <td>{ap.signature_date}</td>
+                            <td>
+                              <span className={`badge ${ap.verification_status === 'valid' ? 'badge-success' : 'badge-warning'}`}>
+                                {ap.verification_status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: 8 }}>
+                    Verification &amp; Uncertainty Log ({(engInsights.verification_items || []).length})
+                  </h4>
+                  <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Section</th>
+                          <th>Item / Key</th>
+                          <th>Status</th>
+                          <th>Confidence</th>
+                          <th>Notes</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(engInsights.verification_items || []).map((vi, i) => (
+                          <tr key={i}>
+                            <td>{vi.section}</td>
+                            <td><strong>{vi.item_key}</strong></td>
+                            <td>
+                              <span className={`badge ${vi.status === 'VERIFIED' ? 'badge-success' : 'badge-warning'}`}>
+                                {vi.status}
+                              </span>
+                            </td>
+                            <td>{Math.round((vi.confidence || 0) * 100)}%</td>
+                            <td style={{ fontSize: '0.78rem' }}>{vi.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
             )}

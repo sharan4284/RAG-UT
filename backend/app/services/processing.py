@@ -427,6 +427,13 @@ class DocumentProcessor:
             await self._check_cancelled(db_session, job)
             all_scanned_pages = bool(text_pages) and all(bool(tp.get("is_scanned")) for tp in text_pages)
             has_form_fields = any(bool(tp.get("form_fields")) for tp in text_pages)
+            pdf_page_metrics: List[Dict[str, Any]] = []
+            if file_path.suffix.lower() == ".pdf" and file_path.exists():
+                from app.services.engineering_pdf_inspector import EngineeringPdfInspector
+                pdf_page_metrics = await asyncio.to_thread(
+                    EngineeringPdfInspector.inspect_pdf_pages, file_path
+                )
+
             classification = await asyncio.to_thread(
                 self.classifier.classify,
                 full_text,
@@ -434,10 +441,158 @@ class DocumentProcessor:
                 tables=tables,
                 is_scanned_doc=all_scanned_pages,
                 has_form_fields=has_form_fields,
+                file_type=document.file_type,
+                page_metrics=pdf_page_metrics,
             )
             domain = classification["domain"]
             document.domain = domain
             document.domain_confidence = classification["confidence"]
+
+            # 5b. LARGE-FORMAT ENGINEERING / RAILWAY SIGNALLING TILED SPATIAL PIPELINE
+            eng_report = None
+            is_large_eng_sheet = any(bool(m.get("is_large_engineering_sheet")) for m in pdf_page_metrics)
+            if (
+                file_path.suffix.lower() == ".pdf"
+                and file_path.exists()
+                and (is_large_eng_sheet or domain in ("railway_signalling", "engineering_drawing"))
+            ):
+                from app.services.engineering_pdf_inspector import EngineeringPdfInspector
+                from app.services.engineering_drawing_agent import EngineeringDrawingAgent
+
+                await self._step(
+                    db_session, job, document_id, "vision_analysis", "running", 36,
+                    "Running high-res tiled spatial extraction & CAD vector analysis",
+                )
+                eng_inspector = EngineeringPdfInspector(ocr_service=self.parser.ocr)
+                eng_payload = await asyncio.to_thread(
+                    eng_inspector.extract_engineering_document,
+                    file_path,
+                    pdf_page_metrics,
+                )
+                eng_agent = EngineeringDrawingAgent()
+                eng_report = await asyncio.to_thread(
+                    eng_agent.extract,
+                    document.filename,
+                    eng_payload,
+                    text_pages,
+                    classification,
+                )
+
+                # Enrich text_pages & full_text with deduplicated tiled CAD text so RAG captures every annotation
+                tile_by_page: Dict[int, List[str]] = {}
+                for ob in eng_payload.get("ocr_boxes") or []:
+                    pno_ob = int(ob.get("page", 1))
+                    txt_ob = str(ob.get("text") or "").strip()
+                    if txt_ob:
+                        tile_by_page.setdefault(pno_ob, []).append(txt_ob)
+                for tp in text_pages:
+                    pno_tp = int(tp.get("page", 1))
+                    extra_tokens = tile_by_page.get(pno_tp) or []
+                    if extra_tokens:
+                        existing_norm = str(tp.get("text") or "")
+                        seen_lines = set(existing_norm.splitlines())
+                        add_lines = [t for t in dict.fromkeys(extra_tokens) if t not in seen_lines]
+                        if add_lines:
+                            combined_tp = (existing_norm + "\n" + "\n".join(add_lines)).strip()
+                            tp["text"] = combined_tp
+                            tp["word_count"] = len(combined_tp.split())
+                            tp["ocr_engine"] = "tiled_cad_hybrid"
+                page_texts_payload = [
+                    {
+                        "page": tp.get("page", 1),
+                        "text": tp.get("text", ""),
+                        "is_scanned": tp.get("is_scanned", False),
+                        "ocr_engine": tp.get("ocr_engine", "digital"),
+                        "word_count": tp.get("word_count", 0),
+                    }
+                    for tp in text_pages
+                ]
+                full_text = "\n\n".join(f"--- Page {p['page']} ---\n{p['text']}" for p in page_texts_payload)
+                document.full_text = full_text
+                document.page_texts_json = json.dumps(page_texts_payload, ensure_ascii=False)
+
+                # Re-run intelligent classification with enriched tiled text & vector metrics
+                classification = await asyncio.to_thread(
+                    self.classifier.classify,
+                    full_text,
+                    document.filename,
+                    tables=tables,
+                    is_scanned_doc=all_scanned_pages,
+                    has_form_fields=has_form_fields,
+                    file_type=document.file_type,
+                    page_metrics=pdf_page_metrics,
+                )
+                domain = classification["domain"]
+                document.domain = domain
+                document.domain_confidence = classification["confidence"]
+                eng_report.document_type = domain
+
+                # Replace giant outer page-border frame tables with genuine structured engineering tables
+                clean_eng_tables: List[Dict[str, Any]] = []
+                up_chart_rows = [c for c in eng_report.aspect_charts if c.direction == "UP"]
+                dn_chart_rows = [c for c in eng_report.aspect_charts if c.direction == "DN"]
+                for ch_dir, ch_rows in (("UP", up_chart_rows), ("DN", dn_chart_rows)):
+                    if not ch_rows:
+                        continue
+                    cols = ["Line No."] + list(ch_rows[0].signal_columns.keys())
+                    mat = [[r.line_no] + [r.signal_columns.get(k, "") for k in ch_rows[0].signal_columns.keys()] for r in ch_rows]
+                    clean_eng_tables.append({
+                        "page": 1,
+                        "title": f"Signal Aspect Control Chart ({ch_dir})",
+                        "headers": cols,
+                        "rows": mat,
+                        "extraction_method": "tiled_vector_table",
+                        "confidence": 0.96,
+                    })
+                if eng_report.routes:
+                    clean_eng_tables.append({
+                        "page": 1,
+                        "title": "Route & Signal Overlaps Table",
+                        "headers": ["Route ID", "Source Signal", "Direction", "Overlap / Destination", "Points"],
+                        "rows": [
+                            [r.route_id, r.source_signal, r.section_mapping, r.destination_or_overlap, r.points_and_conditions]
+                            for r in eng_report.routes[:60]
+                        ],
+                        "extraction_method": "tiled_vector_table",
+                        "confidence": 0.95,
+                    })
+                if eng_report.level_crossings:
+                    clean_eng_tables.append({
+                        "page": 1,
+                        "title": "Level Crossing Schedule",
+                        "headers": ["LC No.", "Class", "Manning", "Chainage", "KM Ref", "OHE Mast", "TVU"],
+                        "rows": [
+                            [lc.lc_number, lc.classification, lc.manning_status, lc.chainage, lc.km_reference, lc.ohe_mast_ref, lc.tvu_details]
+                            for lc in eng_report.level_crossings
+                        ],
+                        "extraction_method": "spatial_clustering",
+                        "confidence": 0.96,
+                    })
+                if eng_report.approvals:
+                    clean_eng_tables.append({
+                        "page": 1,
+                        "title": "Approval & Digital Signature Block",
+                        "headers": ["Designation", "Signatory Name", "Digital Signature Text", "Signature Date"],
+                        "rows": [
+                            [ap.designation, ap.name, ap.digital_signature_text, ap.signature_date]
+                            for ap in eng_report.approvals
+                        ],
+                        "extraction_method": "digital_span_alignment",
+                        "confidence": 0.99,
+                    })
+                if clean_eng_tables:
+                    tables = clean_eng_tables
+
+                # Persist structured EngineeringDrawingReport JSON sidecar for Dashboard & API retrieval
+                try:
+                    self.settings.output_path.mkdir(parents=True, exist_ok=True)
+                    eng_json_path = self.settings.output_path / f"eng_report_doc_{document_id}.json"
+                    eng_json_path.write_text(
+                        json.dumps(eng_report.model_dump(), ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception as save_exc:
+                    logger.warning(f"Failed saving engineering insights JSON for doc {document_id}: {save_exc}")
 
             # 6. VISION & DIAGRAM ANALYSIS (Strictly routed by Document Classification; NEVER runs Railway CV on Academic/Tabular/Financial logos)
             vision_health = self.vision_service.get_health()
@@ -458,11 +613,17 @@ class DocumentProcessor:
             from app.services.railway_signal_analyzer import RailwaySignalAnalyzer, SAFETY_NOTICE
 
             # On multi-page academic/spreadsheet/financial/legal/medical/form PDFs with extracted tables, skip running OpenCV diagram detection over repeated logos
-            skip_embedded_logo_cv = (not is_standalone_image) and domain in (
-                "academic_attendance", "spreadsheet_tabular", "financial_invoice",
-                "financial_statement", "banking_statement", "expense_report",
-                "inventory_stock", "medical_lab", "legal_contract", "hr_payroll", "form_application",
-            ) and (bool(tables) or domain in ("legal_contract", "form_application"))
+            skip_embedded_logo_cv = (not is_standalone_image) and (
+                eng_report is not None
+                or (
+                    domain in (
+                        "academic_attendance", "spreadsheet_tabular", "financial_invoice",
+                        "financial_statement", "banking_statement", "expense_report",
+                        "inventory_stock", "medical_lab", "legal_contract", "hr_payroll", "form_application",
+                    )
+                    and (bool(tables) or domain in ("legal_contract", "form_application"))
+                )
+            )
 
             if not skip_embedded_logo_cv:
                 for idx, img_info in enumerate(extracted_images, start=1):
@@ -654,6 +815,7 @@ class DocumentProcessor:
                 text_pages=text_pages,
                 tables=persisted_tables,
                 diagram_analyses=diagram_analyses,
+                engineering_report=eng_report,
             )
             await self._step(
                 db_session, job, document_id, "chunking", "completed", 58,
@@ -700,6 +862,11 @@ class DocumentProcessor:
                 specialized_recs = acad_res.get("records", [])
             elif domain == "banking_statement":
                 specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_banking_records, text_pages, persisted_tables)
+            elif domain in ("railway_signalling", "engineering_drawing", "engineering_spec") and eng_report is not None:
+                from app.services.engineering_drawing_agent import EngineeringDrawingAgent
+                specialized_recs = await asyncio.to_thread(
+                    EngineeringDrawingAgent.to_excel_sheet_records, eng_report, document.filename
+                )
             elif domain == "railway_signalling":
                 specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_railway_records, text_pages, persisted_tables, diagram_analyses)
             elif domain == "financial_invoice":
@@ -724,8 +891,10 @@ class DocumentProcessor:
             has_specialized_rows = any(r.get("structured_row") is not None for r in specialized_recs)
             skip_gen_tables = has_specialized_rows or bool(vision_signals)
             skip_gen_text = bool(vision_signals) or (
+                eng_report is not None and has_specialized_rows
+            ) or (
                 domain in (
-                    "academic_attendance", "banking_statement", "financial_invoice",
+                    "academic_attendance", "banking_statement", "financial_invoice", "cost_estimation",
                     "financial_statement", "inventory_stock", "expense_report",
                     "medical_lab", "legal_contract", "hr_payroll", "form_application",
                 )
@@ -817,6 +986,7 @@ class DocumentProcessor:
                 if r.get("validation_status") != "needs_review"
                 or r.get("source_type") == "railway_signal_cv"
                 or domain == "academic_attendance"
+                or eng_report is not None
                 or (
                     isinstance(r.get("structured_row"), dict)
                     and float(r.get("confidence", 0.0)) >= 0.85
@@ -837,7 +1007,7 @@ class DocumentProcessor:
                 }
                 rag_tab = (
                     f"RAG_Doc{document_id}"
-                    if (not worksheet_name and len(struct_rows) > 0)
+                    if (not worksheet_name and len(struct_rows) > 0 and eng_report is None)
                     else ""
                 )[:31]
                 extra_rag_rows: List[Dict[str, Any]] = []

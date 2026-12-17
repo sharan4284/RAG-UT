@@ -1069,6 +1069,47 @@ async def get_document_details(document_id: int, request: Request, response: Res
     chunk_count = (await db.execute(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document_id))).scalar_one()
     ret_count = (await db.execute(select(func.count(RagRetrievalLog.id)).where(RagRetrievalLog.document_id == document_id))).scalar_one()
 
+    eng_summary: Optional[Dict[str, Any]] = None
+    try:
+        eng_json_path = settings.output_path / f"eng_report_doc_{document_id}.json"
+        if eng_json_path.exists():
+            raw_eng = json.loads(eng_json_path.read_text(encoding="utf-8"))
+            ov = raw_eng.get("overview") or {}
+            geom = raw_eng.get("geometry_summary") or {}
+            eng_summary = {
+                "is_engineering_drawing": True,
+                "document_type": raw_eng.get("document_type", doc.domain),
+                "overview": ov,
+                "counts": {
+                    "signals": len(raw_eng.get("signals") or []),
+                    "tracks": len(raw_eng.get("tracks") or []),
+                    "level_crossings": len(raw_eng.get("level_crossings") or []),
+                    "aspect_charts": len(raw_eng.get("aspect_charts") or []),
+                    "routes": len(raw_eng.get("routes") or []),
+                    "measurements": len(raw_eng.get("measurements") or []),
+                    "approvals": len(raw_eng.get("approvals") or []),
+                    "annotations": len(raw_eng.get("annotations") or []),
+                    "verification_items": len(raw_eng.get("verification_items") or []),
+                },
+                "geometry_summary": geom,
+                "overall_confidence": raw_eng.get("overall_confidence", 0.0),
+                "manual_verification_required_count": raw_eng.get("manual_verification_required_count", 0),
+                "worksheets": [
+                    "Document Overview",
+                    "Signal Information",
+                    "Track Information",
+                    "Level Crossing Information",
+                    "Signal Aspect Control Chart",
+                    "Route Information",
+                    "Engineering Measurements",
+                    "Approval Information",
+                    "Annotations and Extracted Text",
+                    "Verification Confidence Report",
+                ],
+            }
+    except Exception:
+        eng_summary = None
+
     return DocumentDetail(
         id=doc.id,
         filename=doc.filename,
@@ -1095,7 +1136,29 @@ async def get_document_details(document_id: int, request: Request, response: Res
         rag_chunk_count=chunk_count,
         rag_retrieval_count=ret_count,
         failed_pages=_safe_json_list(doc.failed_pages_json),
+        engineering_summary=eng_summary,
     )
+
+
+@router.get("/documents/{document_id}/engineering-insights")
+async def get_document_engineering_insights(
+    document_id: int,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    eng_json_path = settings.output_path / f"eng_report_doc_{document_id}.json"
+    if not eng_json_path.exists():
+        return {"available": False, "document_id": document_id, "report": None}
+    try:
+        report = json.loads(eng_json_path.read_text(encoding="utf-8"))
+        return {"available": True, "document_id": document_id, "report": report}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read engineering insights: {exc}")
 
 
 @router.delete("/documents/{document_id}", response_model=MessageResponse)
