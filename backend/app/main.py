@@ -138,6 +138,13 @@ def _check_storage_ready() -> bool:
         return False
 
 
+@app.get("/", tags=["System"])
+@app.head("/", tags=["System"])
+async def root_status():
+    """Root availability response for Render port binding checks and health probes."""
+    return {"status": "ok", "service": "ExcelFlow RAG UT Backend", "version": settings.app_version}
+
+
 @app.get("/health", tags=["System"])
 async def root_health_check(response: Response):
     """Production root health endpoint verifying database, storage, worker queue, and RAG readiness."""
@@ -173,15 +180,15 @@ async def readiness_check(response: Response):
     now_mono = time.monotonic()
     # On single-container 0.15 vCPU hosts, avoid flipping Render's proxy into 502 due to a brief SELECT 1
     # queue delay while a background job is actively crunching pages and Postgres was just verified healthy.
-    if active_job and _LAST_READY_DB_OK_MONO > 0 and (now_mono - _LAST_READY_DB_OK_MONO) < 20.0:
+    if _LAST_READY_DB_OK_MONO > 0 and (now_mono - _LAST_READY_DB_OK_MONO) < (20.0 if active_job else 12.0):
         db_ok = True
     else:
         try:
-            db_ok = await asyncio.wait_for(ensure_db_connected(max_retries=1), timeout=4.2)
+            db_ok = await asyncio.wait_for(ensure_db_connected(max_retries=2), timeout=8.0)
             if db_ok:
                 _LAST_READY_DB_OK_MONO = time.monotonic()
         except asyncio.TimeoutError:
-            db_ok = bool(active_job and _LAST_READY_DB_OK_MONO > 0 and (time.monotonic() - _LAST_READY_DB_OK_MONO) < 60.0)
+            db_ok = bool(_LAST_READY_DB_OK_MONO > 0 and (time.monotonic() - _LAST_READY_DB_OK_MONO) < (60.0 if active_job else 25.0))
         except Exception:
             db_ok = False
     storage_ok = await asyncio.to_thread(_check_storage_ready)

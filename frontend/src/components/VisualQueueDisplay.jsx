@@ -159,8 +159,12 @@ export default function VisualQueueDisplay({
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
+  const inFlightRef = useRef(false);
+  const lastWsFetchRef = useRef(0);
 
   const fetchQueue = useCallback(async (silent = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       if (!silent) setLoading(true);
       const [jobList, docList] = await Promise.all([
@@ -207,6 +211,7 @@ export default function VisualQueueDisplay({
     } catch (err) {
       setError(formatApiError(err));
     } finally {
+      inFlightRef.current = false;
       if (!silent) setLoading(false);
     }
   }, [compact]);
@@ -225,15 +230,23 @@ export default function VisualQueueDisplay({
           const msg = JSON.parse(evt.data);
           if (!msg || !msg.document_id) return;
 
+          const throttledFetch = () => {
+            const now = Date.now();
+            if (now - lastWsFetchRef.current >= 2500) {
+              lastWsFetchRef.current = now;
+              fetchQueue(true);
+            }
+          };
+
           if (msg.stage === 'uploaded' || msg.stage === 'completed' || msg.stage === 'error' || msg.stage === 'cancelled') {
-            fetchQueue(true);
+            throttledFetch();
             return;
           }
 
           setTasks((prev) => {
             const idx = prev.findIndex((t) => String(t.document_id) === String(msg.document_id));
             if (idx === -1) {
-              fetchQueue(true);
+              throttledFetch();
               return prev;
             }
             const updated = [...prev];
