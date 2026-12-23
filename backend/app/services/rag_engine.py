@@ -118,6 +118,7 @@ class StructureAwareChunker:
         tables: List[Dict[str, Any]],
         diagram_analyses: List[Dict[str, Any]],
         engineering_report: Optional[Any] = None,
+        railway_graph: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         chunks: List[Dict[str, Any]] = []
         chunk_idx = 0
@@ -400,6 +401,75 @@ class StructureAwareChunker:
                 ]
                 _add_eng_chunk("engineering_approval", "Approval Information & Digital Signatures", 1, ap_lines)
 
+        # 5. Railway Track Graph & Spatial Topology Chunks (UP/DN, Points, Curves, Track Circuits, Crossings)
+        if railway_graph is not None:
+            g_dict = railway_graph.model_dump() if hasattr(railway_graph, "model_dump") else dict(railway_graph)
+            g_tables = g_dict.get("categorized_tables") or {}
+            g_nodes = g_dict.get("nodes") or []
+            g_edges = g_dict.get("edges") or []
+            val_sum = g_dict.get("validation_summary") or {}
+
+            def _add_graph_chunk(c_type: str, heading: str, body_lines: List[str]):
+                nonlocal chunk_idx
+                body_str = "\n".join(ln for ln in body_lines if ln and str(ln).strip()).strip()
+                if not body_str:
+                    return
+                content = f"[Document: {filename} | Page 1 | Railway Graph: {heading}]\n{body_str}"
+                chunks.append({
+                    "chunk_index": chunk_idx,
+                    "chunk_type": c_type,
+                    "page_number": 1,
+                    "section_heading": heading,
+                    "table_title": heading,
+                    "headers": [],
+                    "content": content,
+                    "token_count": len(content.split()),
+                    "metadata": {
+                        "document_id": document_id,
+                        "session_id": session_id,
+                        "filename": filename,
+                        "content_hash": content_hash or "",
+                        "domain": domain,
+                        "page_number": 1,
+                        "chunk_index": chunk_idx,
+                        "chunk_type": c_type,
+                        "section_heading": heading,
+                        "table_title": heading,
+                        "headers_csv": "",
+                        "source_ref": f"{filename} · Page 1 ({heading})",
+                    },
+                })
+                chunk_idx += 1
+
+            up_sigs = [s for s in g_tables.get("signal_information", []) if str(s.get("direction")).upper() == "UP"]
+            dn_sigs = [s for s in g_tables.get("signal_information", []) if str(s.get("direction")).upper() == "DN"]
+            _add_graph_chunk("railway_up_dn_signals", "UP & DOWN Railway Signals Summary", [
+                f"Station: {g_dict.get('station_name')} ({g_dict.get('station_code')}) | Drawing No: {g_dict.get('drawing_number')}",
+                "UP Signals: " + (", ".join(f"{s['component_id']} (line={s.get('associated_line')}, ch={s.get('chainage')}, conf={s.get('confidence')})" for s in up_sigs) or "None identified"),
+                "DOWN / DN Signals: " + (", ".join(f"{s['component_id']} (line={s.get('associated_line')}, ch={s.get('chainage')}, conf={s.get('confidence')})" for s in dn_sigs) or "None identified"),
+            ])
+
+            lines_list = [e for e in g_edges if e.get("edge_type") in ("main_track", "loop_line")]
+            turnout_edges = [e for e in g_edges if e.get("edge_type") in ("turnout_branch", "crossover")]
+            crossing_edges = [e for e in g_edges if e.get("crossing_only")]
+            _add_graph_chunk("railway_graph_topology", "Extracted Station Track Layout & Graph Topology", [
+                f"Graph Summary: Nodes={val_sum.get('total_nodes', len(g_nodes))}, Edges={val_sum.get('total_edges', len(g_edges))}, Corridors={val_sum.get('track_corridors', 0)}, Turnouts={val_sum.get('turnouts_detected', 0)}, NonConnectedCrossings={len(crossing_edges)}",
+                "Available Railway Lines: " + (", ".join(f"{e.get('label')} [{e.get('edge_type')}, color={e.get('line_color')}]" for e in lines_list) or "See track table"),
+                "Turnouts & Crossovers: " + (", ".join(f"{e.get('id')}: {e.get('track_ref')} ({e.get('label')})" for e in turnout_edges[:25]) or "None matched"),
+                "Non-Connected Crossings: " + (", ".join(e.get("label", "") for e in crossing_edges) or "None"),
+            ])
+
+            pts = g_tables.get("point_information", [])
+            crvs = g_tables.get("curve_information", [])
+            tcs = g_tables.get("track_circuit_information", [])
+            plts = g_tables.get("platform_information", [])
+            _add_graph_chunk("railway_points_curves", "Points, Curves, Track Circuits & Platforms", [
+                "Point References: " + (", ".join(f"PT {p['component_id']} (track={p.get('track_ref')}, conf={p.get('confidence')})" for p in pts) or "None identified"),
+                "Identified Curves: " + (", ".join(f"{c['component_id']} {c.get('normalized_value')} [{c.get('original_text', '')[:60]}]" for c in crvs) or "None identified"),
+                "Track Circuits: " + (", ".join(f"{t['component_id']} (track={t.get('track_ref')})" for t in tcs) or "None identified"),
+                "Platforms: " + (", ".join(f"{p['normalized_value']} ({p.get('dimensions')})" for p in plts) or "None identified"),
+            ])
+
         return chunks
 
     @staticmethod
@@ -623,9 +693,23 @@ class RagDocumentEngine:
     @classmethod
     def get_health(cls, fast: bool = False) -> Dict[str, Any]:
         try:
-            col, settings = cls._get_collection()
-            vec_count = -1 if fast else col.count()
+            settings = get_settings()
             emb_info = EmbeddingProvider.get_health(settings.embedding_model)
+            if fast:
+                chroma_dir = settings.chroma_path
+                chroma_dir.mkdir(parents=True, exist_ok=True)
+                probe = chroma_dir / ".chroma_health_probe"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+                return {
+                    "status": "READY",
+                    "vector_db": "ChromaDB PersistentClient",
+                    "collection": cls.COLLECTION_NAME,
+                    "indexed_vectors": -1,
+                    **emb_info,
+                }
+            col, settings = cls._get_collection()
+            vec_count = col.count()
             return {
                 "status": "READY",
                 "vector_db": "ChromaDB PersistentClient",

@@ -470,6 +470,11 @@ class UnifiedSyncManager:
 
         is_multi_sheet = len(sheet_buckets) > 1
         primary_tab_label = (list(sheet_buckets.keys())[0] if sheet_buckets else default_tab_name)[:31]
+        tab_name = (
+            ", ".join(list(sheet_buckets.keys())[:3])[:120]
+            if is_multi_sheet
+            else primary_tab_label
+        )
 
         await self._upsert_status(
             db,
@@ -478,7 +483,7 @@ class UnifiedSyncManager:
             "online",
             status="SYNCING",
             target_workbook=conn.selected_workbook_name,
-            target_worksheet=", ".join(list(sheet_buckets.keys())[:3])[:120] if is_multi_sheet else primary_tab_label,
+            target_worksheet=tab_name,
             last_error=None,
         )
 
@@ -517,7 +522,10 @@ class UnifiedSyncManager:
                 if res.get("target_range"):
                     last_range = res.get("target_range")
 
-            tab_name = synced_tabs[0] if len(synced_tabs) == 1 else f"{len(synced_tabs)} sheets ({synced_tabs[0]}...)"[:120]
+            if len(synced_tabs) == 1:
+                tab_name = synced_tabs[0]
+            elif len(synced_tabs) > 1:
+                tab_name = f"{len(synced_tabs)} sheets ({synced_tabs[0]}...)"[:120]
             combined_details = " | ".join(details_list)[:1000] if details_list else ""
             res = {
                 "verified": verified,

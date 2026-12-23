@@ -6,6 +6,7 @@ image table reconstruction, vector diagram detection, DOCX, PPTX, XLSX/CSV.
 """
 
 import re
+import os
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Callable
@@ -237,7 +238,11 @@ class MultiFormatDocumentParser:
                             raster_cov = max(raster_cov, ((bb[2] - bb[0]) * (bb[3] - bb[1])) / page_area)
                 except Exception:
                     raster_cov = 0.0
-                is_scanned = (word_cnt < 15 and not form_fields) or (word_cnt < 35 and raster_cov >= 0.40 and not form_fields)
+                is_scanned = (
+                    (word_cnt < 3 and not form_fields)
+                    or (word_cnt < 15 and raster_cov >= 0.05 and not form_fields)
+                    or (word_cnt < 35 and raster_cov >= 0.40 and not form_fields)
+                )
 
                 # Adaptive DPI: sharper 200-DPI on scanned pages (160-DPI on constrained containers); compact thumbnails on >3 digital pages
                 if is_scanned:
@@ -247,8 +252,13 @@ class MultiFormatDocumentParser:
                 pix = page.get_pixmap(dpi=render_dpi)
                 pix.save(str(preview_path))
                 pix = None
+                try:
+                    fitz.TOOLS.store_shrink(100)
+                except Exception:
+                    pass
 
-                if not page_tables:
+                low_mem_runtime = OCRService._is_low_memory_container() or os.environ.get("EXCELFLOW_LOW_MEM") == "1"
+                if not page_tables and not low_mem_runtime:
                     try:
                         tabs = page.find_tables()
                         if tabs and tabs.tables:

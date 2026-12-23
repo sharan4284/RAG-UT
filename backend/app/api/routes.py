@@ -1161,6 +1161,127 @@ async def get_document_engineering_insights(
         raise HTTPException(status_code=500, detail=f"Failed to read engineering insights: {exc}")
 
 
+@router.get("/documents/{document_id}/railway-graph")
+async def get_document_railway_graph(
+    document_id: int,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns extracted Railway Track & Signal Topology Graph plus 11 categorized tables."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
+    if not graph_path.exists():
+        return {"available": False, "document_id": document_id, "graph": None}
+    try:
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        return {"available": True, "document_id": document_id, "graph": graph}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read railway graph: {exc}")
+
+
+@router.get("/documents/{document_id}/original-page-image")
+async def get_original_drawing_hires_image(
+    document_id: int,
+    request: Request,
+    response: Response,
+    page: int = Query(1, ge=1),
+    ws: Optional[str] = Query(None),
+    pt: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Renders crisp (up to 2400px wide) PNG image of original railway CAD drawing for Mode A viewer."""
+    sid = ""
+    if pt:
+        claims = decode_signed_token(pt)
+        if claims and claims.get("sid"):
+            sid = str(claims["sid"])[:64]
+    if not sid and ws and len(ws.strip()) >= 8:
+        sid = ws.strip()[:64]
+    if not sid:
+        sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    images_dir = ensure_directory(settings.output_path / f"doc_{document_id}" / "images")
+    hires_png = images_dir / f"hires_page_{page}.png"
+    if not hires_png.exists():
+        src_path = Path(doc.file_path)
+        if src_path.exists() and src_path.suffix.lower() == ".pdf":
+            def _render_hires():
+                import os
+                import fitz
+                pdf = fitz.open(str(src_path))
+                try:
+                    p_idx = min(max(page - 1, 0), max(0, len(pdf) - 1))
+                    pg = pdf[p_idx]
+                    w_pt = max(float(pg.rect.width or 1.0), 1.0)
+                    target_w = 1800.0 if (os.environ.get("RENDER") or "").lower() == "true" else 2400.0
+                    scale = max(0.3, min(2.2, target_w / w_pt))
+                    pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                    pix.save(str(hires_png))
+                    del pix
+                    try:
+                        fitz.TOOLS.store_shrink(100)
+                    except Exception:
+                        pass
+                finally:
+                    pdf.close()
+            await asyncio.to_thread(_render_hires)
+        else:
+            for ext in ("png", "jpg", "jpeg", "webp"):
+                cand = images_dir / f"page_{page}.{ext}"
+                if cand.exists():
+                    return FileResponse(
+                        str(cand),
+                        headers={"Cross-Origin-Resource-Policy": "cross-origin", "Cache-Control": "private, max-age=300"},
+                    )
+            raise HTTPException(status_code=404, detail=f"Drawing preview image for page {page} not found.")
+
+    return FileResponse(
+        str(hires_png),
+        headers={"Cross-Origin-Resource-Policy": "cross-origin", "Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.post("/railway-graph/compare")
+async def compare_railway_drawings(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Cross-document comparison between two uploaded railway drawings in the same session."""
+    sid = get_session_id(request, response)
+    try:
+        doc_id_a = int(payload.get("doc_id_a") or 0)
+        doc_id_b = int(payload.get("doc_id_b") or 0)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Valid integer doc_id_a and doc_id_b are required.")
+    if doc_id_a <= 0 or doc_id_b <= 0:
+        raise HTTPException(status_code=400, detail="Both doc_id_a and doc_id_b must be provided.")
+
+    docs = (
+        await db.execute(select(Document).where(Document.id.in_([doc_id_a, doc_id_b]), Document.session_id == sid))
+    ).scalars().all()
+    if len(docs) < 2 and doc_id_a != doc_id_b:
+        raise HTTPException(status_code=404, detail="One or both documents not found for this session.")
+
+    p_a = settings.output_path / f"eng_graph_doc_{doc_id_a}.json"
+    p_b = settings.output_path / f"eng_graph_doc_{doc_id_b}.json"
+    if not p_a.exists() or not p_b.exists():
+        raise HTTPException(status_code=400, detail="Railway graph data not yet generated for one or both documents.")
+
+    from app.services.railway_graph_builder import RailwayGraphBuilder
+    graph_a = json.loads(p_a.read_text(encoding="utf-8"))
+    graph_b = json.loads(p_b.read_text(encoding="utf-8"))
+    return RailwayGraphBuilder.compare_graphs(graph_a, graph_b)
+
+
 @router.delete("/documents/{document_id}", response_model=MessageResponse)
 async def delete_document(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     sid = get_session_id(request, response)
@@ -1172,6 +1293,8 @@ async def delete_document(document_id: int, request: Request, response: Response
     try:
         Path(doc.file_path).unlink(missing_ok=True)
         shutil.rmtree(settings.output_path / f"doc_{document_id}", ignore_errors=True)
+        (settings.output_path / f"eng_report_doc_{document_id}.json").unlink(missing_ok=True)
+        (settings.output_path / f"eng_graph_doc_{document_id}.json").unlink(missing_ok=True)
     except Exception:
         pass
 

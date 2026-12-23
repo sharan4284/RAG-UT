@@ -133,12 +133,14 @@ class EngineeringPdfInspector:
     @staticmethod
     def _extract_digital_spans(page: fitz.Page, page_no: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
-        Extracts PyMuPDF digital spans with exact coordinates and text orientation,
-        plus readable Shusha Hindi annotations.
+        Extracts PyMuPDF digital spans with exact visual-space coordinates (accounting for
+        page rotation via page.rotation_matrix) and readable Shusha Hindi annotations.
         """
         spans: List[Dict[str, Any]] = []
         hindi_spans: List[Dict[str, Any]] = []
         raw_dict = page.get_text("dict") or {}
+        rot = int(getattr(page, "rotation", 0) or 0)
+        rot_mat = getattr(page, "rotation_matrix", None) if rot else None
         for block in raw_dict.get("blocks", []):
             if block.get("type", 0) != 0:
                 continue
@@ -150,7 +152,13 @@ class EngineeringPdfInspector:
                     if not txt:
                         continue
                     bbox = sp.get("bbox", [0.0, 0.0, 0.0, 0.0])
-                    x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+                    rect = fitz.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                    if rot_mat is not None:
+                        try:
+                            rect = rect * rot_mat
+                        except Exception:
+                            pass
+                    x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
                     font = str(sp.get("font") or "")
                     entry = {
                         "page": page_no,
@@ -364,6 +372,120 @@ class EngineeringPdfInspector:
             logger.warning(f"pdfplumber subtable scan failed for {file_path}: {exc}")
         return result
 
+    @staticmethod
+    def _extract_vector_segments(page: fitz.Page, page_no: int) -> Dict[str, Any]:
+        """
+        Extracts CAD vector track corridors, turnout diagonals, and crossing lines in visual page
+        coordinates, separating proposed (red), dismantled (green), and existing (black) work.
+        """
+        w_pt = float(page.rect.width or 1.0)
+        h_pt = float(page.rect.height or 1.0)
+        rot = int(getattr(page, "rotation", 0) or 0)
+        rot_mat = getattr(page, "rotation_matrix", None) if rot else None
+
+        horiz: List[Dict[str, Any]] = []
+        turnout_diags: List[Dict[str, Any]] = []
+        crossings: List[Dict[str, Any]] = []
+
+        drawings = page.get_drawings() or []
+        for d in drawings[:30000]:
+            col = d.get("color") or d.get("fill")
+            color_tag = "black"
+            if isinstance(col, (tuple, list)) and len(col) >= 3:
+                r, g, b = float(col[0]), float(col[1]), float(col[2])
+                if r > 0.65 and g < 0.35 and b < 0.35:
+                    color_tag = "red"
+                elif g > 0.55 and r < 0.45 and b < 0.45:
+                    color_tag = "green"
+                elif r < 0.30 and g < 0.30 and b < 0.30:
+                    color_tag = "black"
+                else:
+                    color_tag = "other"
+
+            for item in d.get("items") or []:
+                if not item or item[0] != "l":
+                    continue
+                p1, p2 = item[1], item[2]
+                if rot_mat is not None:
+                    p1 = p1 * rot_mat
+                    p2 = p2 * rot_mat
+                x1, y1 = float(p1.x), float(p1.y)
+                x2, y2 = float(p2.x), float(p2.y)
+                dx = x2 - x1
+                dy = y2 - y1
+                length = math.hypot(dx, dy)
+                if length < 22.0:
+                    continue
+                # Skip outer drawing sheet border strokes
+                if length >= 0.85 * w_pt or (min(y1, y2) <= 0.035 * h_pt and length >= 200) or (max(y1, y2) >= 0.96 * h_pt and length >= 200):
+                    continue
+                angle = math.degrees(math.atan2(abs(dy), max(abs(dx), 1e-6)))
+                seg = {
+                    "page": page_no,
+                    "x1": round(min(x1, x2), 1),
+                    "y1": round(y1 if x1 <= x2 else y2, 1),
+                    "x2": round(max(x1, x2), 1),
+                    "y2": round(y2 if x1 <= x2 else y1, 1),
+                    "length": round(length, 1),
+                    "angle": round(angle, 1),
+                    "color": color_tag,
+                }
+                if angle <= 5.5 and length >= 45.0:
+                    horiz.append(seg)
+                elif 7.5 <= angle <= 48.0 and 22.0 <= length <= 420.0:
+                    turnout_diags.append(seg)
+                elif angle >= 65.0 and 35.0 <= length <= 0.72 * h_pt:
+                    crossings.append(seg)
+
+        # Cluster collinear horizontal segments into track corridors within the yard/track band
+        corridors: List[Dict[str, Any]] = []
+        horiz.sort(key=lambda s: ((s["y1"] + s["y2"]) / 2.0, s["x1"]))
+        for s in horiz:
+            ymid = (s["y1"] + s["y2"]) / 2.0
+            placed = False
+            for c in corridors:
+                if abs(c["y"] - ymid) <= 4.5 and s["x1"] <= c["x_end"] + 160.0 and s["x2"] >= c["x_start"] - 160.0:
+                    c["x_start"] = min(c["x_start"], s["x1"])
+                    c["x_end"] = max(c["x_end"], s["x2"])
+                    c["total_length"] += s["length"]
+                    c["segments"] += 1
+                    if s["color"] == "red":
+                        c["red_segments"] += 1
+                    elif s["color"] == "green":
+                        c["green_segments"] += 1
+                    else:
+                        c["black_segments"] += 1
+                    placed = True
+                    break
+            if not placed:
+                corridors.append({
+                    "page": page_no,
+                    "y": round(ymid, 1),
+                    "x_start": s["x1"],
+                    "x_end": s["x2"],
+                    "total_length": round(s["length"], 1),
+                    "segments": 1,
+                    "red_segments": 1 if s["color"] == "red" else 0,
+                    "green_segments": 1 if s["color"] == "green" else 0,
+                    "black_segments": 1 if s["color"] not in ("red", "green") else 0,
+                })
+
+        # Keep substantial horizontal track corridors (ignore small table box underlines)
+        track_corridors = [
+            c for c in corridors
+            if (c["x_end"] - c["x_start"]) >= max(240.0, 0.08 * w_pt)
+            and (0.14 * h_pt <= c["y"] <= 0.78 * h_pt)
+        ]
+        track_corridors.sort(key=lambda c: c["y"])
+        return {
+            "page": page_no,
+            "width_pt": round(w_pt, 2),
+            "height_pt": round(h_pt, 2),
+            "track_corridors": track_corridors[:40],
+            "turnout_diagonals": sorted(turnout_diags, key=lambda s: s["length"], reverse=True)[:180],
+            "crossings": sorted(crossings, key=lambda s: s["length"], reverse=True)[:80],
+        }
+
     def extract_engineering_document(
         self,
         file_path: Path,
@@ -382,6 +504,7 @@ class EngineeringPdfInspector:
         all_hindi_spans: List[Dict[str, Any]] = []
         all_ocr_boxes: List[Dict[str, Any]] = []
         all_subtables: List[Dict[str, Any]] = []
+        all_vectors: List[Dict[str, Any]] = []
         page_summaries: List[Dict[str, Any]] = []
 
         low_mem = self.ocr._is_low_memory_container()
@@ -399,6 +522,8 @@ class EngineeringPdfInspector:
                 digital_spans, hindi_spans = self._extract_digital_spans(page, page_no)
                 all_digital_spans.extend(digital_spans)
                 all_hindi_spans.extend(hindi_spans)
+                vec_info = self._extract_vector_segments(page, page_no)
+                all_vectors.append(vec_info)
 
                 # Zoom into genuine vector sub-tables first
                 subtables = self._extract_subtable_crops(
@@ -487,4 +612,5 @@ class EngineeringPdfInspector:
             "hindi_spans": all_hindi_spans,
             "ocr_boxes": all_ocr_boxes,
             "subtables": all_subtables,
+            "vector_segments": all_vectors,
         }

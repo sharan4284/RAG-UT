@@ -301,6 +301,11 @@ export const getDocumentContent = async (docId) => (await api.get(`/documents/${
 export const getDocumentTables = async (docId) => (await api.get(`/documents/${docId}/tables`)).data;
 export const getDocumentStructuredJson = async (docId) => (await api.get(`/documents/${docId}/structured-json`)).data;
 export const getDocumentEngineeringInsights = async (docId) => (await api.get(`/documents/${docId}/engineering-insights`)).data;
+export const getDocumentRailwayGraph = async (docId) => (await api.get(`/documents/${docId}/railway-graph`)).data;
+export const getOriginalDrawingImageUrl = (docId, page = 1) =>
+  appendPreviewToken(`${getApiBase()}/documents/${docId}/original-page-image?page=${page}`);
+export const compareRailwayGraphs = async (docIdA, docIdB) =>
+  (await api.post('/railway-graph/compare', { doc_id_a: Number(docIdA), doc_id_b: Number(docIdB) })).data;
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;

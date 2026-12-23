@@ -105,7 +105,7 @@ class EngineeringDrawingAgent:
         routes, route_signal_dirs = self._extract_routes(subtables, evidence)
         signal_dirs = {**route_signal_dirs, **chart_signal_dirs}
 
-        level_crossings = self._extract_level_crossings(evidence)
+        level_crossings = self._extract_level_crossings(evidence, subtables)
         tracks = self._extract_tracks(evidence, page_metrics)
         signals = self._extract_signals(evidence, signal_dirs)
         measurements = self._extract_measurements(evidence)
@@ -240,13 +240,18 @@ class EngineeringDrawingAgent:
         department = NOT_FOUND_VALUE
         for b in evidence:
             txt = str(b.get("text") or "").strip()
-            if "FRONTIER RAILWAY" in txt.upper() or "N.F. RAILWAY" in txt.upper() or "RAILWAY-SIGNAL" in txt.upper():
-                railway_zone = "NORTHEAST FRONTIER RAILWAY" if "FRONTIER" in txt.upper() else txt
-                if "SIGNAL" in txt.upper() and "TELECOMMUNICATION" in txt.upper():
+            tu = txt.upper()
+            if "FRONTIER RAILWAY" in tu or "N.F. RAILWAY" in tu or "N. F. RAILWAY" in tu or "RAILWAY-SIGNAL" in tu:
+                railway_zone = "NORTHEAST FRONTIER RAILWAY" if ("FRONTIER" in tu or "N.F" in tu or "N. F" in tu) else txt
+                if "SIGNAL" in tu and "TELECOMMUNICATION" in tu:
                     department = "Signal & Telecommunication Department"
-            elif txt.upper() == "SIGNAL" or "SIGNAL INTERLOCKING" in txt.upper():
+            elif tu == "SIGNAL" or "SIGNAL INTERLOCKING" in tu:
                 if department == NOT_FOUND_VALUE:
                     department = "Signal & Telecommunication Department"
+        if railway_zone == NOT_FOUND_VALUE and re.search(r"N\.?\s*F\.?\s*RAILWAY", full_blob, re.I):
+            railway_zone = "N.F. RAILWAY"
+        if department == NOT_FOUND_VALUE and re.search(r"ENGG|YARD\s+REMODELING|REMODELING\s+OF", full_blob, re.I):
+            department = "Engineering / Signalling Department"
 
         division = NOT_FOUND_VALUE
         for b in sorted(evidence, key=lambda item: float(item.get("x", 0)), reverse=True):
@@ -260,22 +265,33 @@ class EngineeringDrawingAgent:
         title_parts = []
         for b in evidence:
             t = str(b.get("text") or "").strip()
-            if any(k in t.upper() for k in ("SIGNAL INTERLOCKING", "PLAN (E.I.)")):
+            tu = t.upper()
+            if any(k in tu for k in ("SIGNAL INTERLOCKING", "PLAN (E.I.)", "PROPOSED REMODELING OF")):
                 if t not in title_parts:
                     title_parts.append(t)
         drawing_title = " ".join(title_parts) if title_parts else NOT_FOUND_VALUE
         if drawing_title == NOT_FOUND_VALUE and "SIP" in filename.upper():
             drawing_title = f"Signal Interlocking Plan ({filename})"
 
-        # Drawing Number via DRG. No. spatial lookup or SIP.* identifier
+        # Drawing Number via SIP.*, primary KIR/... or NFR/... PLAN NO., or DRG. No. spatial lookup
         drg_no = NOT_FOUND_VALUE
         m_drg = re.search(r"\b(SIP\.[A-Z0-9.]+)\b", full_blob)
         if m_drg:
             drg_no = m_drg.group(1)
         else:
-            val = self._find_value_near_label(evidence, re.compile(r"DRG\.?\s*NO", re.I), dx_min=-20, dx_max=250, dy_max=55)
-            if val:
-                drg_no = val
+            plan_matches = re.findall(
+                r"(?:PLAN\s*NO\.?\s*[:=-]+\s*)([A-Z]{2,5}\s*/\s*[A-Z0-9\s/()-]+)",
+                full_blob,
+                re.I,
+            )
+            if plan_matches:
+                cleaned_plans = [re.sub(r"\s*/\s*", "/", p).strip() for p in plan_matches]
+                primary_hits = [p for p in cleaned_plans if re.match(r"^(?:NFR|KIR)/", p, re.I)]
+                drg_no = primary_hits[0] if primary_hits else cleaned_plans[0]
+            else:
+                val = self._find_value_near_label(evidence, re.compile(r"(?:DRG|PLAN)\.?\s*NO", re.I), dx_min=-20, dx_max=250, dy_max=55)
+                if val:
+                    drg_no = val
 
         case_no = self._find_value_near_label(evidence, re.compile(r"CASE\s*NO", re.I), dx_min=40, dx_max=260, dy_max=25) or NOT_FOUND_VALUE
         scope_val = NOT_FOUND_VALUE
@@ -341,97 +357,125 @@ class EngineeringDrawingAgent:
         digital_spans: List[Dict[str, Any]],
         ocr_boxes: List[Dict[str, Any]],
     ) -> List[EngineeringApprovalRecord]:
-        """Pairs Designation, Name, Digital Signature text, and Date strictly by horizontal Y-row alignment."""
-        sig_blocks = [
-            b for b in (digital_spans or ocr_boxes)
-            if float(b.get("x", 0)) >= 6100.0 and float(b.get("y", 0)) >= 1280.0
-        ]
-        # Prefer digital_spans when present in signature block
-        dig_sig = [b for b in digital_spans if float(b.get("x", 0)) >= 6100.0 and float(b.get("y", 0)) >= 1280.0]
-        src = dig_sig if len(dig_sig) >= 6 else sig_blocks
+        """
+        Dynamically locates the Signature Block via 'Digitally signed by' anchors
+        and pairs Designation, Name, Digital Signature text, and Date by horizontal Y-row alignment.
+        """
+        all_items = digital_spans or ocr_boxes
+        sig_anchors = sorted(
+            [b for b in (digital_spans + ocr_boxes) if "digitally signed by" in str(b.get("text") or "").lower()],
+            key=lambda b: (float(b.get("y", 0)), float(b.get("x", 0))),
+        )
+        # Prefer digital_spans for signature block accuracy if present
+        dig_anchors = [b for b in digital_spans if "digitally signed by" in str(b.get("text") or "").lower()]
+        eff_anchors = dig_anchors if len(dig_anchors) >= 2 else sig_anchors
 
-        rows: List[Dict[str, Any]] = []
-        designations = [
-            b for b in src
-            if 6120.0 <= float(b.get("x", 0)) <= 6260.0
-            and not str(b.get("text") or "").lower().startswith(("digitally", "date:"))
-            and "signature block" not in str(b.get("text") or "").lower()
-        ]
-        designations.sort(key=lambda b: float(b.get("y", 0)))
+        if not eff_anchors:
+            # Fallback to static check if OCR missed "Digitally signed by" phrasing
+            eff_anchors = [
+                b for b in all_items
+                if re.search(r"\b(CSTE|CTPM|ADRM|SR\.?\s*DOM|SR\.?\s*DSTE|CPDE|DRM|SSE)\b", str(b.get("text") or ""), re.I)
+            ]
+            if not eff_anchors:
+                return []
 
-        # If designations weren't cleanly separated, group by "Digitally signed by" anchors
-        if not designations:
-            anchors = sorted(
-                [b for b in src if "digitally signed by" in str(b.get("text") or "").lower()],
-                key=lambda b: float(b.get("y", 0)),
+        # Compute dynamic signature-block bounding window around all digital signature anchors
+        min_ax = min(float(a.get("x", 0)) for a in eff_anchors)
+        max_ax = max(float(a.get("x", 0)) + float(a.get("width", 120)) for a in eff_anchors)
+        min_ay = min(float(a.get("y", 0)) for a in eff_anchors)
+        max_ay = max(float(a.get("y", 0)) for a in eff_anchors)
+
+        block_left = min_ax - 420.0
+        block_right = max_ax + 320.0
+        block_top = min_ay - 60.0
+        block_bottom = max_ay + 60.0
+
+        src_pool = digital_spans if len(dig_anchors) >= 2 else all_items
+        src = [
+            b for b in src_pool
+            if block_left <= float(b.get("x", 0)) <= block_right
+            and block_top <= float(b.get("y", 0)) <= block_bottom
+            and str(b.get("font") or "").lower() != "shusha"
+        ]
+
+        # Group digital signature anchors into distinct row Y-bands (dedup multi-line "Digitally signed by...")
+        row_anchors: List[Dict[str, Any]] = []
+        for a in sorted(eff_anchors, key=lambda b: float(b.get("y", 0))):
+            if not any(abs(float(u.get("y", 0)) - float(a.get("y", 0))) <= 16.0 for u in row_anchors):
+                row_anchors.append(a)
+
+        # Estimate left column boundary (Designation) vs middle column (Name) relative to digital-sig column min_ax
+        # In SIP: min_ax~6510, Name~6300 (min_ax-210), Desig~6160 (min_ax-350)
+        # In Yard Plan: min_ax~5430, Name~5310 (min_ax-120), Desig~5220 (min_ax-210)
+        rows: List[EngineeringApprovalRecord] = []
+        for idx, anc in enumerate(row_anchors):
+            ay = float(anc.get("y", 0))
+            ax = float(anc.get("x", min_ax))
+            y_low = ay - 18.0 if idx == 0 else max(ay - 22.0, (ay + float(row_anchors[idx - 1]["y"])) / 2.0)
+            y_high = (ay + 28.0) if idx + 1 >= len(row_anchors) else min(ay + 26.0, (ay + float(row_anchors[idx + 1]["y"])) / 2.0)
+
+            band = [
+                b for b in src
+                if y_low <= float(b.get("y", 0)) < y_high
+                and "signature block" not in str(b.get("text") or "").lower()
+            ]
+            # Sort left-to-right per sub-line
+            left_items = sorted(
+                [b for b in band if float(b.get("x", 0)) < ax - 20.0],
+                key=lambda item: float(item.get("x", 0)),
             )
-            for idx, anc in enumerate(anchors):
-                ay = float(anc["y"])
-                name_txt = re.sub(r"Digitally\s+signed\s+by\s*", "", str(anc["text"]), flags=re.I).strip() or NOT_FOUND_VALUE
-                near = [b for b in src if abs(float(b["y"]) - ay) <= 32.0]
-                date_txt = next(
-                    (re.sub(r"^Date\s*:\s*", "", str(b["text"]), flags=re.I).strip() for b in near if "date:" in str(b["text"]).lower()),
-                    NOT_FOUND_VALUE,
-                )
-                rows.append(
-                    EngineeringApprovalRecord(
-                        designation=NOT_FOUND_VALUE,
-                        name=name_txt,
-                        digital_signature_text=str(anc["text"]).strip(),
-                        signature_date=date_txt,
-                        approval_annotation="Digital Signature Verified in PDF Span" if dig_sig else "OCR Signature Block",
-                        page_number=int(anc.get("page", 1)),
-                        position_bbox=_bbox_from_item(anc),
-                        confidence=float(anc.get("confidence", 0.95)),
-                        verification_status="valid",
-                    )
-                )
-            return rows
+            right_items = sorted(
+                [b for b in band if float(b.get("x", 0)) >= ax - 20.0],
+                key=lambda item: (float(item.get("y", 0)), float(item.get("x", 0))),
+            )
 
-        # Deduplicate designations within dy <= 14
-        uniq_desig: List[Dict[str, Any]] = []
-        for d in designations:
-            if not any(abs(float(u["y"]) - float(d["y"])) <= 14.0 for u in uniq_desig):
-                uniq_desig.append(d)
+            des_parts: List[str] = []
+            name_parts: List[str] = []
+            if len(left_items) >= 2:
+                # Split leftmost item(s) vs name items cleanly when distinct x columns exist
+                x_left_min = float(left_items[0].get("x", 0))
+                for li in left_items:
+                    txt_li = str(li.get("text") or "").strip()
+                    if not txt_li or (txt_li.startswith("g") and any(c.islower() for c in txt_li)):
+                        continue
+                    if abs(float(li.get("x", 0)) - x_left_min) <= 55.0 and len(des_parts) == 0:
+                        des_parts.append(txt_li)
+                    elif abs(float(li.get("x", 0)) - x_left_min) <= 35.0 and re.search(r"[-/&()]", txt_li):
+                        des_parts.append(txt_li)
+                    else:
+                        name_parts.append(txt_li)
+            elif len(left_items) == 1:
+                txt_li = str(left_items[0].get("text") or "").strip()
+                if re.search(r"\b(?:CSTE|CTPM|ADRM|CPDE|DRM|DOM|DSTE|DEN|DEE|DCM|SSE|ASTE|SSTE|ENGG)\b", txt_li, re.I):
+                    des_parts.append(txt_li)
+                else:
+                    name_parts.append(txt_li)
 
-        for idx, des in enumerate(uniq_desig):
-            dy_mid = float(des["y"])
-            y_low = dy_mid - 28.0
-            y_high = (float(uniq_desig[idx + 1]["y"]) - 20.0) if idx + 1 < len(uniq_desig) else (dy_mid + 35.0)
-            y_high = min(y_high, dy_mid + 26.0)
+            # Fallback name directly from "Digitally signed by <NAME>" if name column wasn't separate
+            sig_texts = [str(b.get("text") or "").strip() for b in right_items]
+            date_lines = [s for s in sig_texts if s.lower().startswith("date:")]
+            non_date_sig = [s for s in sig_texts if not s.lower().startswith("date:")]
+            sig_joined = " ".join(non_date_sig).strip() or str(anc.get("text") or "").strip()
 
-            band = [b for b in src if y_low <= float(b.get("y", 0)) <= y_high]
-            names = [
-                str(b["text"]).strip()
-                for b in sorted(band, key=lambda item: (float(item["y"]), float(item["x"])))
-                if 6245.0 <= float(b["x"]) <= 6490.0
-                and str(b.get("font") or "").lower() != "shusha"
-                and not any(ch.islower() for ch in str(b["text"]).strip() if str(b["text"]).strip().startswith("g"))
-            ]
-            sig_lines = [
-                str(b["text"]).strip()
-                for b in sorted(band, key=lambda item: (float(item["y"]), float(item["x"])))
-                if float(b["x"]) >= 6490.0
-            ]
-            date_lines = [s for s in sig_lines if s.lower().startswith("date:")]
-            non_date_sig = [s for s in sig_lines if not s.lower().startswith("date:")]
+            full_name = " ".join(name_parts).strip()
+            if not full_name:
+                m_sig_name = re.sub(r"Digitally\s+signed\s+by\s*", "", sig_joined, flags=re.I).strip()
+                full_name = m_sig_name or NOT_FOUND_VALUE
 
-            full_name = " ".join(names).strip() or NOT_FOUND_VALUE
-            sig_text = " ".join(non_date_sig).strip() or NOT_FOUND_VALUE
+            des_text = " ".join(des_parts).strip() or NOT_FOUND_VALUE
             date_val = re.sub(r"^Date\s*:\s*", "", date_lines[0], flags=re.I).strip() if date_lines else NOT_FOUND_VALUE
-            des_text = str(des["text"]).strip()
-            is_missing = full_name == NOT_FOUND_VALUE or sig_text == NOT_FOUND_VALUE
+            is_missing = full_name == NOT_FOUND_VALUE or sig_joined == NOT_FOUND_VALUE
 
             rows.append(
                 EngineeringApprovalRecord(
                     designation=des_text,
                     name=full_name,
-                    digital_signature_text=sig_text,
+                    digital_signature_text=sig_joined,
                     signature_date=date_val,
                     approval_annotation="Digital Signature Block" if not is_missing else MANUAL_VERIFICATION_FLAG,
-                    page_number=int(des.get("page", 1)),
-                    position_bbox=_bbox_from_item(des),
-                    confidence=0.99 if not is_missing else 0.72,
+                    page_number=int(anc.get("page", 1)),
+                    position_bbox=_bbox_from_item(anc),
+                    confidence=0.99 if (des_text != NOT_FOUND_VALUE and not is_missing) else 0.84,
                     verification_status="valid" if not is_missing else "needs_review",
                 )
             )
@@ -721,8 +765,67 @@ class EngineeringDrawingAgent:
 
         return routes, sig_dirs
 
-    def _extract_level_crossings(self, evidence: List[Dict[str, Any]]) -> List[EngineeringLevelCrossingRecord]:
-        """Collects SK-* / SK/* level crossings and associates strictly adjacent KM/OHE/TVU/Class attributes."""
+    def _extract_level_crossings(
+        self,
+        evidence: List[Dict[str, Any]],
+        subtables: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[EngineeringLevelCrossingRecord]:
+        """Collects SK-* / SK/* level crossings from BOTH structured LIST OF L-XING tables and callouts."""
+        table_records: Dict[str, EngineeringLevelCrossingRecord] = {}
+        for st in subtables or []:
+            raw_rows = st.get("raw_pdfplumber_rows") or []
+            if not raw_rows or not any("L-XING" in " ".join(str(c or "") for c in r).upper() for r in raw_rows[:3]):
+                continue
+            hdr_idx = next(
+                (i for i, r in enumerate(raw_rows[:4]) if any("CLASS" in str(c or "").upper() or "CHAIN" in str(c or "").upper() for c in r)),
+                -1,
+            )
+            if hdr_idx < 0:
+                continue
+            hdrs = [" ".join(str(c or "").split()).upper() for c in raw_rows[hdr_idx]]
+            for r in raw_rows[hdr_idx + 1:]:
+                cells = [" ".join(str(c or "").split()) for c in r]
+                if not any(cells):
+                    continue
+                row_map = {hdrs[i]: cells[i] for i in range(min(len(hdrs), len(cells)))}
+                raw_lc = row_map.get("L-XING NO.", "")
+                if not raw_lc:
+                    continue
+                m_num = re.search(r"(\d{2,4})", raw_lc)
+                if not m_num:
+                    continue
+                canon = f"SK/{m_num.group(1)}"
+                ch_val = next((v for k, v in row_map.items() if "CHAIN" in k and v), NOT_FOUND_VALUE)
+                if ch_val != NOT_FOUND_VALUE and not ch_val.upper().endswith("M"):
+                    ch_val = f"{ch_val} M"
+                loc_val = next((v for k, v in row_map.items() if "LOCATION" in k and v), NOT_FOUND_VALUE)
+                cls_val = row_map.get("CLASS") or NOT_FOUND_VALUE
+                if cls_val != NOT_FOUND_VALUE and "CLASS" not in cls_val.upper():
+                    cls_val = f"'{cls_val}' CLASS"
+                cat_val = row_map.get("CATEGORY") or NOT_FOUND_VALUE
+                tvu_val = row_map.get("TVU") or ""
+                tvu_dt = row_map.get("TVU DATE") or ""
+                tvu_full = f"TVU={tvu_val}" + (f", {tvu_dt}" if tvu_dt else "") if tvu_val else NOT_FOUND_VALUE
+                rem_parts = [
+                    row_map.get("EXISTING/ PROPOSED") or row_map.get("EXISTING/PROPOSED") or "",
+                    row_map.get("BETWEEN STATIONS") or "",
+                    row_map.get("INTERLOCKED /NON-INTER LOCKED") or row_map.get("INTERLOCKED/NON-INTERLOCKED") or "",
+                    row_map.get("REMARKS") or "",
+                ]
+                table_records[canon] = EngineeringLevelCrossingRecord(
+                    lc_number=canon,
+                    classification=cls_val,
+                    manning_status=cat_val,
+                    chainage=ch_val,
+                    km_reference=loc_val,
+                    ohe_mast_ref=f"OHE-{loc_val}" if loc_val != NOT_FOUND_VALUE and not loc_val.upper().startswith("OHE") else loc_val,
+                    tvu_details=tvu_full,
+                    associated_annotations=" ; ".join(p for p in rem_parts if p),
+                    page_number=int(st.get("page", 1)),
+                    confidence=0.97,
+                    verification_status="valid",
+                )
+
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for b in evidence:
             txt = str(b.get("text") or "").strip()
@@ -731,7 +834,7 @@ class EngineeringDrawingAgent:
                 grouped.setdefault(canon, []).append(b)
 
         # Suppress truncated tile-boundary LC tokens like SK/24 when SK/246..SK/248 exist
-        all_keys = list(grouped.keys())
+        all_keys = sorted(set(list(grouped.keys()) + list(table_records.keys())))
         filtered_keys = [
             k for k in all_keys
             if not (len(k.split("/")[-1]) <= 2 and any(o != k and o.startswith(k) for o in all_keys))
@@ -739,15 +842,17 @@ class EngineeringDrawingAgent:
 
         records: List[EngineeringLevelCrossingRecord] = []
         for lc_canon in sorted(filtered_keys):
-            anchor_boxes = grouped[lc_canon]
-            # Filter out clipped edge-fragments in favor of rich complete digital/OCR boxes where available
+            if lc_canon in table_records and lc_canon not in grouped:
+                records.append(table_records[lc_canon])
+                continue
+            anchor_boxes = grouped.get(lc_canon, [])
             rich_anchors = [
                 a for a in anchor_boxes
                 if a.get("source") == "digital_text" or any(kw in str(a.get("text") or "").upper() for kw in ("CLASS", "CH.", "TVU", "GATE"))
             ] or anchor_boxes
 
             context_lines: List[str] = []
-            best_anchor = rich_anchors[0]
+            best_anchor = rich_anchors[0] if rich_anchors else None
             for anc in rich_anchors:
                 nearby: List[Tuple[float, str]] = []
                 for b in evidence:
@@ -756,7 +861,6 @@ class EngineeringDrawingAgent:
                     t = str(b.get("text") or "").strip()
                     if not t:
                         continue
-                    # Tight vertical window (dy <= 28pt) prevents merging stacked neighbouring LCs
                     dy = abs(float(b.get("cy", 0)) - float(anc.get("cy", 0)))
                     dx = abs(float(b.get("cx", 0)) - float(anc.get("cx", 0)))
                     if dx <= 220.0 and dy <= 28.0:
@@ -777,20 +881,31 @@ class EngineeringDrawingAgent:
             ohe_m = self.OHE_RE.search(blob)
             tvu_m = re.search(r"\(?(TVU\s*=\s*\d+(?:\s*,\s*[A-Z]{3}/\d{4})?)\)?", blob, re.I)
 
+            tbl_fb = table_records.get(lc_canon)
+            cls_val = f"'{cls_m.group(1).upper()}' CLASS" if cls_m else (tbl_fb.classification if tbl_fb else NOT_FOUND_VALUE)
+            man_val = manning_m.group(1).upper() if manning_m else (tbl_fb.manning_status if tbl_fb else NOT_FOUND_VALUE)
+            ch_val = f"{ch_m.group(1)} {ch_m.group(2).upper()}" if ch_m else (tbl_fb.chainage if tbl_fb else NOT_FOUND_VALUE)
+            km_val = km_m.group(1) if km_m else (tbl_fb.km_reference if tbl_fb else NOT_FOUND_VALUE)
+            ohe_val = ohe_m.group(1) if ohe_m else (tbl_fb.ohe_mast_ref if tbl_fb else NOT_FOUND_VALUE)
+            tvu_val = tvu_m.group(1) if tvu_m else (tbl_fb.tvu_details if tbl_fb else NOT_FOUND_VALUE)
+            ann_str = " ; ".join(context_lines[:5])
+            if tbl_fb and tbl_fb.associated_annotations:
+                ann_str = f"{ann_str} | {tbl_fb.associated_annotations}".strip(" |")
+
             records.append(
                 EngineeringLevelCrossingRecord(
                     lc_number=lc_canon,
-                    classification=f"'{cls_m.group(1).upper()}' CLASS" if cls_m else NOT_FOUND_VALUE,
-                    manning_status=manning_m.group(1).upper() if manning_m else NOT_FOUND_VALUE,
-                    chainage=f"{ch_m.group(1)} {ch_m.group(2).upper()}" if ch_m else NOT_FOUND_VALUE,
-                    km_reference=km_m.group(1) if km_m else NOT_FOUND_VALUE,
-                    ohe_mast_ref=ohe_m.group(1) if ohe_m else NOT_FOUND_VALUE,
-                    tvu_details=tvu_m.group(1) if tvu_m else NOT_FOUND_VALUE,
-                    associated_annotations=" ; ".join(context_lines[:5]),
-                    page_number=int(best_anchor.get("page", 1)),
+                    classification=cls_val,
+                    manning_status=man_val,
+                    chainage=ch_val,
+                    km_reference=km_val,
+                    ohe_mast_ref=ohe_val,
+                    tvu_details=tvu_val,
+                    associated_annotations=ann_str or NOT_FOUND_VALUE,
+                    page_number=int(best_anchor.get("page", 1)) if best_anchor else 1,
                     position_bbox=_bbox_from_item(best_anchor),
-                    confidence=round(sum(float(a.get("confidence", 0.9)) for a in anchor_boxes) / len(anchor_boxes), 3),
-                    verification_status="valid" if (cls_m or ch_m or tvu_m) else "needs_review",
+                    confidence=round(sum(float(a.get("confidence", 0.9)) for a in anchor_boxes) / max(len(anchor_boxes), 1), 3) if anchor_boxes else 0.97,
+                    verification_status="valid" if (cls_val != NOT_FOUND_VALUE or ch_val != NOT_FOUND_VALUE or tvu_val != NOT_FOUND_VALUE) else "needs_review",
                 )
             )
         return records
@@ -1031,6 +1146,74 @@ class EngineeringDrawingAgent:
                             page_number=int(b.get("page", 1)),
                             position_bbox=_bbox_from_item(b),
                             confidence=float(b.get("confidence", 0.9)),
+                        )
+                    )
+            m_csr = re.search(r"\b(CSR\s*=\s*\d+(?:\.\d+)?\s*M(?:\s*\([^\)]+\))?)", txt, re.I)
+            if m_csr:
+                raw = m_csr.group(1).strip()
+                key = ("CSR", _norm_key(raw))
+                if key not in seen:
+                    seen.add(key)
+                    num_m = re.search(r"(\d+(?:\.\d+)?)", raw)
+                    items.append(
+                        EngineeringMeasurementRecord(
+                            measurement_type="Clear Standing Room (CSR)",
+                            raw_value=raw,
+                            numeric_value=num_m.group(1) if num_m else NOT_FOUND_VALUE,
+                            unit="M",
+                            context_label=txt[:120],
+                            page_number=int(b.get("page", 1)),
+                            position_bbox=_bbox_from_item(b),
+                            confidence=float(b.get("confidence", 0.92)),
+                        )
+                    )
+            m_curv = re.search(r"\bCURVE\s+NO\.?\s*[- ]*\d+[A-Z]?(?:\s*\([LR]H\))?", txt, re.I)
+            if m_curv:
+                cid = " ".join(m_curv.group(0).split())
+                key = ("Curve", _norm_key(cid))
+                if key not in seen:
+                    seen.add(key)
+                    # Collect R = / CL = / TL = adjacent spans inside curve callout box
+                    near_curve = [
+                        str(o["text"]).strip()
+                        for o in sorted(evidence, key=lambda x: (float(x["y"]), float(x["x"])))
+                        if abs(float(o["cx"]) - float(b["cx"])) <= 110.0 and abs(float(o["cy"]) - float(b["cy"])) <= 55.0
+                    ]
+                    blob_c = " | ".join(near_curve)
+                    r_m = re.search(r"R\s*=\s*(\d+(?:\.\d+)?)\s*m", blob_c, re.I)
+                    items.append(
+                        EngineeringMeasurementRecord(
+                            measurement_type="Track Curve Geometry",
+                            raw_value=cid,
+                            numeric_value=r_m.group(1) if r_m else NOT_FOUND_VALUE,
+                            unit="m (Radius)" if r_m else "Curve Spec",
+                            context_label=blob_c[:160],
+                            page_number=int(b.get("page", 1)),
+                            position_bbox=_bbox_from_item(b),
+                            confidence=float(b.get("confidence", 0.94)),
+                        )
+                    )
+            m_br = re.search(r"\bBR\.?\s*(?:NO|MO)\.?\s*\d+", txt, re.I)
+            if m_br:
+                bid = " ".join(m_br.group(0).split())
+                key = ("Bridge", _norm_key(bid))
+                if key not in seen:
+                    seen.add(key)
+                    near_br = [
+                        str(o["text"]).strip()
+                        for o in evidence
+                        if abs(float(o["cx"]) - float(b["cx"])) <= 150.0 and abs(float(o["cy"]) - float(b["cy"])) <= 35.0
+                    ]
+                    items.append(
+                        EngineeringMeasurementRecord(
+                            measurement_type="Bridge / Culvert Structure",
+                            raw_value=bid,
+                            numeric_value=bid,
+                            unit="Structure",
+                            context_label=" | ".join(near_br)[:160],
+                            page_number=int(b.get("page", 1)),
+                            position_bbox=_bbox_from_item(b),
+                            confidence=float(b.get("confidence", 0.92)),
                         )
                     )
         return items

@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Database,
   BookOpen,
+  GitBranch,
 } from 'lucide-react';
 
 import { getBasicHealth, getDetailedHealth, getCurrentUser, logoutUser, getEffectiveApiOrigin, setRuntimeApiUrl } from './services/api';
@@ -28,6 +29,7 @@ import DashboardPage from './pages/DashboardPage';
 import UploadExtractPage from './pages/UploadExtractPage';
 import LiveProcessingPage from './pages/LiveProcessingPage';
 import ExtractionResultsPage from './pages/ExtractionResultsPage';
+import RailwayGraphWorkspacePage from './pages/RailwayGraphWorkspacePage';
 import RagProcessingPage from './pages/RagProcessingPage';
 import DatasetsPage from './pages/DatasetsPage';
 import SkillsLibraryPage from './pages/SkillsLibraryPage';
@@ -51,6 +53,7 @@ const NAV_SECTIONS = [
     title: 'Intelligence',
     items: [
       { path: '/extracted-data', label: 'Extracted & Signals', icon: Table2 },
+      { path: '/railway-graph', label: 'Railway Graph', icon: GitBranch },
       { path: '/rag', label: 'RAG Search', icon: Cpu },
       { path: '/datasets', label: 'Dataset Intelligence', icon: Database },
       { path: '/skills', label: 'Excel Skills Library', icon: BookOpen },
@@ -380,6 +383,7 @@ export default function App() {
               <Route path="/upload" element={<UploadExtractPage />} />
               <Route path="/processing" element={<LiveProcessingPage />} />
               <Route path="/extracted-data" element={<ExtractionResultsPage />} />
+              <Route path="/railway-graph" element={<RailwayGraphWorkspacePage />} />
               <Route path="/rag" element={<RagProcessingPage />} />
               <Route path="/datasets" element={<DatasetsPage />} />
               <Route path="/skills" element={<SkillsLibraryPage />} />

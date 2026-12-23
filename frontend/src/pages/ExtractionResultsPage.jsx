@@ -479,6 +479,9 @@ export default function ExtractionResultsPage() {
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <Link to={`/railway-graph?id=${selectedId}`} className="btn btn-primary btn-sm" style={{ textDecoration: 'none' }}>
+                Interactive Railway Graph
+              </Link>
               <span className="badge badge-success">
                 Confidence: {Math.round((engInsights.overall_confidence || 0) * 100)}%
               </span>

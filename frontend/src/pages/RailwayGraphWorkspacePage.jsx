@@ -1,0 +1,873 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  GitBranch, UploadCloud, ZoomIn, ZoomOut, RotateCcw, Maximize2, Minimize2,
+  Eye, Layers, AlertTriangle, CheckCircle2, Search, Download, RefreshCw,
+  Send, ArrowLeftRight, Sun, Moon, Play
+} from 'lucide-react';
+import {
+  listDocuments, uploadFiles, processDocument, getProcessingStatus,
+  getDocumentDetails, getDocumentRailwayGraph, getOriginalDrawingImageUrl,
+  compareRailwayGraphs, queryDocumentRag, downloadDocumentExcel,
+  triggerUnifiedSync, getDashboardSummary, getWebSocketProcessingUrl,
+  createReconnectingWebSocket, formatApiError
+} from '../services/api';
+
+const TABLE_TABS = [
+  ['station_information', 'A. Station'],
+  ['track_information', 'B. Tracks'],
+  ['signal_information', 'C. Signals'],
+  ['route_information', 'D. Routes'],
+  ['point_information', 'E. Points'],
+  ['track_circuit_information', 'F. Track Circuits'],
+  ['chainage_information', 'G. Chainages'],
+  ['curve_information', 'H. Curves'],
+  ['platform_information', 'I. Platforms'],
+  ['level_crossing_information', 'J. Level Crossings'],
+  ['interlocking_information', 'K. Interlocking & Charts'],
+];
+
+const NODE_COLORS = {
+  station: '#1E3A8A',
+  track_junction: '#475569',
+  turnout: '#D97706',
+  signal: '#DC2626',
+  point: '#7C3AED',
+  track_circuit: '#0284C7',
+  chainage: '#0D9488',
+  curve: '#DB2777',
+  platform: '#4F46E5',
+  level_crossing: '#EA580C',
+};
+
+const QUICK_RAG_QUESTIONS = [
+  'Show all UP signals.',
+  'Show all DOWN signals.',
+  'Identify the available railway lines.',
+  'Show the extracted station layout.',
+  'Show all identified curves.',
+  'Find all extracted point references.',
+  'Show the signal aspect control chart.',
+  'Compare the station remodeling plan with the EI SIP plan.',
+];
+
+export default function RailwayGraphWorkspacePage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [documents, setDocuments] = useState([]);
+  const [selectedId, setSelectedId] = useState(searchParams.get('id') || '');
+  const [docDetail, setDocDetail] = useState(null);
+  const [graphData, setGraphData] = useState(null);
+  const [dash, setDash] = useState(null);
+
+  // Real-time processing telemetry
+  const [uploading, setUploading] = useState(false);
+  const [procStatus, setProcStatus] = useState(null);
+  const [wsLive, setWsLive] = useState(false);
+  const fileInputRef = useRef(null);
+
+  // Viewer controls (Mode A = original drawing, Mode B = extracted graph)
+  const [viewMode, setViewMode] = useState('graph'); // 'original' | 'graph'
+  const [showOverlay, setShowOverlay] = useState(true);
+  const [darkCanvas, setDarkCanvas] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [draggingPan, setDraggingPan] = useState(false);
+  const dragStartRef = useRef({ x: 0, y: 0 });
+
+  // Filters & Selection
+  const [dirFilter, setDirFilter] = useState('ALL');
+  const [typeFilter, setTypeFilter] = useState('ALL');
+  const [chainageJump, setChainageJump] = useState('');
+  const [confidenceFloor, setConfidenceFloor] = useState(0);
+  const [selectedNode, setSelectedNode] = useState(null);
+  const [selectedEdge, setSelectedEdge] = useState(null);
+
+  // Tables, Comparison & RAG Chat
+  const [activeTable, setActiveTable] = useState('track_information');
+  const [compareDocB, setCompareDocB] = useState('');
+  const [compareResult, setCompareResult] = useState(null);
+  const [comparing, setComparing] = useState(false);
+  const [ragInput, setRagInput] = useState('');
+  const [ragCrossDoc, setRagCrossDoc] = useState(false);
+  const [ragLoading, setRagLoading] = useState(false);
+  const [ragHistory, setRagHistory] = useState([]);
+  const [banner, setBanner] = useState(null);
+
+  const loadWorkspace = async (preferDocId = null) => {
+    try {
+      const [docs, dSum] = await Promise.all([listDocuments(), getDashboardSummary().catch(() => null)]);
+      setDocuments(docs || []);
+      if (dSum) setDash(dSum);
+      const targetId = preferDocId || selectedId;
+      const railwayDocs = (docs || []).filter(
+        (d) => d.domain === 'railway_signalling' || d.domain === 'engineering_drawing'
+      );
+      if ((!targetId || !(docs || []).some((d) => String(d.id) === String(targetId))) && docs.length > 0) {
+        const pick = railwayDocs[0] || docs[0];
+        setSelectedId(String(pick.id));
+        setSearchParams({ id: String(pick.id) });
+      }
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const loadDocumentGraph = async (docId) => {
+    if (!docId) return;
+    try {
+      const [det, gRes, st] = await Promise.all([
+        getDocumentDetails(docId),
+        getDocumentRailwayGraph(docId).catch(() => ({ available: false, graph: null })),
+        getProcessingStatus(docId).catch(() => null),
+      ]);
+      setDocDetail(det);
+      setProcStatus(st);
+      if (gRes?.available && gRes?.graph) {
+        setGraphData(gRes.graph);
+      } else {
+        setGraphData(null);
+      }
+      setSelectedNode(null);
+      setSelectedEdge(null);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  useEffect(() => {
+    loadWorkspace();
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    loadDocumentGraph(selectedId);
+
+    const disposeWs = createReconnectingWebSocket(
+      () => getWebSocketProcessingUrl(selectedId),
+      {
+        onOpen: () => setWsLive(true),
+        onClose: () => setWsLive(false),
+        onMessage: (evt) => {
+          try {
+            const msg = JSON.parse(evt.data);
+            setProcStatus((prev) => ({
+              ...(prev || {}),
+              document_id: Number(selectedId),
+              current_stage: msg.stage || prev?.current_stage,
+              progress_percent: msg.progress_percent ?? prev?.progress_percent ?? 0,
+              overall_status:
+                msg.stage === 'completed' && msg.status === 'completed'
+                  ? 'completed'
+                  : msg.status === 'failed'
+                  ? 'failed'
+                  : 'processing',
+              stages: [...(prev?.stages || []), { stage: msg.stage, status: msg.status, message: msg.message }].slice(-20),
+            }));
+            if (msg.stage === 'graph_construction' && msg.status === 'completed') {
+              loadDocumentGraph(selectedId);
+            }
+            if (msg.stage === 'completed' && msg.status === 'completed') {
+              loadWorkspace(selectedId);
+              loadDocumentGraph(selectedId);
+            }
+          } catch {}
+        },
+      }
+    );
+    return () => disposeWs();
+  }, [selectedId]);
+
+  const handleUploadDrawing = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    try {
+      setUploading(true);
+      setBanner(null);
+      const uploaded = await uploadFiles(files, { autoProcess: true });
+      if (uploaded?.length > 0) {
+        const newId = String(uploaded[0].id);
+        setSelectedId(newId);
+        setSearchParams({ id: newId });
+        await loadWorkspace(newId);
+        setBanner({ type: 'success', text: `Uploaded ${uploaded[0].filename} — real-time extraction & graph build started.` });
+      }
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleRetryProcessing = async () => {
+    if (!selectedId) return;
+    try {
+      setBanner(null);
+      await processDocument(selectedId, { operatingMode: dash?.operating_mode || 'auto' });
+      loadDocumentGraph(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const filteredNodes = useMemo(() => {
+    const list = graphData?.nodes || [];
+    return list.filter((n) => {
+      if (dirFilter !== 'ALL' && String(n.direction || 'COMMON').toUpperCase() !== dirFilter) return false;
+      if (typeFilter !== 'ALL' && n.component_type !== typeFilter) return false;
+      if (Number(n.confidence || 0) * 100 < confidenceFloor) return false;
+      return true;
+    });
+  }, [graphData, dirFilter, typeFilter, confidenceFloor]);
+
+  const filteredNodeIds = useMemo(() => new Set(filteredNodes.map((n) => n.id)), [filteredNodes]);
+
+  const filteredEdges = useMemo(() => {
+    const list = graphData?.edges || [];
+    return list.filter((e) => {
+      if (dirFilter !== 'ALL' && String(e.direction || 'COMMON').toUpperCase() !== dirFilter && e.edge_type !== 'main_track') {
+        return false;
+      }
+      return filteredNodeIds.has(e.source) || filteredNodeIds.has(e.target);
+    });
+  }, [graphData, dirFilter, filteredNodeIds]);
+
+  const chainageNodes = useMemo(
+    () => (graphData?.nodes || []).filter((n) => n.component_type === 'chainage'),
+    [graphData]
+  );
+
+  const handleSelectChainage = (nodeId) => {
+    setChainageJump(nodeId);
+    const found = (graphData?.nodes || []).find((n) => n.id === nodeId);
+    if (found) {
+      setSelectedNode(found);
+      setSelectedEdge(null);
+      setZoom(1.65);
+    }
+  };
+
+  const handleCompare = async () => {
+    if (!selectedId || !compareDocB) return;
+    try {
+      setComparing(true);
+      setBanner(null);
+      const res = await compareRailwayGraphs(selectedId, compareDocB);
+      setCompareResult(res);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setComparing(false);
+    }
+  };
+
+  const handleAskRag = async (qOverride = null) => {
+    const q = (qOverride ?? ragInput).trim();
+    if (!selectedId || !q) return;
+    try {
+      setRagLoading(true);
+      const res = await queryDocumentRag(selectedId, {
+        query: q,
+        top_k: 6,
+        cross_document: ragCrossDoc,
+      });
+      setRagHistory((prev) => [{ query: q, result: res, at: new Date().toLocaleTimeString() }, ...prev]);
+      if (!qOverride) setRagInput('');
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setRagLoading(false);
+    }
+  };
+
+  const handleOnlineSync = async () => {
+    if (!selectedId) return;
+    try {
+      setBanner(null);
+      const res = await triggerUnifiedSync(selectedId, ['online'], true);
+      const ol = res?.destinations?.online;
+      if (ol?.verified) {
+        setBanner({ type: 'success', text: `Excel Online synced (${ol.rows_synced} rows verified across sheets).` });
+      } else {
+        setBanner({ type: 'warning', text: ol?.error || 'Connect Microsoft Excel Online in Excel Automation to sync.' });
+      }
+      loadDocumentGraph(selectedId);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const nodeMap = useMemo(() => {
+    const m = {};
+    for (const n of graphData?.nodes || []) m[n.id] = n;
+    return m;
+  }, [graphData]);
+
+  const currentTableRows = (graphData?.categorized_tables || {})[activeTable] || [];
+  const otherGraphDocs = (documents || []).filter((d) => String(d.id) !== String(selectedId));
+
+  return (
+    <div style={isFullscreen ? { position: 'fixed', inset: 0, zIndex: 90, background: 'var(--bg-canvas)', overflowY: 'auto', padding: 18 } : undefined}>
+      <div className="page-header">
+        <div>
+          <h2 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <GitBranch size={20} /> Railway Engineering &amp; Track Graph Workspace
+          </h2>
+          <p className="page-desc">
+            Real-time vector extraction, track topology graph, signalling aspect charts, original drawing overlay, cross-document comparison &amp; Excel sync.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.png,.jpg,.jpeg"
+            style={{ display: 'none' }}
+            onChange={handleUploadDrawing}
+          />
+          <button type="button" className="btn btn-primary" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
+            <UploadCloud size={15} /> {uploading ? 'Uploading...' : 'Upload Railway Drawing'}
+          </button>
+          <select
+            className="input"
+            style={{ width: 'auto', maxWidth: 280 }}
+            value={selectedId}
+            onChange={(e) => {
+              setSelectedId(e.target.value);
+              setSearchParams(e.target.value ? { id: e.target.value } : {});
+            }}
+          >
+            {documents.map((d) => (
+              <option key={d.id} value={d.id}>
+                #{d.id} · {d.filename} ({d.status})
+              </option>
+            ))}
+          </select>
+          {selectedId && docDetail?.status === 'failed' && (
+            <button type="button" className="btn btn-secondary" onClick={handleRetryProcessing}>
+              <Play size={14} /> Retry Failed Job
+            </button>
+          )}
+          {selectedId && (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => downloadDocumentExcel(selectedId, docDetail?.filename || 'Railway_Graph')}
+              >
+                <Download size={14} /> Export 10+ Sheets (.xlsx)
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={handleOnlineSync}>
+                <RefreshCw size={14} /> Sync Excel Online
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
+
+      <div className="alerts alert-warning" style={{ marginBottom: 12, fontSize: '0.8rem' }}>
+        <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+        <strong>Engineering Verification Notice:</strong> Analysis &amp; visualization tool only — does not determine train movements, authorize routes, or replace approved railway engineering verification. Uncertain connections are flagged <code>NEEDS VERIFICATION</code>.
+      </div>
+
+      {/* Live WebSocket Pipeline Progress Bar */}
+      {procStatus && (
+        <div className="card" style={{ marginBottom: 14, padding: '10px 14px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.82rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className={`badge ${wsLive ? 'badge-success' : 'badge-neutral'}`}>
+                {wsLive ? 'Live Stream Connected' : 'Snapshot'}
+              </span>
+              <strong>Status: {procStatus.overall_status}</strong>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Stage: <code>{procStatus.current_stage || 'idle'}</code> ({procStatus.progress_percent ?? 0}%)
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {docDetail?.domain && (
+                <span className="badge badge-neutral">
+                  {String(docDetail.domain).replace(/_/g, ' ')} ({Math.round((docDetail.domain_confidence || 0) * 100)}%)
+                </span>
+              )}
+              <span className={`badge ${docDetail?.sync_status === 'synchronized' ? 'badge-success' : 'badge-neutral'}`}>
+                Excel Sync: {docDetail?.sync_status || 'pending'}
+              </span>
+            </div>
+          </div>
+          {procStatus.overall_status !== 'completed' && (
+            <div style={{ marginTop: 8, height: 6, borderRadius: 99, background: 'var(--border)', overflow: 'hidden' }}>
+              <div style={{ width: `${Math.min(100, Math.max(4, procStatus.progress_percent || 0))}%`, height: '100%', background: 'var(--primary)', transition: 'width 250ms ease' }} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {!graphData ? (
+        <div className="card empty-state">
+          <p style={{ marginBottom: 10 }}>
+            {docDetail?.status === 'processing' || docDetail?.status === 'queued'
+              ? 'Extracting CAD vectors, OCR tiles, and building railway topology graph in real time...'
+              : 'Select or upload a Railway Signalling / Station Yard PDF to inspect its interactive topology graph.'}
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* Summary KPI Strip */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8, marginBottom: 14 }}>
+            {[
+              ['Station', graphData.station_code || graphData.station_name],
+              ['Drawing No.', graphData.drawing_number || 'NOT FOUND'],
+              ['Track Corridors', graphData.validation_summary?.track_corridors ?? 0],
+              ['Turnouts', graphData.validation_summary?.turnouts_detected ?? 0],
+              ['Signals', graphData.validation_summary?.signals ?? 0],
+              ['Routes', graphData.validation_summary?.routes ?? 0],
+              ['Points', graphData.validation_summary?.points ?? 0],
+              ['Curves', graphData.validation_summary?.curves ?? 0],
+              ['Level Crossings', graphData.validation_summary?.level_crossings ?? 0],
+              ['Confidence', `${Math.round((graphData.overall_confidence || 0) * 100)}%`],
+            ].map(([lbl, val]) => (
+              <div key={lbl} className="card" style={{ padding: '8px 10px' }}>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{lbl}</div>
+                <div style={{ fontSize: '0.96rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{val}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Dual-Mode Interactive Railway Graph + Original Drawing Viewer */}
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${viewMode === 'original' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setViewMode('original')}
+                >
+                  <Eye size={14} /> Mode A: Original Drawing
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${viewMode === 'graph' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setViewMode('graph')}
+                >
+                  <GitBranch size={14} /> Mode B: Extracted Graph
+                </button>
+                {viewMode === 'original' && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showOverlay ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setShowOverlay((v) => !v)}
+                  >
+                    <Layers size={14} /> {showOverlay ? 'Overlay ON' : 'Overlay OFF'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setDarkCanvas((d) => !d)}
+                  title="Toggle Canvas Dark/Light Mode"
+                >
+                  {darkCanvas ? <Sun size={14} /> : <Moon size={14} />}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <select className="input" style={{ width: 'auto', padding: '4px 8px', fontSize: '0.78rem' }} value={dirFilter} onChange={(e) => setDirFilter(e.target.value)}>
+                  <option value="ALL">Dir: ALL</option>
+                  <option value="UP">UP Line</option>
+                  <option value="DN">DN Line</option>
+                  <option value="COMMON">Common / Loop</option>
+                </select>
+                <select className="input" style={{ width: 'auto', padding: '4px 8px', fontSize: '0.78rem' }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+                  <option value="ALL">All Components ({graphData.nodes?.length || 0})</option>
+                  <option value="signal">Signals</option>
+                  <option value="point">Points</option>
+                  <option value="turnout">Turnouts</option>
+                  <option value="track_circuit">Track Circuits</option>
+                  <option value="level_crossing">Level Crossings</option>
+                  <option value="chainage">Chainages</option>
+                  <option value="curve">Curves</option>
+                  <option value="platform">Platforms</option>
+                  <option value="track_junction">Track Junctions</option>
+                </select>
+                {chainageNodes.length > 0 && (
+                  <select className="input" style={{ width: 'auto', padding: '4px 8px', fontSize: '0.78rem' }} value={chainageJump} onChange={(e) => handleSelectChainage(e.target.value)}>
+                    <option value="">Jump to Chainage...</option>
+                    {chainageNodes.map((cn) => (
+                      <option key={cn.id} value={cn.id}>{cn.label}</option>
+                    ))}
+                  </select>
+                )}
+                <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  Min Conf {confidenceFloor}%
+                  <input type="range" min={0} max={95} step={5} value={confidenceFloor} onChange={(e) => setConfidenceFloor(Number(e.target.value))} />
+                </label>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.25).toFixed(2))))}><ZoomOut size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))}><ZoomIn size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}><RotateCcw size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsFullscreen((f) => !f)}>
+                  {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                </button>
+              </div>
+            </div>
+
+            <div className="split-grid" style={{ gridTemplateColumns: '1fr 310px', alignItems: 'start' }}>
+              {/* Interactive Canvas Area */}
+              <div
+                style={{
+                  position: 'relative',
+                  height: isFullscreen ? '70vh' : 460,
+                  overflow: 'hidden',
+                  borderRadius: 8,
+                  border: '1px solid var(--border)',
+                  background: darkCanvas ? '#0B1120' : '#F8FAFC',
+                  cursor: draggingPan ? 'grabbing' : 'grab',
+                }}
+                onMouseDown={(e) => {
+                  setDraggingPan(true);
+                  dragStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+                }}
+                onMouseMove={(e) => {
+                  if (draggingPan) {
+                    setPan({ x: e.clientX - dragStartRef.current.x, y: e.clientY - dragStartRef.current.y });
+                  }
+                }}
+                onMouseUp={() => setDraggingPan(false)}
+                onMouseLeave={() => setDraggingPan(false)}
+              >
+                <div
+                  style={{
+                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                    transformOrigin: 'center center',
+                    width: '100%',
+                    height: '100%',
+                    position: 'relative',
+                  }}
+                >
+                  {viewMode === 'original' ? (
+                    <div style={{ position: 'relative', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <img
+                        src={getOriginalDrawingImageUrl(selectedId, 1)}
+                        alt={graphData.filename}
+                        draggable={false}
+                        style={{ width: '100%', height: '100%', objectFit: 'contain', userSelect: 'none' }}
+                      />
+                      {showOverlay && (
+                        <svg viewBox="0 0 1000 320" preserveAspectRatio="xMidYMid meet" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'all' }}>
+                          {filteredNodes.map((n) => {
+                            const cx = (n.x_pct / 100) * 1000;
+                            const cy = (n.y_pct / 100) * 320;
+                            const isSel = selectedNode?.id === n.id;
+                            const col = NODE_COLORS[n.component_type] || '#2563EB';
+                            return (
+                              <g key={n.id} style={{ cursor: 'pointer' }} onClick={(ev) => { ev.stopPropagation(); setSelectedNode(n); setSelectedEdge(null); }}>
+                                <circle
+                                  cx={cx}
+                                  cy={cy}
+                                  r={isSel ? 8 : 3.5}
+                                  fill={isSel ? '#FACC15' : col}
+                                  fillOpacity={isSel ? 0.9 : 0.72}
+                                  stroke={isSel ? '#111827' : '#FFFFFF'}
+                                  strokeWidth={isSel ? 1.8 : 0.7}
+                                />
+                                {isSel && (
+                                  <text x={Math.min(920, cx + 10)} y={Math.max(14, cy - 6)} fill="#111827" stroke="#FEF08A" strokeWidth="0.6" fontSize="11" fontWeight="700">
+                                    {n.label}
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      )}
+                    </div>
+                  ) : (
+                    <svg viewBox="0 0 1000 420" style={{ width: '100%', height: '100%' }}>
+                      {/* Background Grid */}
+                      <defs>
+                        <pattern id="engGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+                          <path d="M 40 0 L 0 0 0 40" fill="none" stroke={darkCanvas ? '#1E293B' : '#E2E8F0'} strokeWidth="0.7" />
+                        </pattern>
+                      </defs>
+                      <rect width="1000" height="420" fill="url(#engGrid)" />
+
+                      {/* Edges */}
+                      {filteredEdges.map((e) => {
+                        const src = nodeMap[e.source];
+                        const tgt = nodeMap[e.target];
+                        if (!src || !tgt) return null;
+                        const x1 = (src.x_pct / 100) * 960 + 20;
+                        const y1 = (src.y_pct / 100) * 380 + 20;
+                        const x2 = (tgt.x_pct / 100) * 960 + 20;
+                        const y2 = (tgt.y_pct / 100) * 380 + 20;
+                        const isSelEdge = selectedEdge?.id === e.id;
+                        const strokeColor = e.crossing_only
+                          ? '#F97316'
+                          : e.uncertain
+                          ? '#EAB308'
+                          : e.line_color === 'red'
+                          ? '#DC2626'
+                          : e.line_color === 'green'
+                          ? '#059669'
+                          : darkCanvas
+                          ? '#94A3B8'
+                          : '#1E293B';
+                        return (
+                          <g key={e.id} style={{ cursor: 'pointer' }} onClick={(ev) => { ev.stopPropagation(); setSelectedEdge(e); setSelectedNode(null); }}>
+                            <line
+                              x1={x1} y1={y1} x2={x2} y2={y2}
+                              stroke={isSelEdge ? '#38BDF8' : strokeColor}
+                              strokeWidth={isSelEdge ? 3.5 : e.edge_type === 'main_track' ? 2.6 : 1.5}
+                              strokeDasharray={e.crossing_only || e.uncertain ? '5 3' : undefined}
+                              strokeOpacity={e.edge_type === 'route_link' ? 0.45 : 0.9}
+                            />
+                          </g>
+                        );
+                      })}
+
+                      {/* Nodes */}
+                      {filteredNodes.map((n) => {
+                        const cx = (n.x_pct / 100) * 960 + 20;
+                        const cy = (n.y_pct / 100) * 380 + 20;
+                        const isSel = selectedNode?.id === n.id;
+                        const col = NODE_COLORS[n.component_type] || '#2563EB';
+                        const isUncertain = n.verification_status === 'NEEDS VERIFICATION';
+                        return (
+                          <g key={n.id} style={{ cursor: 'pointer' }} onClick={(ev) => { ev.stopPropagation(); setSelectedNode(n); setSelectedEdge(null); }}>
+                            <circle
+                              cx={cx}
+                              cy={cy}
+                              r={isSel ? 8.5 : n.component_type === 'station' ? 9 : 4.5}
+                              fill={col}
+                              stroke={isSel ? '#FACC15' : isUncertain ? '#F59E0B' : '#FFFFFF'}
+                              strokeWidth={isSel ? 2.6 : 1.2}
+                            />
+                            {(isSel || n.component_type === 'station' || n.component_type === 'level_crossing' || n.component_type === 'turnout') && (
+                              <text
+                                x={Math.min(890, cx + 8)}
+                                y={cy + 3}
+                                fill={darkCanvas ? '#F1F5F9' : '#0F172A'}
+                                fontSize="9.5"
+                                fontWeight={isSel ? '700' : '600'}
+                              >
+                                {n.normalized_value || n.label}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  )}
+                </div>
+              </div>
+
+              {/* Inspector Panel for Selected Node / Edge */}
+              <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 12, background: 'var(--bg-canvas)' }}>
+                <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: 8 }}>Component Traceability</div>
+                {selectedNode ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.8rem' }}>
+                    <div><strong>ID:</strong> <code>{selectedNode.id}</code></div>
+                    <div><strong>Type:</strong> {selectedNode.component_type}</div>
+                    <div><strong>Label:</strong> {selectedNode.label}</div>
+                    <div><strong>Normalized:</strong> {selectedNode.normalized_value}</div>
+                    <div><strong>Direction:</strong> {selectedNode.direction}</div>
+                    <div><strong>Track Ref:</strong> {selectedNode.track_ref || '—'}</div>
+                    <div><strong>Chainage:</strong> {selectedNode.chainage || '—'}</div>
+                    <div><strong>Position:</strong> P{selectedNode.page} ({Math.round(selectedNode.x)}, {Math.round(selectedNode.y)}) [{selectedNode.x_pct}%, {selectedNode.y_pct}%]</div>
+                    <div><strong>Confidence:</strong> {Math.round((selectedNode.confidence || 0) * 100)}%</div>
+                    <div>
+                      <span className={`badge ${selectedNode.verification_status === 'VERIFIED' ? 'badge-success' : 'badge-warning'}`}>
+                        {selectedNode.verification_status}
+                      </span>
+                    </div>
+                    <button type="button" className="btn btn-primary btn-sm" style={{ marginTop: 6 }} onClick={() => { setViewMode('original'); setShowOverlay(true); setZoom(1.8); }}>
+                      <Eye size={13} /> Highlight on Original Drawing
+                    </button>
+                  </div>
+                ) : selectedEdge ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.8rem' }}>
+                    <div><strong>Edge ID:</strong> <code>{selectedEdge.id}</code></div>
+                    <div><strong>Type:</strong> {selectedEdge.edge_type}</div>
+                    <div><strong>Label:</strong> {selectedEdge.label}</div>
+                    <div><strong>Crossing Only:</strong> {selectedEdge.crossing_only ? 'Yes (Non-Connected)' : 'No'}</div>
+                    <div><strong>Color:</strong> {selectedEdge.line_color}</div>
+                    <div><strong>Confidence:</strong> {Math.round((selectedEdge.confidence || 0) * 100)}%</div>
+                    <div>
+                      <span className={`badge ${selectedEdge.uncertain ? 'badge-warning' : 'badge-success'}`}>
+                        {selectedEdge.verification_status}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                    Click any node, turnout, signal, level crossing, or track edge in Mode A or Mode B (or any table row below) to inspect coordinates and highlight its source location.
+                    <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <strong style={{ fontSize: '0.75rem' }}>Legend:</strong>
+                      {[['Signal', '#DC2626'], ['Point', '#7C3AED'], ['Turnout', '#D97706'], ['Track Circuit', '#0284C7'], ['Level Crossing', '#EA580C'], ['Chainage', '#0D9488'], ['Curve', '#DB2777']].map(([n, c]) => (
+                        <span key={n} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.75rem' }}>
+                          <span style={{ width: 9, height: 9, borderRadius: '50%', background: c, display: 'inline-block' }} /> {n}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 11-Category Structured Tables */}
+          <div className="card" style={{ marginBottom: 16 }}>
+            <h3 style={{ fontSize: '0.96rem', fontWeight: 700, marginBottom: 8 }}>Structured Railway Components (11 Categories)</h3>
+            <div className="tabs" style={{ marginBottom: 10 }}>
+              {TABLE_TABS.map(([k, lbl]) => {
+                const cnt = ((graphData.categorized_tables || {})[k] || []).length;
+                return (
+                  <button key={k} className={`tab ${activeTable === k ? 'active' : ''}`} onClick={() => setActiveTable(k)}>
+                    {lbl} ({cnt})
+                  </button>
+                );
+              })}
+            </div>
+            <div className="table-wrap" style={{ maxHeight: 320, overflowY: 'auto' }}>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Doc ID</th>
+                    <th>Page</th>
+                    <th>Component ID</th>
+                    <th>Original Text</th>
+                    <th>Normalized</th>
+                    <th>Confidence</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {currentTableRows.length === 0 ? (
+                    <tr><td colSpan={7} style={{ color: 'var(--text-muted)' }}>No components extracted in this category.</td></tr>
+                  ) : currentTableRows.map((row, i) => (
+                    <tr
+                      key={i}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => {
+                        const hit = (graphData.nodes || []).find((n) => n.normalized_value === row.normalized_value || n.id.endsWith(String(row.component_id || '').replace(/[^A-Z0-9]/gi, '').toUpperCase()));
+                        if (hit) setSelectedNode(hit);
+                      }}
+                    >
+                      <td>#{row.document_id}</td>
+                      <td>P{row.page_number}</td>
+                      <td><strong>{row.component_id}</strong></td>
+                      <td style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis' }}>{row.original_text}</td>
+                      <td>{row.normalized_value}</td>
+                      <td>{Math.round((row.confidence || 0) * 100)}%</td>
+                      <td>
+                        <span className={`badge ${row.verification_status === 'VERIFIED' ? 'badge-success' : 'badge-warning'}`}>
+                          {row.verification_status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Bottom Split: Cross-Document Comparison + Railway RAG Chat */}
+          <div className="split-grid" style={{ gap: 16 }}>
+            <div className="card">
+              <h3 style={{ fontSize: '0.95rem', fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <ArrowLeftRight size={15} /> Compare Railway Drawings (e.g. Remodeling Plan vs EI SIP)
+              </h3>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                <select className="input" style={{ flex: 1 }} value={compareDocB} onChange={(e) => setCompareDocB(e.target.value)}>
+                  <option value="">Select 2nd drawing to compare against #{selectedId}...</option>
+                  {otherGraphDocs.map((d) => (
+                    <option key={d.id} value={d.id}>#{d.id} · {d.filename}</option>
+                  ))}
+                </select>
+                <button type="button" className="btn btn-primary btn-sm" disabled={!compareDocB || comparing} onClick={handleCompare}>
+                  {comparing ? 'Comparing...' : 'Compare Graphs'}
+                </button>
+              </div>
+              {compareResult && (
+                <div style={{ fontSize: '0.8rem' }}>
+                  <div style={{ marginBottom: 8 }}>
+                    <strong>Shared Components Found:</strong> {compareResult.total_shared_components} ({compareResult.doc_a?.drawing_number} vs {compareResult.doc_b?.drawing_number})
+                  </div>
+                  <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto' }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr><th>Category</th><th>Shared</th><th>Only Doc A</th><th>Only Doc B</th></tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(compareResult.categories || {}).map(([cat, info]) => (
+                          <tr key={cat}>
+                            <td><strong>{cat}</strong></td>
+                            <td>{info.shared_count}: {(info.shared || []).slice(0, 6).join(', ') || '—'}</td>
+                            <td>{info.only_in_doc_a_count}</td>
+                            <td>{info.only_in_doc_b_count}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <h3 style={{ fontSize: '0.95rem', fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Search size={15} /> Railway Graph RAG Intelligence Chat
+              </h3>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                {QUICK_RAG_QUESTIONS.slice(0, 5).map((q) => (
+                  <button key={q} type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.73rem' }} onClick={() => handleAskRag(q)}>
+                    {q}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' }}>
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  value={ragInput}
+                  placeholder="Ask about UP/DN signals, tracks, chainages, curves, points, or compare docs..."
+                  onChange={(e) => setRagInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAskRag()}
+                />
+                <label style={{ fontSize: '0.75rem', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <input type="checkbox" checked={ragCrossDoc} onChange={(e) => setRagCrossDoc(e.target.checked)} /> Cross-Doc
+                </label>
+                <button type="button" className="btn btn-primary btn-sm" disabled={ragLoading} onClick={() => handleAskRag()}>
+                  <Send size={13} /> Ask
+                </button>
+              </div>
+              <div style={{ maxHeight: 230, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {ragHistory.map((item, idx) => {
+                  const res = item.result || {};
+                  const hits = res.results || [];
+                  return (
+                    <div key={idx} style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)', fontSize: '0.78rem' }}>
+                      <div style={{ fontWeight: 700, marginBottom: 3 }}>Q: {item.query}</div>
+                      {hits.length === 0 ? (
+                        <div style={{ color: 'var(--text-muted)' }}>Information not found in uploaded documents.</div>
+                      ) : (
+                        <>
+                          <div style={{ marginBottom: 4 }}>{res.answer || hits[0].content?.slice(0, 260)}</div>
+                          <div style={{ color: 'var(--text-secondary)', fontSize: '0.73rem' }}>
+                            Source: <strong>{hits[0].filename}</strong> · Page {hits[0].page_number} · {hits[0].section_heading} (cos={hits[0].cosine_score})
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

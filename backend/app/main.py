@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 
 # Constrain native BLAS/OpenMP/ONNX thread pools before heavy runtime imports so
@@ -123,9 +124,23 @@ app.include_router(online_signals_router)
 app.include_router(datasets_skills_router)
 
 
+def _check_storage_ready() -> bool:
+    """Verifies that upload and output storage directories exist and are writable."""
+    try:
+        for d in (settings.upload_path, settings.output_path):
+            d.mkdir(parents=True, exist_ok=True)
+            probe = d / f".health_{os.getpid()}"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        return True
+    except Exception as exc:
+        logger.warning(f"Storage health probe failed: {exc}")
+        return False
+
+
 @app.get("/health", tags=["System"])
 async def root_health_check(response: Response):
-    """Production root health endpoint verifying database, worker queue, and RAG engine readiness."""
+    """Production root health endpoint verifying database, storage, worker queue, and RAG readiness."""
     status_info = await readiness_check(response)
     return {
         **status_info,
@@ -169,22 +184,30 @@ async def readiness_check(response: Response):
             db_ok = bool(active_job and _LAST_READY_DB_OK_MONO > 0 and (time.monotonic() - _LAST_READY_DB_OK_MONO) < 60.0)
         except Exception:
             db_ok = False
+    storage_ok = await asyncio.to_thread(_check_storage_ready)
     rag = await asyncio.to_thread(RagDocumentEngine.get_health, True)
     worker_info = await worker_manager.telemetry(fast=True)
-    ready = db_ok and rag.get("status") == "READY"
+    ready = db_ok and storage_ok and rag.get("status") == "READY"
     if not ready:
         response.status_code = 503
     return {
         "ready": ready,
         "status": "ready" if ready else "degraded",
         "database": "CONNECTED" if db_ok else "ERROR",
+        "storage": "CONNECTED" if storage_ok else "ERROR",
         "database_pool": get_db_pool_stats(),
         "rag_engine": rag.get("status"),
         "worker": worker_info,
         "version": settings.app_version,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(
+        "app.main:app",
+        host=os.environ.get("HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "8000")),
+        reload=os.environ.get("ENV", "").lower() in ("dev", "development"),
+    )

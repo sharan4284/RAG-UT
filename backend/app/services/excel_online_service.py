@@ -1531,7 +1531,7 @@ class ExcelOnlineService:
                                 )
                     else:
                         tbl_end_row = max(header_row_1based, highest_nonempty_row_1based)
-                        tbl_addr = f"{target_sheet}!A{header_row_1based}:{end_col}{tbl_end_row}"
+                        tbl_addr = f"'{esc_sheet}'!A{header_row_1based}:{end_col}{tbl_end_row}"
                         add_tbl_resp = await self._graph_request(
                             db,
                             conn,

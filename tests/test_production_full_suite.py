@@ -530,14 +530,24 @@ async def run_all():
     with TestClient(app) as client:
         r_live = client.get("/health/live")
         r_ready = client.get("/health/ready")
+        r_health = client.get("/health")
+        h_json = r_health.json()
         live_ok = r_live.status_code == 200 and r_live.json().get("status") == "alive"
         ready_ok = r_ready.status_code == 200 and r_ready.json().get("ready") is True
+        health_ok = (
+            r_health.status_code == 200
+            and h_json.get("status") == "ok"
+            and h_json.get("database") == "CONNECTED"
+            and h_json.get("storage") == "CONNECTED"
+            and bool(h_json.get("version"))
+            and bool(h_json.get("timestamp"))
+        )
         _log_case(
             results,
             "health_live_and_ready_probes",
-            "/health/live=200 alive & /health/ready=200 ready",
-            f"live={r_live.status_code}/{r_live.json().get('status')}, ready={r_ready.status_code}/{r_ready.json().get('ready')}",
-            live_ok and ready_ok,
+            "/health/live=200, /health/ready=200 & /health=200 w/ database+storage+timestamp",
+            f"live={r_live.status_code}/{r_live.json().get('status')}, ready={r_ready.status_code}/{r_ready.json().get('ready')}, health={r_health.status_code}/{h_json.get('storage')}/{bool(h_json.get('timestamp'))}",
+            live_ok and ready_ok and health_ok,
         )
 
         # Reject malicious .exe upload

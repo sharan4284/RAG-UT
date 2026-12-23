@@ -448,8 +448,9 @@ class DocumentProcessor:
             document.domain = domain
             document.domain_confidence = classification["confidence"]
 
-            # 5b. LARGE-FORMAT ENGINEERING / RAILWAY SIGNALLING TILED SPATIAL PIPELINE
+            # 5b. LARGE-FORMAT ENGINEERING / RAILWAY SIGNALLING TILED SPATIAL & GRAPH PIPELINE
             eng_report = None
+            railway_graph = None
             is_large_eng_sheet = any(bool(m.get("is_large_engineering_sheet")) for m in pdf_page_metrics)
             if (
                 file_path.suffix.lower() == ".pdf"
@@ -458,16 +459,28 @@ class DocumentProcessor:
             ):
                 from app.services.engineering_pdf_inspector import EngineeringPdfInspector
                 from app.services.engineering_drawing_agent import EngineeringDrawingAgent
+                from app.services.railway_graph_builder import RailwayGraphBuilder
 
                 await self._step(
-                    db_session, job, document_id, "vision_analysis", "running", 36,
-                    "Running high-res tiled spatial extraction & CAD vector analysis",
+                    db_session, job, document_id, "vector_extraction", "running", 35,
+                    f"Extracting CAD vectors, high-res tiles & OCR for {document.filename}",
                 )
                 eng_inspector = EngineeringPdfInspector(ocr_service=self.parser.ocr)
                 eng_payload = await asyncio.to_thread(
                     eng_inspector.extract_engineering_document,
                     file_path,
                     pdf_page_metrics,
+                )
+                vec_list = eng_payload.get("vector_segments") or []
+                vec_corridors = sum(len(v.get("track_corridors") or []) for v in vec_list)
+                await self._step(
+                    db_session, job, document_id, "vector_extraction", "completed", 38,
+                    f"Extracted {vec_corridors} CAD track corridor(s) and {len(eng_payload.get('ocr_boxes') or [])} spatial text box(es)",
+                )
+
+                await self._step(
+                    db_session, job, document_id, "component_detection", "running", 40,
+                    "Detecting signals, points, routes, level crossings, curves & aspect charts",
                 )
                 eng_agent = EngineeringDrawingAgent()
                 eng_report = await asyncio.to_thread(
@@ -583,7 +596,7 @@ class DocumentProcessor:
                 if clean_eng_tables:
                     tables = clean_eng_tables
 
-                # Persist structured EngineeringDrawingReport JSON sidecar for Dashboard & API retrieval
+                # Persist structured EngineeringDrawingReport & Railway Graph JSON sidecars
                 try:
                     self.settings.output_path.mkdir(parents=True, exist_ok=True)
                     eng_json_path = self.settings.output_path / f"eng_report_doc_{document_id}.json"
@@ -593,6 +606,31 @@ class DocumentProcessor:
                     )
                 except Exception as save_exc:
                     logger.warning(f"Failed saving engineering insights JSON for doc {document_id}: {save_exc}")
+
+                await self._step(
+                    db_session, job, document_id, "graph_construction", "running", 43,
+                    "Constructing coordinate-preserving railway track & signal topology graph",
+                )
+                graph_builder = RailwayGraphBuilder()
+                railway_graph = await asyncio.to_thread(
+                    graph_builder.build_graph,
+                    document_id,
+                    document.filename,
+                    eng_report,
+                    eng_payload,
+                )
+                try:
+                    graph_json_path = self.settings.output_path / f"eng_graph_doc_{document_id}.json"
+                    graph_json_path.write_text(
+                        json.dumps(railway_graph.model_dump(), ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception as g_exc:
+                    logger.warning(f"Failed saving railway graph JSON for doc {document_id}: {g_exc}")
+                await self._step(
+                    db_session, job, document_id, "graph_construction", "completed", 45,
+                    f"Constructed railway topology graph ({len(railway_graph.nodes)} nodes, {len(railway_graph.edges)} edges, {railway_graph.uncertain_count} uncertain)",
+                )
 
             # 6. VISION & DIAGRAM ANALYSIS (Strictly routed by Document Classification; NEVER runs Railway CV on Academic/Tabular/Financial logos)
             vision_health = self.vision_service.get_health()
@@ -816,6 +854,7 @@ class DocumentProcessor:
                 tables=persisted_tables,
                 diagram_analyses=diagram_analyses,
                 engineering_report=eng_report,
+                railway_graph=railway_graph,
             )
             await self._step(
                 db_session, job, document_id, "chunking", "completed", 58,
@@ -862,6 +901,11 @@ class DocumentProcessor:
                 specialized_recs = acad_res.get("records", [])
             elif domain == "banking_statement":
                 specialized_recs = await asyncio.to_thread(self.specialized_extractor.extract_banking_records, text_pages, persisted_tables)
+            elif domain in ("railway_signalling", "engineering_drawing", "engineering_spec") and railway_graph is not None and eng_report is not None:
+                from app.services.railway_graph_builder import RailwayGraphBuilder
+                specialized_recs = await asyncio.to_thread(
+                    RailwayGraphBuilder.to_railway_excel_records, railway_graph, eng_report, document.filename
+                )
             elif domain in ("railway_signalling", "engineering_drawing", "engineering_spec") and eng_report is not None:
                 from app.services.engineering_drawing_agent import EngineeringDrawingAgent
                 specialized_recs = await asyncio.to_thread(
@@ -1605,6 +1649,13 @@ class DocumentProcessor:
             await self._step(db_session, job, document_id, "error", "failed", job.progress_percent, f"Processing failed: {e}")
             await db_session.commit()
             return {"job_id": job.id, "document_id": document_id, "status": "failed", "error": str(e)}
+        finally:
+            try:
+                gc.collect()
+                if sys.platform.startswith("linux"):
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
 
     @staticmethod
     def _merge_vision_structured_findings(
