@@ -1068,6 +1068,106 @@ class ExcelOnlineService:
             "web_url": item.get("webUrl"),
         }
 
+    async def upload_formatted_xlsx_and_verify(
+        self,
+        db: AsyncSession,
+        conn: MicrosoftOAuthConnection,
+        filename: str,
+        xlsx_bytes: bytes,
+        expected_sheets: Optional[List[str]] = None,
+        set_as_selected: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Uploads a complete formatted .xlsx workbook (preserving merges, green #92D050 headers,
+        amber highlights, live formulas & cross-sheet references) directly to OneDrive root,
+        handles 423 Locked (open in Excel Web) cleanly with a timestamped copy, and verifies
+        all expected worksheets exist via Microsoft Graph read-back.
+        """
+        safe_name = (filename or "Railway_Channel_BOQ.xlsx").strip()
+        if not safe_name.lower().endswith(".xlsx"):
+            safe_name += ".xlsx"
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", safe_name)
+
+        resp = await self._graph_request(
+            db,
+            conn,
+            "PUT",
+            f"/me/drive/root:/{safe_name}:/content",
+            content_bytes=xlsx_bytes,
+            extra_headers={"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        )
+        # If the user currently has this exact file open in Excel Online (423 Locked), save a timestamped copy
+        if resp.status_code == 423:
+            stem = safe_name[:-5]
+            ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            safe_name = f"{stem}_{ts_tag}.xlsx"
+            resp = await self._graph_request(
+                db,
+                conn,
+                "PUT",
+                f"/me/drive/root:/{safe_name}:/content",
+                content_bytes=xlsx_bytes,
+                extra_headers={"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+            )
+        if resp.status_code >= 400:
+            raise ExcelOnlineAPIError(
+                f"Failed uploading '{safe_name}' to Microsoft OneDrive ({resp.status_code}): {resp.text[:300]}"
+            )
+
+        item = resp.json() or {}
+        item_id = item.get("id")
+        drive_id = (item.get("parentReference") or {}).get("driveId") or conn.selected_drive_id
+        web_url = item.get("webUrl") or ""
+        stored_name = item.get("name") or safe_name
+
+        # Read-back verification: confirm worksheets exist in the uploaded OneDrive workbook via Microsoft Graph
+        verified = False
+        readback_sheets: List[str] = []
+        verification_note = ""
+        try:
+            ws_base = f"/drives/{drive_id}/items/{item_id}" if drive_id else f"/me/drive/items/{item_id}"
+            ws_resp = await self._graph_request(db, conn, "GET", f"{ws_base}/workbook/worksheets")
+            if ws_resp.status_code < 400:
+                readback_sheets = [str(w.get("name") or "") for w in (ws_resp.json().get("value") or [])]
+                if expected_sheets:
+                    missing = [s for s in expected_sheets if s[:31] not in readback_sheets]
+                    verified = len(missing) == 0 and len(readback_sheets) > 0
+                    verification_note = (
+                        f"Graph read-back confirmed {len(readback_sheets)} worksheet(s): {', '.join(readback_sheets)}."
+                        if verified
+                        else f"Missing expected worksheet(s): {', '.join(missing)} (found: {', '.join(readback_sheets)})"
+                    )
+                else:
+                    verified = len(readback_sheets) > 0
+                    verification_note = f"Graph read-back confirmed {len(readback_sheets)} worksheet(s)."
+            else:
+                verification_note = f"Uploaded to OneDrive (HTTP {resp.status_code}), worksheet read-back returned HTTP {ws_resp.status_code}."
+        except Exception as exc:
+            verification_note = f"Uploaded to OneDrive, read-back check note: {exc}"
+
+        conn.last_synced_at = datetime.now(timezone.utc)
+        conn.last_error = None if verified else verification_note
+        if set_as_selected or not conn.selected_item_id:
+            conn.selected_item_id = item_id
+            conn.selected_drive_id = drive_id
+            conn.selected_workbook_name = stored_name
+            conn.selected_workbook_url = web_url or conn.selected_workbook_url
+            if readback_sheets:
+                conn.selected_worksheet_name = readback_sheets[0]
+        await db.commit()
+
+        return {
+            "status": "SYNCED" if verified else "UPLOADED",
+            "verified": verified,
+            "item_id": item_id,
+            "drive_id": drive_id,
+            "workbook_name": stored_name,
+            "web_url": web_url,
+            "synced_sheets": readback_sheets or list(expected_sheets or []),
+            "sheet_count": len(readback_sheets or expected_sheets or []),
+            "verification_details": verification_note,
+        }
+
     async def list_worksheets(
         self, db: AsyncSession, conn: MicrosoftOAuthConnection, item_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:

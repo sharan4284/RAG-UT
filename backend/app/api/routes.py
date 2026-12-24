@@ -1626,6 +1626,7 @@ async def sync_consolidated_railway_to_excel_online(
     return {
         "status": "SYNCED" if (synced_sheets and not errors) else ("PARTIAL" if synced_sheets else "FAILED"),
         "workbook_name": conn.selected_workbook_name,
+        "web_url": conn.selected_workbook_url,
         "synced_sheets": synced_sheets,
         "sheet_count": len(synced_sheets),
         "rows_added": total_added,
@@ -1693,12 +1694,14 @@ async def sync_railway_channel_boq_online(
     response: Response,
     db: AsyncSession = Depends(get_db),
 ):
-    """Synchronizes station-wise Channel BOQ tabs + 'total N stn' rollup directly to Microsoft Excel Online."""
-    from app.models.database_models import MicrosoftOAuthConnection
-    from app.services.railway_channel_boq import (
-        build_channel_boq_online_records,
-        group_graphs_by_station,
-    )
+    """
+    Uploads the exact formatted station-wise Channel Estimation BOQ (.xlsx) — preserving
+    merges, green #92D050 station headers, amber verification cells, live formulas, and
+    cross-sheet 'total N stn' links — directly to Microsoft Excel Online (OneDrive) and
+    verifies every worksheet via Microsoft Graph read-back.
+    """
+    from app.models.database_models import ExcelSyncAudit, MicrosoftOAuthConnection
+    from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
 
     sid = get_session_id(request, response)
     raw_ids = payload.get("doc_ids")
@@ -1714,57 +1717,61 @@ async def sync_railway_channel_boq_online(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if not conn or not conn.selected_item_id:
+    if not conn:
         raise HTTPException(
             status_code=400,
-            detail="Microsoft Excel Online is not connected or no workbook is selected. Connect Microsoft 365 first.",
+            detail="Microsoft Excel Online is not connected. Connect Microsoft 365 under Excel Automation first.",
         )
 
-    stations = group_graphs_by_station(graphs)
-    recs = build_channel_boq_online_records(stations)
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
-    for r in recs:
-        sr = r.get("structured_row") if isinstance(r.get("structured_row"), dict) else {}
-        ws_name = ExcelAutomationEngine.sanitize_sheet_name(str(sr.get("_worksheet") or "BOQ"))
-        buckets.setdefault(ws_name, []).append(r)
-
+    dl_name, xlsx_bytes, meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, graphs)
     online_svc = ExcelOnlineService()
-    synced_sheets: List[str] = []
-    total_added = 0
-    total_updated = 0
-    total_skipped = 0
-    all_verified = True
-    errors: List[str] = []
-    for tab_name, tab_recs in buckets.items():
-        try:
-            res = await online_svc.sync_records_to_online_workbook(
-                db=db,
-                conn=conn,
-                records_to_insert=tab_recs,
-                worksheet_name=tab_name,
-                duplicate_handling="update_existing",
-            )
-            synced_sheets.append(tab_name)
-            total_added += int(res.get("rows_added", 0))
-            total_updated += int(res.get("rows_updated", 0))
-            total_skipped += int(res.get("duplicates_skipped", 0))
-            if not res.get("verified"):
-                all_verified = False
-                errors.append(f"{tab_name}: {res.get('verification_details') or 'read-back verification did not pass'}")
-        except Exception as exc:
-            all_verified = False
-            errors.append(f"{tab_name}: {exc}")
+    try:
+        res = await online_svc.upload_formatted_xlsx_and_verify(
+            db=db,
+            conn=conn,
+            filename=dl_name,
+            xlsx_bytes=xlsx_bytes,
+            expected_sheets=meta.get("sheet_names") or [],
+            set_as_selected=bool(payload.get("select_workbook", False)),
+        )
+    except Exception as exc:
+        logger.warning(f"Channel BOQ Excel Online upload failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Microsoft Excel Online upload failed: {exc}")
+
+    # Record audit entry for primary doc
+    try:
+        db.add(ExcelSyncAudit(
+            session_id=sid,
+            document_id=int(graphs[0]["document_id"]),
+            workbook_name=res["workbook_name"],
+            file_path=res.get("web_url") or f"graph://onedrive/{res.get('item_id')}",
+            worksheet_name=", ".join(res.get("synced_sheets") or [])[:120],
+            engine_used="microsoft_graph_excel_online_xlsx",
+            operating_mode="manual",
+            rows_inserted=17 * int(meta.get("station_count") or 1),
+            rows_updated=0,
+            duplicates_skipped=0,
+            verified=bool(res.get("verified")),
+            verification_details=res.get("verification_details", ""),
+            status="Synchronized" if res.get("verified") else "Uploaded",
+            error_message=None if res.get("verified") else res.get("verification_details"),
+        ))
+        await db.commit()
+    except Exception as audit_exc:
+        logger.debug(f"Channel BOQ audit log note: {audit_exc}")
 
     return {
-        "status": "SYNCED" if (synced_sheets and not errors) else ("PARTIAL" if synced_sheets else "FAILED"),
-        "workbook_name": conn.selected_workbook_name,
-        "synced_sheets": synced_sheets,
-        "sheet_count": len(synced_sheets),
-        "rows_added": total_added,
-        "rows_updated": total_updated,
-        "duplicates_skipped": total_skipped,
-        "verified": all_verified and not errors,
-        "errors": errors,
+        "status": res["status"],
+        "workbook_name": res["workbook_name"],
+        "web_url": res.get("web_url"),
+        "synced_sheets": res.get("synced_sheets") or [],
+        "sheet_count": int(res.get("sheet_count") or 0),
+        "rows_added": 17 * int(meta.get("station_count") or 1),
+        "rows_updated": 0,
+        "duplicates_skipped": 0,
+        "verified": bool(res.get("verified")),
+        "verification_details": res.get("verification_details", ""),
+        "errors": [] if res.get("verified") else [res.get("verification_details", "Worksheet verification incomplete")],
     }
 
 

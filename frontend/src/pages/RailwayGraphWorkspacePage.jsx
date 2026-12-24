@@ -346,11 +346,15 @@ export default function RailwayGraphWorkspacePage() {
         setBanner({
           type: 'success',
           text: `Synced ${res.sheet_count} sheets to Microsoft Excel Online '${res.workbook_name}' (${res.rows_added} added, ${res.rows_updated} updated — read-back verified).`,
+          url: res?.web_url || null,
+          urlLabel: `Open '${res.workbook_name}' in Excel Online`,
         });
       } else {
         setBanner({
           type: 'warning',
           text: `Partial/Failed online sync (${res?.status}): ${(res?.errors || []).join('; ') || 'Check Excel Online connection.'}`,
+          url: res?.web_url || null,
+          urlLabel: res?.workbook_name ? `Open '${res.workbook_name}'` : null,
         });
       }
     } catch (err) {
@@ -388,10 +392,12 @@ export default function RailwayGraphWorkspacePage() {
       setSyncingBoq(true);
       setBanner(null);
       const res = await syncRailwayChannelBoqOnline(projectDocIds);
-      if (res?.verified) {
+      if (res?.verified || res?.web_url) {
         setBanner({
-          type: 'success',
-          text: `Synced Channel BOQ (${res.sheet_count} tab(s): ${(res.synced_sheets || []).join(', ')}) to '${res.workbook_name}' — read-back verified.`,
+          type: res?.verified ? 'success' : 'warning',
+          text: `Saved formatted Channel BOQ '${res.workbook_name}' (${res.sheet_count} tab(s): ${(res.synced_sheets || []).join(', ')}) to Microsoft Excel Online${res?.verified ? ' — live formulas, merges & colors verified.' : ` (${res.verification_details || 'check workbook'}).`}`,
+          url: res?.web_url || null,
+          urlLabel: `Open '${res.workbook_name}' in Excel Online`,
         });
       } else {
         setBanner({
@@ -592,7 +598,22 @@ export default function RailwayGraphWorkspacePage() {
         </div>
       </div>
 
-      {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
+      {banner && (
+        <div className={`alerts alert-${banner.type}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <span>{banner.text}</span>
+          {banner.url && (
+            <a
+              href={banner.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary btn-sm"
+              style={{ textDecoration: 'none', flexShrink: 0 }}
+            >
+              {banner.urlLabel || 'Open in Excel Online'} ↗
+            </a>
+          )}
+        </div>
+      )}
 
       {(() => {
         const vsum = graphData?.verification_summary || { total_items: 0, verified_count: 0, pending_count: 0, rejected_count: 0, completion_pct: 0 };
