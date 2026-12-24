@@ -550,32 +550,56 @@ export default function RailwayGraphWorkspacePage() {
         const isReviewComplete = signoff?.status === 'ENGINEERING_REVIEW_COMPLETE';
         return (
           <>
-            <div className={`alerts ${isReviewComplete ? 'alert-success' : 'alert-warning'}`} style={{ marginBottom: 12, fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-              <div>
-                {isReviewComplete ? (
-                  <CheckCircle2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                ) : (
-                  <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                )}
-                <strong>Engineering Verification Notice:</strong> Analysis &amp; decision-support only — does not replace statutory railway signalling commissioning approval. Red/green drawing lines are CAD markup (not operational signal aspects) unless verified by chart/legend.{' '}
+            <div
+              className="card"
+              style={{
+                marginBottom: 14,
+                padding: '12px 16px',
+                borderLeft: `4px solid ${isReviewComplete ? '#16A34A' : '#2563EB'}`,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 14,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ flex: 1, minWidth: 260 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
+                  {isReviewComplete ? (
+                    <CheckCircle2 size={15} style={{ color: '#16A34A' }} />
+                  ) : (
+                    <AlertTriangle size={15} style={{ color: '#2563EB' }} />
+                  )}
+                  <strong style={{ fontSize: '0.86rem' }}>
+                    {isReviewComplete ? 'Engineering Review Complete' : 'Engineering Review & Compliance Status'}
+                  </strong>
+                  {graphData && (
+                    <span className={`badge ${isReviewComplete ? 'badge-success' : 'badge-info'}`} style={{ fontSize: '0.7rem' }}>
+                      {vsum.verified_count} Verified · {vsum.pending_count} Pending · {vsum.rejected_count} Rejected ({vsum.completion_pct}%)
+                    </span>
+                  )}
+                  {signoff?.reviewer_name && (
+                    <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>
+                      Signed: {signoff.reviewer_name} ({signoff.reviewer_designation})
+                    </span>
+                  )}
+                </div>
                 {graphData && (
-                  <span>
-                    <strong>Status:</strong> {vsum.verified_count} verified · {vsum.pending_count} pending · {vsum.rejected_count} rejected ({vsum.completion_pct}% reviewed).
-                    {signoff?.reviewer_name && (
-                      <>
-                        {' '}<strong>Signed off:</strong> {signoff.reviewer_name} ({signoff.reviewer_designation}) · {signoff.status}
-                      </>
-                    )}
-                  </span>
+                  <div style={{ height: 5, background: 'var(--border)', borderRadius: 4, overflow: 'hidden', maxWidth: 420, marginBottom: 5 }}>
+                    <div style={{ height: '100%', width: `${Math.min(100, vsum.completion_pct || 0)}%`, background: isReviewComplete ? '#16A34A' : '#2563EB', transition: 'width 0.2s ease' }} />
+                  </div>
                 )}
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                  Decision-support &amp; extraction intelligence platform. Final signalling approval remains with qualified engineering authorities; CAD colours represent drawing markup unless confirmed by legend/chart.
+                </div>
               </div>
               {selectedId && graphData && (
                 <button
                   type="button"
-                  className="btn btn-secondary btn-sm"
+                  className={`btn btn-sm ${isReviewComplete ? 'btn-secondary' : 'btn-primary'}`}
                   onClick={() => setShowVerifyPanel((p) => !p)}
                 >
-                  {showVerifyPanel ? 'Hide Verification Checklist' : 'Fulfill Verification Checklist'}
+                  {showVerifyPanel ? 'Hide Checklist' : 'Review & Sign Off'}
                 </button>
               )}
             </div>

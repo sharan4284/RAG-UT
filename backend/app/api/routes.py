@@ -65,6 +65,7 @@ from app.models.database_models import (
     ExcelAgentDevice,
     MicrosoftOAuthConnection,
     SyncDestinationStatus,
+    RailwayGraphArtifact,
 )
 from app.models.schemas import (
     DocumentUpload,
@@ -689,6 +690,12 @@ async def update_user_settings(
 
 @router.websocket("/ws/processing/{document_id}")
 async def websocket_processing_endpoint(websocket: WebSocket, document_id: int):
+    req_sid = (websocket.query_params.get("ws") or websocket.cookies.get("excelflow_session") or "").strip()[:64]
+    async with async_session_factory() as auth_db:
+        chk_doc = (await auth_db.execute(select(Document.session_id).where(Document.id == document_id))).scalar_one_or_none()
+        if chk_doc and req_sid and chk_doc != req_sid:
+            await websocket.close(code=4403, reason="Forbidden")
+            return
     await ws_manager.connect(websocket, document_id)
     try:
         async with async_session_factory() as session:
@@ -1161,6 +1168,53 @@ async def get_document_engineering_insights(
         raise HTTPException(status_code=500, detail=f"Failed to read engineering insights: {exc}")
 
 
+async def _save_railway_graph_artifact(db: AsyncSession, document_id: int, sid: str, graph: Dict[str, Any]) -> None:
+    """Writes graph JSON to disk cache and persists durably in PostgreSQL/SQLite."""
+    payload_str = json.dumps(graph, ensure_ascii=False)
+    try:
+        (settings.output_path / f"eng_graph_doc_{document_id}.json").write_text(payload_str, encoding="utf-8")
+    except Exception as exc:
+        logger.warning(f"Disk cache write note for railway graph doc #{document_id}: {exc}")
+    existing = (
+        await db.execute(select(RailwayGraphArtifact).where(RailwayGraphArtifact.document_id == document_id))
+    ).scalar_one_or_none()
+    if existing:
+        existing.session_id = sid
+        existing.graph_json = payload_str
+    else:
+        db.add(RailwayGraphArtifact(document_id=document_id, session_id=sid, graph_json=payload_str))
+
+
+async def _load_railway_graph_artifact(db: AsyncSession, document_id: int, sid: str) -> Optional[Dict[str, Any]]:
+    """Loads railway graph from disk cache or restores transparently from PostgreSQL/SQLite after restart."""
+    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
+    if graph_path.exists():
+        try:
+            return json.loads(graph_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    row = (
+        await db.execute(
+            select(RailwayGraphArtifact).where(
+                RailwayGraphArtifact.document_id == document_id,
+                RailwayGraphArtifact.session_id == sid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not row or not row.graph_json:
+        return None
+    try:
+        graph = json.loads(row.graph_json)
+        try:
+            settings.output_path.mkdir(parents=True, exist_ok=True)
+            graph_path.write_text(row.graph_json, encoding="utf-8")
+        except Exception:
+            pass
+        return graph
+    except Exception:
+        return None
+
+
 @router.get("/documents/{document_id}/railway-graph")
 async def get_document_railway_graph(
     document_id: int,
@@ -1173,12 +1227,11 @@ async def get_document_railway_graph(
     doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
-    if not graph_path.exists():
-        return {"available": False, "document_id": document_id, "graph": None}
     try:
         from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
-        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        graph = await _load_railway_graph_artifact(db, document_id, sid)
+        if graph is None:
+            return {"available": False, "document_id": document_id, "graph": None}
         graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
         graph["verification_summary"] = RailwaySignallingIntelligenceEngine.compute_verification_summary(graph)
         return {"available": True, "document_id": document_id, "graph": graph}
@@ -1199,8 +1252,8 @@ async def verify_railway_graph_item(
     doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
-    if not graph_path.exists():
+    graph = await _load_railway_graph_artifact(db, document_id, sid)
+    if graph is None:
         raise HTTPException(status_code=404, detail="Railway graph data not found for this document.")
 
     reviewer_name = str(payload.get("reviewer_name") or "").strip()
@@ -1210,7 +1263,6 @@ async def verify_railway_graph_item(
 
     from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
     try:
-        graph = json.loads(graph_path.read_text(encoding="utf-8"))
         graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
         updated = RailwaySignallingIntelligenceEngine.apply_item_verification(
             graph,
@@ -1221,7 +1273,7 @@ async def verify_railway_graph_item(
             reviewer_designation=reviewer_designation,
             note=str(payload.get("note") or "").strip(),
         )
-        graph_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        await _save_railway_graph_artifact(db, document_id, sid, updated)
         db.add(ProcessingLog(
             document_id=document_id,
             job_id=f"verify_{document_id}",
@@ -1250,8 +1302,8 @@ async def signoff_railway_graph(
     doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
-    if not graph_path.exists():
+    graph = await _load_railway_graph_artifact(db, document_id, sid)
+    if graph is None:
         raise HTTPException(status_code=404, detail="Railway graph data not found for this document.")
 
     reviewer_name = str(payload.get("reviewer_name") or "").strip()
@@ -1263,7 +1315,6 @@ async def signoff_railway_graph(
         raise HTTPException(status_code=400, detail="You must confirm that a qualified human engineer reviewed the extracted data.")
 
     from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
-    graph = json.loads(graph_path.read_text(encoding="utf-8"))
     graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
     updated = RailwaySignallingIntelligenceEngine.record_engineer_signoff(
         graph,
@@ -1272,7 +1323,7 @@ async def signoff_railway_graph(
         employee_id=str(payload.get("employee_id") or "").strip(),
         remarks=str(payload.get("remarks") or "").strip(),
     )
-    graph_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+    await _save_railway_graph_artifact(db, document_id, sid, updated)
     so = updated["engineer_signoff"]
     db.add(ProcessingLog(
         document_id=document_id,
@@ -1373,14 +1424,12 @@ async def compare_railway_drawings(
     if len(docs) < 2 and doc_id_a != doc_id_b:
         raise HTTPException(status_code=404, detail="One or both documents not found for this session.")
 
-    p_a = settings.output_path / f"eng_graph_doc_{doc_id_a}.json"
-    p_b = settings.output_path / f"eng_graph_doc_{doc_id_b}.json"
-    if not p_a.exists() or not p_b.exists():
+    graph_a = await _load_railway_graph_artifact(db, doc_id_a, sid)
+    graph_b = await _load_railway_graph_artifact(db, doc_id_b, sid)
+    if graph_a is None or graph_b is None:
         raise HTTPException(status_code=400, detail="Railway graph data not yet generated for one or both documents.")
 
     from app.services.railway_graph_builder import RailwayGraphBuilder
-    graph_a = json.loads(p_a.read_text(encoding="utf-8"))
-    graph_b = json.loads(p_b.read_text(encoding="utf-8"))
     return RailwayGraphBuilder.compare_graphs(graph_a, graph_b)
 
 
@@ -1406,11 +1455,10 @@ async def _load_session_railway_graphs(
 
     graphs: List[Dict[str, Any]] = []
     for d in docs:
-        gp = settings.output_path / f"eng_graph_doc_{d.id}.json"
-        if not gp.exists():
-            continue
         try:
-            g = json.loads(gp.read_text(encoding="utf-8"))
+            g = await _load_railway_graph_artifact(db, d.id, sid)
+            if g is None:
+                continue
             g.setdefault("document_id", d.id)
             g.setdefault("filename", d.filename)
             graphs.append(RailwaySignallingIntelligenceEngine._ensure_enriched_graph(g))

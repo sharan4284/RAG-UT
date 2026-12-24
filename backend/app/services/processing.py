@@ -620,6 +620,7 @@ class DocumentProcessor:
                     eng_payload,
                 )
                 try:
+                    from app.models.database_models import RailwayGraphArtifact
                     from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
                     enriched_graph = RailwaySignallingIntelligenceEngine.enrich_graph_with_intelligence(
                         railway_graph.model_dump(),
@@ -627,11 +628,25 @@ class DocumentProcessor:
                         inspector_payload=eng_payload,
                         classification=classification,
                     )
+                    graph_json_str = json.dumps(enriched_graph, ensure_ascii=False)
                     graph_json_path = self.settings.output_path / f"eng_graph_doc_{document_id}.json"
-                    graph_json_path.write_text(
-                        json.dumps(enriched_graph, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
+                    graph_json_path.write_text(graph_json_str, encoding="utf-8")
+                    # Persist durably in PostgreSQL/SQLite so graphs survive ephemeral /tmp restarts
+                    existing_art = (
+                        await db_session.execute(
+                            select(RailwayGraphArtifact).where(RailwayGraphArtifact.document_id == document_id)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_art:
+                        existing_art.session_id = sid_scope
+                        existing_art.graph_json = graph_json_str
+                    else:
+                        db_session.add(RailwayGraphArtifact(
+                            document_id=document_id,
+                            session_id=sid_scope,
+                            graph_json=graph_json_str,
+                        ))
+                    await db_session.commit()
                 except Exception as g_exc:
                     logger.warning(f"Failed saving railway graph JSON for doc {document_id}: {g_exc}")
                 await self._step(

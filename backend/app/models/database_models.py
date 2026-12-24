@@ -574,3 +574,19 @@ class SyncDestinationStatus(Base):
     updated_at: datetime.datetime = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class RailwayGraphArtifact(Base):
+    """Persistent PostgreSQL/SQLite storage for Railway Graph JSON, verification reviews, and sign-offs.
+    Survives ephemeral container restarts (/tmp wipes) on Render Free tier."""
+
+    __tablename__ = "railway_graph_artifacts"
+
+    document_id: int = Column(
+        Integer, ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    session_id: str = Column(String(64), nullable=False, default="default", index=True)
+    graph_json: str = Column(Text, nullable=False)
+    updated_at: datetime.datetime = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )

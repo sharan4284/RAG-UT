@@ -681,7 +681,11 @@ function deriveWsBase() {
   return `${protocol}//${loc.host}`;
 }
 
-export const getWebSocketProcessingUrl = (docId) => `${deriveWsBase()}/api/ws/processing/${docId}`;
+export const getWebSocketProcessingUrl = (docId) => {
+  const wsSid = getWorkspaceSessionHeader();
+  const base = `${deriveWsBase()}/api/ws/processing/${docId}`;
+  return wsSid ? `${base}?ws=${encodeURIComponent(wsSid)}` : base;
+};
 export const getWebSocketGlobalUrl = () => `${deriveWsBase()}/api/ws/events`;
 
 export function createReconnectingWebSocket(getUrl, handlers = {}) {
