@@ -236,12 +236,72 @@ async def test_stale_workbook_session_recovery():
     print("[PASS] Stale workbook-session-id 404 InvalidSession -> recreated session & recovered seamlessly")
 
 
+async def test_leading_apostrophe_readback_verification():
+    """Excel strips a leading apostrophe (text prefix escape) on read-back; verifier must match cleanly."""
+    import json as _json
+
+    def apostrophe_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/workbook/createSession" in url:
+            return httpx.Response(201, json={"id": "wb_ap_1"})
+        if "/workbook/closeSession" in url:
+            return httpx.Response(204)
+        if url.endswith("/workbook/worksheets"):
+            return httpx.Response(200, json={"value": [{"id": "1", "name": "Level Crossing Information", "position": 0}]})
+        if "/usedRange" in url:
+            return httpx.Response(200, json={"values": [], "rowIndex": 0, "rowCount": 0})
+        if "/tables" in url and request.method == "GET":
+            return httpx.Response(200, json={"value": []})
+        if "/tables/add" in url:
+            return httpx.Response(404)
+        if "/range(" in url and request.method == "PATCH":
+            return httpx.Response(200, json={"values": _json.loads(request.content).get("values", [])})
+        if "/range(" in url and request.method == "GET":
+            # Simulate Excel stripping leading single quote (') from "'B2' CLASS" and "' SATISH JYOTI ..."
+            return httpx.Response(200, json={"values": [["SK/247", "B2' CLASS", " SATISH JYOTI Digitally signed"]]})
+        return httpx.Response(200, json={})
+
+    svc = ExcelOnlineService(transport=httpx.MockTransport(apostrophe_handler))
+    async with async_session_factory() as db:
+        conn = MicrosoftOAuthConnection(
+            session_id="sess_apostrophe",
+            encrypted_access_token=encrypt_secret("live_acc"),
+            encrypted_refresh_token=encrypt_secret("live_rt"),
+            token_expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+            selected_drive_id="drv_ap",
+            selected_item_id="item_ap",
+            selected_workbook_name="Test.xlsx",
+            selected_worksheet_name="Level Crossing Information",
+            is_connected=True,
+        )
+        db.add(conn)
+        await db.commit()
+        await db.refresh(conn)
+        res = await svc.sync_records_to_online_workbook(
+            db=db,
+            conn=conn,
+            records_to_insert=[{
+                "structured_row": {
+                    "LC Number": "SK/247",
+                    "Classification": "'B2' CLASS",
+                    "Signatory": "' SATISH JYOTI  Digitally signed",
+                }
+            }],
+            worksheet_name="Level Crossing Information",
+            duplicate_handling="allow_all",
+        )
+        assert res["verified"] is True, res
+        assert res["status"] == "SYNCED", res
+    print("[PASS] Leading apostrophe read-back (e.g. \"'B2' CLASS\" -> \"B2' CLASS\") verified as SYNCED")
+
+
 async def run_all():
     await create_tables()
     await test_concurrent_rotating_refresh()
     await test_transient_refresh_failure_keeps_session()
     await test_aadsts700025_public_client_and_permanent_revocation()
     await test_stale_workbook_session_recovery()
+    await test_leading_apostrophe_readback_verification()
     print("ALL EXCEL ONLINE STABILITY TESTS PASSED!")
 
 

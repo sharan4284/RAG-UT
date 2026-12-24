@@ -1655,6 +1655,12 @@ class ExcelOnlineService:
                 ne_ws = " ".join(ne.split())
                 if na_ws == ne_ws:
                     return True
+                # Excel treats a leading apostrophe (') as a text-prefix escape character and strips it on read-back
+                # (e.g. "'B2' CLASS" -> "B2' CLASS", "' SATISH JYOTI ..." -> "SATISH JYOTI ...").
+                if ne_ws.startswith("'") and " ".join(ne_ws.lstrip("'").split()) == na_ws:
+                    return True
+                if na_ws.startswith("'") and " ".join(na_ws.lstrip("'").split()) == ne_ws:
+                    return True
                 if na_ws.lower() in ("true", "false") and na_ws.lower() == ne_ws.lower():
                     return True
                 # Currency / comma-formatted numbers (e.g. '$1,250.00' -> 1250) & float precision tolerance
