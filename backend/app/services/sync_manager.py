@@ -184,6 +184,24 @@ class UnifiedSyncManager:
                 user_cfg=cfg,
             )
 
+        # Keep Document.sync_status / sync_error consistent with the latest verified sync outcome
+        online_res = results.get("online")
+        desktop_res = results.get("desktop")
+        if online_res and online_res.get("status") == "SYNCED" and online_res.get("verified"):
+            doc.sync_status = "synchronized"
+            doc.sync_error = None
+            doc.last_synced_at = datetime.now(timezone.utc)
+            await db.commit()
+        elif online_res and online_res.get("status") == "FAILED":
+            doc.sync_status = "failed"
+            doc.sync_error = online_res.get("error") or "Microsoft Excel Online synchronization failed."
+            await db.commit()
+        elif desktop_res and desktop_res.get("status") == "SYNCED" and desktop_res.get("verified") and not online_res:
+            doc.sync_status = "synchronized"
+            doc.sync_error = None
+            doc.last_synced_at = datetime.now(timezone.utc)
+            await db.commit()
+
         return {
             "document_id": document_id,
             "payload_hash": payload_hash,
