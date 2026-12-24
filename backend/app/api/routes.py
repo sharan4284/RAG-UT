@@ -1636,6 +1636,138 @@ async def sync_consolidated_railway_to_excel_online(
     }
 
 
+@router.post("/railway-intelligence/channel-boq-preview")
+async def preview_railway_channel_boq(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns station-wise Voltage/Current Channel BOQ counts & totals derived strictly from extracted drawings."""
+    from app.services.railway_channel_boq import group_graphs_by_station
+
+    sid = get_session_id(request, response)
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    if not graphs:
+        raise HTTPException(status_code=400, detail="No processed railway signalling documents found for Channel BOQ.")
+
+    stations = group_graphs_by_station(graphs)
+    return {
+        "station_count": len(stations),
+        "summary_sheet": f"total {len(stations)} stn",
+        "stations": stations,
+    }
+
+
+@router.post("/railway-intelligence/export-channel-boq")
+async def export_railway_channel_boq(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Downloads the formatted station-wise Channel Estimation BOQ (.xlsx) with live Excel formulas & merges."""
+    from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
+
+    sid = get_session_id(request, response)
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    if not graphs:
+        raise HTTPException(status_code=400, detail="No processed railway signalling documents found for Channel BOQ export.")
+
+    dl_name, xlsx_bytes, _meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, graphs)
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+    )
+
+
+@router.post("/railway-intelligence/sync-channel-boq-online")
+async def sync_railway_channel_boq_online(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Synchronizes station-wise Channel BOQ tabs + 'total N stn' rollup directly to Microsoft Excel Online."""
+    from app.models.database_models import MicrosoftOAuthConnection
+    from app.services.railway_channel_boq import (
+        build_channel_boq_online_records,
+        group_graphs_by_station,
+    )
+
+    sid = get_session_id(request, response)
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    if not graphs:
+        raise HTTPException(status_code=400, detail="No processed railway signalling documents found to sync BOQ.")
+
+    conn = (
+        await db.execute(
+            select(MicrosoftOAuthConnection)
+            .where(MicrosoftOAuthConnection.session_id == sid, MicrosoftOAuthConnection.is_connected.is_(True))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not conn or not conn.selected_item_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Microsoft Excel Online is not connected or no workbook is selected. Connect Microsoft 365 first.",
+        )
+
+    stations = group_graphs_by_station(graphs)
+    recs = build_channel_boq_online_records(stations)
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for r in recs:
+        sr = r.get("structured_row") if isinstance(r.get("structured_row"), dict) else {}
+        ws_name = ExcelAutomationEngine.sanitize_sheet_name(str(sr.get("_worksheet") or "BOQ"))
+        buckets.setdefault(ws_name, []).append(r)
+
+    online_svc = ExcelOnlineService()
+    synced_sheets: List[str] = []
+    total_added = 0
+    total_updated = 0
+    total_skipped = 0
+    all_verified = True
+    errors: List[str] = []
+    for tab_name, tab_recs in buckets.items():
+        try:
+            res = await online_svc.sync_records_to_online_workbook(
+                db=db,
+                conn=conn,
+                records_to_insert=tab_recs,
+                worksheet_name=tab_name,
+                duplicate_handling="update_existing",
+            )
+            synced_sheets.append(tab_name)
+            total_added += int(res.get("rows_added", 0))
+            total_updated += int(res.get("rows_updated", 0))
+            total_skipped += int(res.get("duplicates_skipped", 0))
+            if not res.get("verified"):
+                all_verified = False
+                errors.append(f"{tab_name}: {res.get('verification_details') or 'read-back verification did not pass'}")
+        except Exception as exc:
+            all_verified = False
+            errors.append(f"{tab_name}: {exc}")
+
+    return {
+        "status": "SYNCED" if (synced_sheets and not errors) else ("PARTIAL" if synced_sheets else "FAILED"),
+        "workbook_name": conn.selected_workbook_name,
+        "synced_sheets": synced_sheets,
+        "sheet_count": len(synced_sheets),
+        "rows_added": total_added,
+        "rows_updated": total_updated,
+        "duplicates_skipped": total_skipped,
+        "verified": all_verified and not errors,
+        "errors": errors,
+    }
+
+
 @router.delete("/documents/{document_id}", response_model=MessageResponse)
 async def delete_document(document_id: int, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     sid = get_session_id(request, response)

@@ -339,6 +339,33 @@ export const syncConsolidatedRailwayOnline = async (docIds = []) =>
   (await api.post('/railway-intelligence/sync-consolidated-online', {
     doc_ids: docIds.map(Number).filter(Boolean),
   })).data;
+export const previewRailwayChannelBoq = async (docIds = []) =>
+  (await api.post('/railway-intelligence/channel-boq-preview', {
+    doc_ids: docIds.map(Number).filter(Boolean),
+  })).data;
+export const downloadRailwayChannelBoq = async (docIds = []) => {
+  const resp = await api.post(
+    '/railway-intelligence/export-channel-boq',
+    { doc_ids: docIds.map(Number).filter(Boolean) },
+    { responseType: 'blob' }
+  );
+  const cd = resp.headers?.['content-disposition'] || '';
+  const match = cd.match(/filename="?([^"]+)"?/i);
+  const filename = match ? match[1] : 'Railway_Channel_BOQ.xlsx';
+  const url = window.URL.createObjectURL(new Blob([resp.data]));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+  return { filename };
+};
+export const syncRailwayChannelBoqOnline = async (docIds = []) =>
+  (await api.post('/railway-intelligence/sync-channel-boq-online', {
+    doc_ids: docIds.map(Number).filter(Boolean),
+  })).data;
 export const verifyRailwayGraphItem = async (docId, payload) =>
   (await api.post(`/documents/${docId}/railway-graph/verify-item`, payload)).data;
 export const signoffRailwayGraph = async (docId, payload) =>

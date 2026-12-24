@@ -10,6 +10,7 @@ import {
   getDocumentDetails, getDocumentRailwayGraph, getOriginalDrawingImageUrl,
   compareRailwayGraphs, getRailwayProjectSummary, askRailwayAssistant,
   downloadConsolidatedRailwayExcel, syncConsolidatedRailwayOnline,
+  previewRailwayChannelBoq, downloadRailwayChannelBoq, syncRailwayChannelBoqOnline,
   verifyRailwayGraphItem, signoffRailwayGraph,
   queryDocumentRag, downloadDocumentExcel,
   triggerUnifiedSync, getDashboardSummary, getWebSocketProcessingUrl,
@@ -102,6 +103,9 @@ export default function RailwayGraphWorkspacePage() {
   const [projectSummary, setProjectSummary] = useState(null);
   const [projectLoading, setProjectLoading] = useState(false);
   const [syncing9Sheet, setSyncing9Sheet] = useState(false);
+  const [boqData, setBoqData] = useState(null);
+  const [boqLoading, setBoqLoading] = useState(false);
+  const [syncingBoq, setSyncingBoq] = useState(false);
 
   // Interactive Engineering Verification & Human Sign-Off Workflow
   const [showVerifyPanel, setShowVerifyPanel] = useState(false);
@@ -353,6 +357,52 @@ export default function RailwayGraphWorkspacePage() {
       setBanner({ type: 'danger', text: formatApiError(err) });
     } finally {
       setSyncing9Sheet(false);
+    }
+  };
+
+  const handleLoadChannelBoq = async () => {
+    try {
+      setBoqLoading(true);
+      setBanner(null);
+      const data = await previewRailwayChannelBoq(projectDocIds);
+      setBoqData(data);
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setBoqLoading(false);
+    }
+  };
+
+  const handleDownloadChannelBoq = async () => {
+    try {
+      setBanner(null);
+      const res = await downloadRailwayChannelBoq(projectDocIds);
+      setBanner({ type: 'success', text: `Downloaded Channel Estimation BOQ workbook: ${res.filename}` });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const handleSyncChannelBoqOnline = async () => {
+    try {
+      setSyncingBoq(true);
+      setBanner(null);
+      const res = await syncRailwayChannelBoqOnline(projectDocIds);
+      if (res?.verified) {
+        setBanner({
+          type: 'success',
+          text: `Synced Channel BOQ (${res.sheet_count} tab(s): ${(res.synced_sheets || []).join(', ')}) to '${res.workbook_name}' — read-back verified.`,
+        });
+      } else {
+        setBanner({
+          type: 'warning',
+          text: `Channel BOQ sync (${res?.status}): ${(res?.errors || []).join('; ') || 'Check Excel Online connection.'}`,
+        });
+      }
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setSyncingBoq(false);
     }
   };
 
@@ -726,6 +776,15 @@ export default function RailwayGraphWorkspacePage() {
             <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload9Sheet}>
               <Download size={13} /> Export 9-Sheet Workbook (.xlsx)
             </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={handleLoadChannelBoq} disabled={boqLoading}>
+              {boqLoading ? 'Computing BOQ...' : 'Preview Channel BOQ'}
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownloadChannelBoq}>
+              <Download size={13} /> Channel BOQ (.xlsx)
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={syncingBoq} onClick={handleSyncChannelBoqOnline}>
+              <RefreshCw size={13} /> {syncingBoq ? 'Syncing BOQ...' : 'Sync BOQ Online'}
+            </button>
             <button type="button" className="btn btn-primary btn-sm" disabled={syncing9Sheet} onClick={handleSync9SheetOnline}>
               <RefreshCw size={13} /> {syncing9Sheet ? 'Syncing Online...' : 'Sync 9-Sheet to Excel Online'}
             </button>
@@ -842,6 +901,76 @@ export default function RailwayGraphWorkspacePage() {
               </div>
             ))}
           </div>
+
+          {/* Station-wise Voltage / Current Channel BOQ Preview */}
+          {boqData?.stations?.length > 0 && (
+            <div className="card" style={{ marginBottom: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <h3 style={{ fontSize: '0.95rem', fontWeight: 700, margin: 0 }}>
+                    Station-Wise Voltage &amp; Current Channel BOQ ({boqData.station_count} Station{boqData.station_count === 1 ? '' : 's'} + {boqData.summary_sheet})
+                  </h3>
+                  <p style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', margin: '2px 0 0' }}>
+                    Matches standard Indian Railways data-logger channel sizing format with live Excel formulas &amp; fixed PFC calculations. Amber rows need engineer verification.
+                  </p>
+                </div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBoqData(null)}>Close Preview</button>
+              </div>
+              {boqData.stations.map((stn) => (
+                <div key={stn.station_code} style={{ marginBottom: 14 }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.84rem', marginBottom: 6, color: 'var(--text-primary)' }}>
+                    <span style={{ background: '#92D050', color: '#111827', padding: '2px 8px', borderRadius: 4, marginRight: 8 }}>{stn.station_code}</span>
+                    {stn.station_name} — {stn.totals.voltage_channels} V-Ch · {stn.totals.current_channels} I-Ch · {stn.totals.total_channels} Total Channels · {stn.totals.pfc} PFC
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table" style={{ fontSize: '0.76rem' }}>
+                      <thead>
+                        <tr>
+                          <th>Sl.</th>
+                          <th>Category</th>
+                          <th>Sub-Item</th>
+                          <th style={{ textAlign: 'right' }}>{stn.station_code}</th>
+                          <th style={{ textAlign: 'right' }}>V-Mult</th>
+                          <th style={{ textAlign: 'right' }}>V-Ch</th>
+                          <th style={{ textAlign: 'right' }}>I-Mult</th>
+                          <th style={{ textAlign: 'right' }}>I-Ch</th>
+                          <th style={{ textAlign: 'right' }}>Total Ch</th>
+                          <th style={{ textAlign: 'right' }}>PFC</th>
+                          <th>Remark / Evidence</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {stn.rows.map((r) => (
+                          <tr key={r.key} style={r.needs_review ? { background: 'rgba(255, 242, 204, 0.55)' } : undefined}>
+                            <td>{r.sl_no}</td>
+                            <td style={{ fontWeight: 600 }}>{r.category}</td>
+                            <td>{r.sub_item || '—'}</td>
+                            <td style={{ textAlign: 'right', fontWeight: 700 }}>{r.qty}</td>
+                            <td style={{ textAlign: 'right' }}>{r.voltage_mult ?? '—'}</td>
+                            <td style={{ textAlign: 'right' }}>{r.voltage_channels}</td>
+                            <td style={{ textAlign: 'right' }}>{r.current_mult ?? '—'}</td>
+                            <td style={{ textAlign: 'right' }}>{r.current_channels ?? '—'}</td>
+                            <td style={{ textAlign: 'right', fontWeight: 700 }}>{r.total_channels}</td>
+                            <td style={{ textAlign: 'right' }}>{r.pfc ?? '—'}</td>
+                            <td style={{ fontSize: '0.72rem' }}>{r.remark}</td>
+                          </tr>
+                        ))}
+                        <tr style={{ fontWeight: 700, background: 'rgba(217, 225, 242, 0.6)' }}>
+                          <td colSpan={5}>Total</td>
+                          <td style={{ textAlign: 'right' }}>{stn.totals.voltage_channels}</td>
+                          <td />
+                          <td style={{ textAlign: 'right' }}>{stn.totals.current_channels}</td>
+                          <td style={{ textAlign: 'right' }}>{stn.totals.total_channels}</td>
+                          <td style={{ textAlign: 'right' }}>{stn.totals.pfc}</td>
+                          <td />
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Dual-Mode Interactive Railway Graph + Original Drawing Viewer */}
           <div className="card" style={{ marginBottom: 16 }}>
