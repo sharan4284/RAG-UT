@@ -303,17 +303,31 @@ class DocumentClassifier:
         if is_excel_file and domain == "spreadsheet_tabular":
             category_label = "Excel Workbook"
 
+        railway_doc_subtype: Optional[str] = None
+        if domain in ("railway_signalling", "engineering_drawing"):
+            railway_doc_subtype = self._detect_railway_subtype(combined, fn_lower, top_text, domain)
+            if domain == "railway_signalling" and railway_doc_subtype:
+                category_label = railway_doc_subtype
+
         return {
             "domain": domain,
             "confidence": confidence,
             "domain_label": category_label,
             "category_label": category_label,
+            "railway_doc_subtype": railway_doc_subtype,
             "needs_manual_review": needs_manual_review,
             "uncertainty_reason": uncertainty_reason,
             "classification_signals": classification_signals,
             "target_columns": self._get_target_columns(domain),
             "scores": {k: round(v, 2) for k, v in scores.items()},
         }
+
+    @staticmethod
+    def _detect_railway_subtype(combined: str, fn_lower: str, top_text: str, domain: str) -> str:
+        from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+        if domain == "engineering_drawing" and "railway" not in combined and "sip" not in combined and "signal" not in combined:
+            return "Engineering Drawing"
+        return RailwaySignallingIntelligenceEngine.classify_railway_subtype(f"{top_text} {combined[:3500]}", fn_lower)
 
     @staticmethod
     def _get_target_columns(domain: str) -> List[str]:

@@ -8,7 +8,9 @@ import {
 import {
   listDocuments, uploadFiles, processDocument, getProcessingStatus,
   getDocumentDetails, getDocumentRailwayGraph, getOriginalDrawingImageUrl,
-  compareRailwayGraphs, queryDocumentRag, downloadDocumentExcel,
+  compareRailwayGraphs, getRailwayProjectSummary, askRailwayAssistant,
+  downloadConsolidatedRailwayExcel, syncConsolidatedRailwayOnline,
+  queryDocumentRag, downloadDocumentExcel,
   triggerUnifiedSync, getDashboardSummary, getWebSocketProcessingUrl,
   createReconnectingWebSocket, formatApiError
 } from '../services/api';
@@ -41,14 +43,14 @@ const NODE_COLORS = {
 };
 
 const QUICK_RAG_QUESTIONS = [
+  'How many signals were identified?',
   'Show all UP signals.',
   'Show all DOWN signals.',
-  'Identify the available railway lines.',
-  'Show the extracted station layout.',
-  'Show all identified curves.',
-  'Find all extracted point references.',
-  'Show the signal aspect control chart.',
+  'Find all level crossings in the document.',
+  'Identify missing signal information.',
+  'Find conflicting engineering references.',
   'Compare the station remodeling plan with the EI SIP plan.',
+  'Explain this railway drawing using its source information.',
 ];
 
 export default function RailwayGraphWorkspacePage() {
@@ -94,6 +96,12 @@ export default function RailwayGraphWorkspacePage() {
   const [ragHistory, setRagHistory] = useState([]);
   const [banner, setBanner] = useState(null);
 
+  // Multi-PDF Signalling Intelligence Project Consolidation
+  const [projectDocIds, setProjectDocIds] = useState([]);
+  const [projectSummary, setProjectSummary] = useState(null);
+  const [projectLoading, setProjectLoading] = useState(false);
+  const [syncing9Sheet, setSyncing9Sheet] = useState(false);
+
   const loadWorkspace = async (preferDocId = null) => {
     try {
       const [docs, dSum] = await Promise.all([listDocuments(), getDashboardSummary().catch(() => null)]);
@@ -135,8 +143,23 @@ export default function RailwayGraphWorkspacePage() {
     }
   };
 
+  const loadProjectIntelligence = async (idsOverride = null) => {
+    try {
+      setProjectLoading(true);
+      const ids = idsOverride ?? projectDocIds;
+      const sum = await getRailwayProjectSummary(ids);
+      setProjectSummary(sum);
+    } catch (err) {
+      // Non-fatal if session has no processed railway graphs yet
+      setProjectSummary(null);
+    } finally {
+      setProjectLoading(false);
+    }
+  };
+
   useEffect(() => {
     loadWorkspace();
+    loadProjectIntelligence([]);
   }, []);
 
   useEffect(() => {
@@ -184,13 +207,13 @@ export default function RailwayGraphWorkspacePage() {
     try {
       setUploading(true);
       setBanner(null);
-      const uploaded = await uploadFiles(files, { autoProcess: true });
+      const uploaded = await uploadFiles(files, null, { autoProcess: true });
       if (uploaded?.length > 0) {
         const newId = String(uploaded[0].id);
         setSelectedId(newId);
         setSearchParams({ id: newId });
         await loadWorkspace(newId);
-        setBanner({ type: 'success', text: `Uploaded ${uploaded[0].filename} — real-time extraction & graph build started.` });
+        setBanner({ type: 'success', text: `Uploaded ${uploaded.length} file(s) — real-time extraction & graph build started.` });
       }
     } catch (err) {
       setBanner({ type: 'danger', text: formatApiError(err) });
@@ -264,14 +287,13 @@ export default function RailwayGraphWorkspacePage() {
 
   const handleAskRag = async (qOverride = null) => {
     const q = (qOverride ?? ragInput).trim();
-    if (!selectedId || !q) return;
+    if (!q) return;
     try {
       setRagLoading(true);
-      const res = await queryDocumentRag(selectedId, {
-        query: q,
-        top_k: 6,
-        cross_document: ragCrossDoc,
-      });
+      const scopeIds = ragCrossDoc
+        ? (projectDocIds.length ? projectDocIds : [])
+        : (selectedId ? [Number(selectedId)] : []);
+      const res = await askRailwayAssistant(q, scopeIds, 6);
       setRagHistory((prev) => [{ query: q, result: res, at: new Date().toLocaleTimeString() }, ...prev]);
       if (!qOverride) setRagInput('');
     } catch (err) {
@@ -281,11 +303,57 @@ export default function RailwayGraphWorkspacePage() {
     }
   };
 
+  const handleToggleProjectDoc = (docId) => {
+    const idNum = Number(docId);
+    const next = projectDocIds.includes(idNum)
+      ? projectDocIds.filter((x) => x !== idNum)
+      : [...projectDocIds, idNum];
+    setProjectDocIds(next);
+    loadProjectIntelligence(next);
+  };
+
+  const handleDownload9Sheet = async () => {
+    try {
+      setBanner(null);
+      const res = await downloadConsolidatedRailwayExcel(projectDocIds);
+      setBanner({ type: 'success', text: `Downloaded 9-sheet consolidated workbook: ${res.filename}` });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    }
+  };
+
+  const handleSync9SheetOnline = async () => {
+    try {
+      setSyncing9Sheet(true);
+      setBanner(null);
+      const res = await syncConsolidatedRailwayOnline(projectDocIds);
+      if (res?.verified) {
+        setBanner({
+          type: 'success',
+          text: `Synced ${res.sheet_count} sheets to Microsoft Excel Online '${res.workbook_name}' (${res.rows_added} added, ${res.rows_updated} updated — read-back verified).`,
+        });
+      } else {
+        setBanner({
+          type: 'warning',
+          text: `Partial/Failed online sync (${res?.status}): ${(res?.errors || []).join('; ') || 'Check Excel Online connection.'}`,
+        });
+      }
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setSyncing9Sheet(false);
+    }
+  };
+
   const handleOnlineSync = async () => {
     if (!selectedId) return;
     try {
       setBanner(null);
-      const res = await triggerUnifiedSync(selectedId, ['online'], true);
+      const res = await triggerUnifiedSync({
+        document_id: Number(selectedId),
+        destinations: ['online'],
+        force: true,
+      });
       const ol = res?.destinations?.online;
       if (ol?.verified) {
         setBanner({ type: 'success', text: `Excel Online synced (${ol.rows_synced} rows verified across sheets).` });
@@ -322,6 +390,7 @@ export default function RailwayGraphWorkspacePage() {
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".pdf,.png,.jpg,.jpeg"
             style={{ display: 'none' }}
             onChange={handleUploadDrawing}
@@ -370,7 +439,79 @@ export default function RailwayGraphWorkspacePage() {
 
       <div className="alerts alert-warning" style={{ marginBottom: 12, fontSize: '0.8rem' }}>
         <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-        <strong>Engineering Verification Notice:</strong> Analysis &amp; visualization tool only — does not determine train movements, authorize routes, or replace approved railway engineering verification. Uncertain connections are flagged <code>NEEDS VERIFICATION</code>.
+        <strong>Engineering Verification Notice:</strong> Analysis &amp; decision-support only — does not determine train movements, authorize routes, or replace approved railway engineering verification. Red/green drawing lines are treated as CAD markup (not operational signal aspects) unless verified by chart/legend. Uncertain connections are flagged <code>NEEDS VERIFICATION</code>.
+      </div>
+
+      {/* Multi-PDF Railway Signalling Intelligence & Consolidated 9-Sheet Workbook */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
+          <div>
+            <h3 style={{ fontSize: '0.95rem', fontWeight: 700, margin: 0 }}>
+              Multi-PDF Signalling Intelligence &amp; 9-Sheet Consolidated Workbook
+            </h3>
+            <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '2px 0 0' }}>
+              Select one or more railway PDFs to consolidate signals, tracks, points, axle counters, conflicts, revision diffs, and validation flags.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => loadProjectIntelligence(projectDocIds)}>
+              <RefreshCw size={13} /> {projectLoading ? 'Refreshing...' : 'Refresh Project Audit'}
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload9Sheet}>
+              <Download size={13} /> Export 9-Sheet Workbook (.xlsx)
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={syncing9Sheet} onClick={handleSync9SheetOnline}>
+              <RefreshCw size={13} /> {syncing9Sheet ? 'Syncing Online...' : 'Sync 9-Sheet to Excel Online'}
+            </button>
+          </div>
+        </div>
+
+        {(documents || []).length > 0 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            {(documents || []).map((d) => {
+              const checked = projectDocIds.includes(Number(d.id));
+              return (
+                <label key={d.id} style={{ fontSize: '0.75rem', padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)', background: checked ? 'var(--bg-hover)' : 'var(--bg-canvas)', display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={checked} onChange={() => handleToggleProjectDoc(d.id)} />
+                  <span>#{d.id} {d.filename}</span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+
+        {projectSummary && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8, fontSize: '0.78rem' }}>
+            <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ color: 'var(--text-secondary)' }}>Documents</div>
+              <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{projectSummary.document_count || 0}</div>
+            </div>
+            <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ color: 'var(--text-secondary)' }}>Shared Links</div>
+              <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{projectSummary.total_shared_count || 0}</div>
+            </div>
+            <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ color: 'var(--text-secondary)' }}>Conflicts</div>
+              <div style={{ fontWeight: 700, fontSize: '1.05rem', color: (projectSummary.conflicts || []).length ? '#B45309' : undefined }}>
+                {(projectSummary.conflicts || []).length}
+              </div>
+            </div>
+            <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ color: 'var(--text-secondary)' }}>Revision Diffs</div>
+              <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{(projectSummary.revision_differences || []).length}</div>
+            </div>
+            <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ color: 'var(--text-secondary)' }}>Missing Fields</div>
+              <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{projectSummary.total_missing_count || 0}</div>
+            </div>
+            {graphData?.railway_doc_subtype && (
+              <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+                <div style={{ color: 'var(--text-secondary)' }}>Active Sub-Type</div>
+                <div style={{ fontWeight: 700, fontSize: '0.8rem' }}>{graphData.railway_doc_subtype}</div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Live WebSocket Pipeline Progress Bar */}
@@ -843,23 +984,28 @@ export default function RailwayGraphWorkspacePage() {
                   <Send size={13} /> Ask
                 </button>
               </div>
-              <div style={{ maxHeight: 230, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {ragHistory.map((item, idx) => {
                   const res = item.result || {};
+                  const srcs = res.sources || [];
                   const hits = res.results || [];
                   return (
                     <div key={idx} style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-canvas)', fontSize: '0.78rem' }}>
                       <div style={{ fontWeight: 700, marginBottom: 3 }}>Q: {item.query}</div>
-                      {hits.length === 0 ? (
-                        <div style={{ color: 'var(--text-muted)' }}>Information not found in uploaded documents.</div>
-                      ) : (
-                        <>
-                          <div style={{ marginBottom: 4 }}>{res.answer || hits[0].content?.slice(0, 260)}</div>
-                          <div style={{ color: 'var(--text-secondary)', fontSize: '0.73rem' }}>
-                            Source: <strong>{hits[0].filename}</strong> · Page {hits[0].page_number} · {hits[0].section_heading} (cos={hits[0].cosine_score})
-                          </div>
-                        </>
-                      )}
+                      <div style={{ whiteSpace: 'pre-wrap', marginBottom: 4 }}>{res.answer || (hits[0]?.content?.slice(0, 260)) || 'NOT FOUND in uploaded railway documents.'}</div>
+                      {srcs.length > 0 ? (
+                        <div style={{ color: 'var(--text-secondary)', fontSize: '0.72rem' }}>
+                          Sources: {srcs.slice(0, 4).map((s, si) => (
+                            <span key={si} style={{ marginRight: 8 }}>
+                              <strong>{s.document_name}</strong> P{s.page} · {s.component_id} ({Math.round((s.confidence || 0) * 100)}% · {s.verification_status})
+                            </span>
+                          ))}
+                        </div>
+                      ) : hits.length > 0 ? (
+                        <div style={{ color: 'var(--text-secondary)', fontSize: '0.72rem' }}>
+                          Source: <strong>{hits[0].filename}</strong> · Page {hits[0].page_number}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}

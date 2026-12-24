@@ -306,6 +306,39 @@ export const getOriginalDrawingImageUrl = (docId, page = 1) =>
   appendPreviewToken(`${getApiBase()}/documents/${docId}/original-page-image?page=${page}`);
 export const compareRailwayGraphs = async (docIdA, docIdB) =>
   (await api.post('/railway-graph/compare', { doc_id_a: Number(docIdA), doc_id_b: Number(docIdB) })).data;
+export const getRailwayProjectSummary = async (docIds = []) =>
+  (await api.get('/railway-intelligence/project-summary', {
+    params: docIds.length ? { doc_ids: docIds.join(',') } : {},
+  })).data;
+export const askRailwayAssistant = async (question, docIds = [], topK = 6) =>
+  (await api.post('/railway-intelligence/assistant', {
+    question,
+    doc_ids: docIds.map(Number).filter(Boolean),
+    top_k: topK,
+  })).data;
+export const downloadConsolidatedRailwayExcel = async (docIds = []) => {
+  const resp = await api.post(
+    '/railway-intelligence/export-consolidated-excel',
+    { doc_ids: docIds.map(Number).filter(Boolean) },
+    { responseType: 'blob' }
+  );
+  const cd = resp.headers['content-disposition'] || '';
+  const match = cd.match(/filename="([^"]+)"/i);
+  const fname = match ? match[1] : 'Railway_Signalling_Intelligence_9Sheet.xlsx';
+  const url = window.URL.createObjectURL(new Blob([resp.data]));
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', fname);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
+  return { filename: fname };
+};
+export const syncConsolidatedRailwayOnline = async (docIds = []) =>
+  (await api.post('/railway-intelligence/sync-consolidated-online', {
+    doc_ids: docIds.map(Number).filter(Boolean),
+  })).data;
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;

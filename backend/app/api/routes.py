@@ -1177,7 +1177,9 @@ async def get_document_railway_graph(
     if not graph_path.exists():
         return {"available": False, "document_id": document_id, "graph": None}
     try:
+        from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
         graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
         return {"available": True, "document_id": document_id, "graph": graph}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read railway graph: {exc}")
@@ -1280,6 +1282,209 @@ async def compare_railway_drawings(
     graph_a = json.loads(p_a.read_text(encoding="utf-8"))
     graph_b = json.loads(p_b.read_text(encoding="utf-8"))
     return RailwayGraphBuilder.compare_graphs(graph_a, graph_b)
+
+
+async def _load_session_railway_graphs(
+    db: AsyncSession,
+    sid: str,
+    doc_ids: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Loads session-isolated railway graph JSON payloads (optionally filtered by doc_ids)."""
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+
+    stmt = select(Document).where(Document.session_id == sid)
+    if doc_ids:
+        clean_ids = [int(x) for x in doc_ids if int(x) > 0]
+        if not clean_ids:
+            return []
+        stmt = stmt.where(Document.id.in_(clean_ids))
+    else:
+        stmt = stmt.where(Document.domain.in_(("railway_signalling", "engineering_drawing")))
+    docs = (await db.execute(stmt.order_by(Document.id.asc()))).scalars().all()
+    if doc_ids and len(docs) < len(set(int(x) for x in doc_ids if int(x) > 0)):
+        raise HTTPException(status_code=404, detail="One or more requested documents were not found for this session.")
+
+    graphs: List[Dict[str, Any]] = []
+    for d in docs:
+        gp = settings.output_path / f"eng_graph_doc_{d.id}.json"
+        if not gp.exists():
+            continue
+        try:
+            g = json.loads(gp.read_text(encoding="utf-8"))
+            g.setdefault("document_id", d.id)
+            g.setdefault("filename", d.filename)
+            graphs.append(RailwaySignallingIntelligenceEngine._ensure_enriched_graph(g))
+        except Exception as exc:
+            logger.warning(f"Skipping unreadable railway graph for doc #{d.id}: {exc}")
+    return graphs
+
+
+@router.get("/railway-intelligence/project-summary")
+async def get_railway_project_summary(
+    request: Request,
+    response: Response,
+    doc_ids: Optional[str] = Query(None, description="Comma-separated document IDs"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Multi-PDF railway project summary: shared components, revision diffs, conflicts, and gaps."""
+    sid = get_session_id(request, response)
+    parsed_ids: Optional[List[int]] = None
+    if doc_ids:
+        try:
+            parsed_ids = [int(x.strip()) for x in doc_ids.split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(status_code=400, detail="doc_ids must be comma-separated integers.")
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+    return RailwaySignallingIntelligenceEngine.build_multi_pdf_project_summary(graphs)
+
+
+@router.post("/railway-intelligence/assistant")
+async def railway_engineering_assistant(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Source-grounded Railway Signalling Engineering Assistant across one or multiple PDFs."""
+    sid = get_session_id(request, response)
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="A non-empty engineering question is required.")
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    top_k = max(1, min(int(payload.get("top_k") or 6), 12))
+
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    rag_hits: List[Dict[str, Any]] = []
+    if graphs:
+        try:
+            target_doc_id = graphs[0]["document_id"] if len(graphs) == 1 else None
+            rag_hits = await asyncio.to_thread(
+                RagDocumentEngine.hybrid_retrieve,
+                query=question,
+                session_id=sid,
+                document_id=target_doc_id,
+                top_k=top_k,
+            )
+        except Exception as exc:
+            logger.debug(f"Railway assistant RAG retrieval note: {exc}")
+
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+    summary = RailwaySignallingIntelligenceEngine.build_multi_pdf_project_summary(graphs)
+    return RailwaySignallingIntelligenceEngine.answer_railway_question(question, graphs, rag_hits=rag_hits, project_summary=summary)
+
+
+@router.post("/railway-intelligence/export-consolidated-excel")
+async def export_consolidated_railway_workbook(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Generates & downloads the canonical 9-sheet consolidated Railway Signalling Excel workbook."""
+    sid = get_session_id(request, response)
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    if not graphs:
+        raise HTTPException(status_code=400, detail="No processed railway signalling documents found for export.")
+
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+    summary = RailwaySignallingIntelligenceEngine.build_multi_pdf_project_summary(graphs)
+    recs = RailwaySignallingIntelligenceEngine.build_consolidated_9_sheet_records(graphs, summary)
+    st_label = re.sub(r"[^A-Za-z0-9_-]+", "_", str(graphs[0].get("station_name") or "Railway")).strip("_") or "Railway"
+    dl_name = f"{st_label}_Signalling_Intelligence_9Sheet.xlsx"
+
+    xlsx_bytes = await asyncio.to_thread(
+        ExcelAutomationEngine.export_records_to_xlsx_bytes,
+        dl_name,
+        [],
+        recs,
+    )
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+    )
+
+
+@router.post("/railway-intelligence/sync-consolidated-online")
+async def sync_consolidated_railway_to_excel_online(
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Synchronizes the 9-sheet consolidated Railway Signalling workbook to Microsoft Excel Online."""
+    from app.models.database_models import MicrosoftOAuthConnection
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+
+    sid = get_session_id(request, response)
+    raw_ids = payload.get("doc_ids")
+    parsed_ids = [int(x) for x in raw_ids if str(x).isdigit()] if isinstance(raw_ids, list) and raw_ids else None
+    graphs = await _load_session_railway_graphs(db, sid, parsed_ids)
+    if not graphs:
+        raise HTTPException(status_code=400, detail="No processed railway signalling documents found to sync.")
+
+    conn = (
+        await db.execute(
+            select(MicrosoftOAuthConnection)
+            .where(MicrosoftOAuthConnection.session_id == sid, MicrosoftOAuthConnection.is_connected.is_(True))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not conn or not conn.selected_item_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Microsoft Excel Online is not connected or no workbook is selected. Connect Microsoft 365 first.",
+        )
+
+    summary = RailwaySignallingIntelligenceEngine.build_multi_pdf_project_summary(graphs)
+    recs = RailwaySignallingIntelligenceEngine.build_consolidated_9_sheet_records(graphs, summary)
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for r in recs:
+        sr = r.get("structured_row") if isinstance(r.get("structured_row"), dict) else {}
+        ws_name = ExcelAutomationEngine.sanitize_sheet_name(str(sr.get("_worksheet") or "DOCUMENT INFORMATION"))
+        buckets.setdefault(ws_name, []).append(r)
+
+    online_svc = ExcelOnlineService()
+    synced_sheets: List[str] = []
+    total_added = 0
+    total_updated = 0
+    total_skipped = 0
+    all_verified = True
+    errors: List[str] = []
+    for tab_name, tab_recs in buckets.items():
+        try:
+            res = await online_svc.sync_records_to_online_workbook(
+                db=db,
+                conn=conn,
+                records_to_insert=tab_recs,
+                worksheet_name=tab_name,
+                duplicate_handling="update_existing",
+            )
+            synced_sheets.append(tab_name)
+            total_added += int(res.get("rows_added", 0))
+            total_updated += int(res.get("rows_updated", 0))
+            total_skipped += int(res.get("duplicates_skipped", 0))
+            if not res.get("verified"):
+                all_verified = False
+        except Exception as exc:
+            all_verified = False
+            errors.append(f"{tab_name}: {exc}")
+
+    return {
+        "status": "SYNCED" if (synced_sheets and not errors) else ("PARTIAL" if synced_sheets else "FAILED"),
+        "workbook_name": conn.selected_workbook_name,
+        "synced_sheets": synced_sheets,
+        "sheet_count": len(synced_sheets),
+        "rows_added": total_added,
+        "rows_updated": total_updated,
+        "duplicates_skipped": total_skipped,
+        "verified": all_verified and not errors,
+        "errors": errors,
+    }
 
 
 @router.delete("/documents/{document_id}", response_model=MessageResponse)

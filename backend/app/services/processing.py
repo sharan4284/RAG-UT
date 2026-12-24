@@ -620,9 +620,16 @@ class DocumentProcessor:
                     eng_payload,
                 )
                 try:
+                    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+                    enriched_graph = RailwaySignallingIntelligenceEngine.enrich_graph_with_intelligence(
+                        railway_graph.model_dump(),
+                        eng_report_dict=eng_report.model_dump(),
+                        inspector_payload=eng_payload,
+                        classification=classification,
+                    )
                     graph_json_path = self.settings.output_path / f"eng_graph_doc_{document_id}.json"
                     graph_json_path.write_text(
-                        json.dumps(railway_graph.model_dump(), ensure_ascii=False, indent=2),
+                        json.dumps(enriched_graph, ensure_ascii=False, indent=2),
                         encoding="utf-8",
                     )
                 except Exception as g_exc:
