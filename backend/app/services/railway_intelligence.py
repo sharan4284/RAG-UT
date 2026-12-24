@@ -1259,9 +1259,9 @@ class RailwaySignallingIntelligenceEngine:
                 lc_cls = _clean_lc_class(nv.split("(", 1)[-1].rstrip(")")) if "(" in nv else NOT_FOUND
                 orig_lc = str(lc.get("original_text") or "")
                 il_stat = NEEDS_VERIFICATION
-                if re.search(r"\bNON[-\s]*INTERLOCKED\b", orig_lc, re.I):
+                if re.search(r"\bNON[-\s]*INTER[-\s]*LOCKED\b", orig_lc, re.I):
                     il_stat = "NON-INTERLOCKED"
-                elif re.search(r"\bINTERLOCKED\b", orig_lc, re.I):
+                elif re.search(r"\bINTER[-\s]*LOCKED\b", orig_lc, re.I):
                     il_stat = "INTERLOCKED"
                 _push(
                     CONSOLIDATED_9_SHEETS[6], "Level Crossings", lc["component_id"], nv,
