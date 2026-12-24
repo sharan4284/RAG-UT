@@ -485,9 +485,15 @@ class RailwaySignallingIntelligenceEngine:
             ov = eng_report_dict.get("overview") or {}
             combined_text = f"{ov.get('drawing_title', '')} {ov.get('drawing_number', '')} {ov.get('project_name', '')}"
 
-        subtype = (classification or {}).get("railway_doc_subtype") or cls.classify_railway_subtype(
-            combined_text, str(graph_dict.get("filename") or "")
-        )
+        # Prefer fresh subtype classification whenever title/filename contains a strong specialized schedule cue
+        title_str = str(graph_dict.get("drawing_title") or "")
+        fn_str = str(graph_dict.get("filename") or "")
+        det_subtype = cls.classify_railway_subtype(f"{title_str} {combined_text}", fn_str)
+        clf_subtype = (classification or {}).get("railway_doc_subtype")
+        if det_subtype not in ("Railway Engineering Drawing", "Signal Interlocking Plan (EI SIP)"):
+            subtype = det_subtype
+        else:
+            subtype = clf_subtype or det_subtype
         eng_with_subtables = dict(eng_report_dict or {})
         if ip.get("subtables") and "subtables" not in eng_with_subtables:
             eng_with_subtables["subtables"] = ip.get("subtables")
@@ -513,12 +519,17 @@ class RailwaySignallingIntelligenceEngine:
     @classmethod
     def _ensure_enriched_graph(cls, g: Dict[str, Any]) -> Dict[str, Any]:
         """Handles older persisted graph JSON files cleanly without failing."""
-        if "relationship_chains" in g and "railway_doc_subtype" in g:
-            return g
         out = dict(g)
         title = str(g.get("drawing_title") or "")
         num = str(g.get("drawing_number") or "")
-        out.setdefault("railway_doc_subtype", cls.classify_railway_subtype(f"{title} {num}", str(g.get("filename") or "")))
+        fn = str(g.get("filename") or "")
+        det_sub = cls.classify_railway_subtype(f"{title} {num}", fn)
+        if det_sub not in ("Railway Engineering Drawing", "Signal Interlocking Plan (EI SIP)"):
+            out["railway_doc_subtype"] = det_sub
+        elif "railway_doc_subtype" not in out:
+            out["railway_doc_subtype"] = det_sub
+        if "relationship_chains" in g and "railway_doc_subtype" in g:
+            return out
         out.setdefault("color_interpretation_notice", COLOR_NOTICE)
         out.setdefault("axle_counters", [])
         out.setdefault("point_machines", [])
@@ -599,6 +610,15 @@ class RailwaySignallingIntelligenceEngine:
                 key = _norm(lc.get("component_id"))
                 if key:
                     lc_map.setdefault(key, []).append((fname, lc))
+                if "CONFLICT:" in str(lc.get("original_text") or "").upper():
+                    conflicts.append({
+                        "component": lc.get("component_id", key),
+                        "category": "Level Crossing",
+                        "field": "Class (Intra-Drawing Conflict)",
+                        "values": {fname: str(lc.get("original_text", ""))[:180]},
+                        "severity": "HIGH",
+                        "status": NEEDS_VERIFICATION,
+                    })
                 if _safe(lc.get("chainage")) == NOT_FOUND:
                     missing_items.append({
                         "document": fname, "component": f"LC {lc.get('component_id')}",

@@ -490,12 +490,31 @@ class EngineeringDrawingAgent:
             sig_joined = " ".join(non_date_sig).strip() or str(anc.get("text") or "").strip()
 
             full_name = " ".join(name_parts).strip()
+            # Extract inline "Date:..." accidentally merged into name or sig_joined
+            inline_dt_rx = re.compile(r"Date\s*:\s*([0-9]{4}[.\-/][0-9]{2}[.\-/][0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\s*[+\-][0-9']{4,6})?)", re.I)
+            date_val = re.sub(r"^Date\s*:\s*", "", date_lines[0], flags=re.I).strip() if date_lines else NOT_FOUND_VALUE
+            if date_val == NOT_FOUND_VALUE:
+                m_dt_in = inline_dt_rx.search(full_name) or inline_dt_rx.search(sig_joined)
+                if m_dt_in:
+                    date_val = m_dt_in.group(1).strip()
+            full_name = inline_dt_rx.sub("", full_name).strip()
+            full_name = re.sub(r"\bDate\s*:.*$", "", full_name, flags=re.I).strip()
+            # Deduplicate consecutive repeated words/names in OCR/digital merge (e.g. "SANJAY KUMAR JHA  SANJAY KUMAR JHA")
+            toks_fn = full_name.split()
+            if len(toks_fn) >= 2 and len(toks_fn) % 2 == 0 and toks_fn[: len(toks_fn) // 2] == toks_fn[len(toks_fn) // 2 :]:
+                full_name = " ".join(toks_fn[: len(toks_fn) // 2])
             if not full_name:
                 m_sig_name = re.sub(r"Digitally\s+signed\s+by\s*", "", sig_joined, flags=re.I).strip()
+                m_sig_name = inline_dt_rx.sub("", m_sig_name).strip()
                 full_name = m_sig_name or NOT_FOUND_VALUE
 
             des_text = " ".join(des_parts).strip() or NOT_FOUND_VALUE
-            date_val = re.sub(r"^Date\s*:\s*", "", date_lines[0], flags=re.I).strip() if date_lines else NOT_FOUND_VALUE
+            # If a railway role/designation code (e.g. KIR-SRDEE-GN) landed in full_name, move it to designation
+            if des_text == NOT_FOUND_VALUE and re.fullmatch(r"(?:KIR|HQ|ENGG|S&T|DCM|DRM|SSE|CSTE|CTPM|CPDE)[A-Z0-9\-/]{2,}", full_name, re.I):
+                des_text = full_name
+                m_sig_only = re.sub(r"Digitally\s+signed\s+by\s*", "", sig_joined, flags=re.I)
+                m_sig_only = inline_dt_rx.sub("", m_sig_only).strip()
+                full_name = m_sig_only if (m_sig_only and m_sig_only.upper() != des_text.upper()) else NOT_FOUND_VALUE
             is_missing = full_name == NOT_FOUND_VALUE or sig_joined == NOT_FOUND_VALUE
 
             rows.append(
@@ -984,6 +1003,7 @@ class EngineeringDrawingAgent:
             tvu_m = re.search(r"\(?(TVU\s*=\s*\d+(?:\s*,\s*[A-Z]{3}/\d{4})?)\)?", blob, re.I)
 
             tbl_fb = table_records.get(lc_canon)
+            ann_str = tbl_fb.associated_annotations if tbl_fb else " ; ".join(context_lines[:5])
             if tbl_fb:
                 cls_val = tbl_fb.classification if tbl_fb.classification != NOT_FOUND_VALUE else (f"{cls_m.group(1).upper()} CLASS" if cls_m else NOT_FOUND_VALUE)
                 man_val = tbl_fb.manning_status if tbl_fb.manning_status != NOT_FOUND_VALUE else (manning_m.group(1).upper() if manning_m else NOT_FOUND_VALUE)
@@ -992,6 +1012,16 @@ class EngineeringDrawingAgent:
                 ohe_val = tbl_fb.ohe_mast_ref if tbl_fb.ohe_mast_ref != NOT_FOUND_VALUE else (ohe_m.group(1) if ohe_m else NOT_FOUND_VALUE)
                 tvu_val = tbl_fb.tvu_details if tbl_fb.tvu_details != NOT_FOUND_VALUE else (tvu_m.group(1) if tvu_m else NOT_FOUND_VALUE)
                 ann_str = tbl_fb.associated_annotations or " ; ".join(context_lines[:5])
+                # Senior Railway Engineer catch: detect intra-drawing class conflict (e.g. table 'A' CLASS vs callout 'B2' CLASS)
+                callout_classes = {
+                    f"{cm.group(1).upper()} CLASS"
+                    for b in anchor_boxes
+                    for cm in [re.search(r"[\"']?(A|B2|B1|B|C)[\"']?\s*CLASS", str(b.get("text") or ""), re.I)]
+                    if cm
+                }
+                if cls_val != NOT_FOUND_VALUE and any(cc != cls_val for cc in callout_classes):
+                    conflicting = ", ".join(sorted(cc for cc in callout_classes if cc != cls_val))
+                    ann_str = f"{ann_str} | CONFLICT: Table={cls_val} vs Callout={conflicting} (NEEDS VERIFICATION)".strip(" |")
             else:
                 cls_val = f"{cls_m.group(1).upper()} CLASS" if cls_m else NOT_FOUND_VALUE
                 man_val = manning_m.group(1).upper() if manning_m else NOT_FOUND_VALUE
@@ -1311,7 +1341,9 @@ class EngineeringDrawingAgent:
             m_csr = re.search(r"\b(CSR\s*=\s*\d+(?:\.\d+)?\s*M(?:\s*\([^\)]+\))?)", txt, re.I)
             if m_csr:
                 raw = m_csr.group(1).strip()
-                key = ("CSR", _norm_key(raw))
+                m_ln_ctx = re.search(r"(?:MAIN|LOOP|GOODS)[^,]{0,28}", txt, re.I)
+                line_ctx = m_ln_ctx.group(0).strip() if m_ln_ctx else str(int(float(b.get("cy", 0))))
+                key = ("CSR", _norm_key(raw), _norm_key(line_ctx))
                 if key not in seen:
                     seen.add(key)
                     num_m = re.search(r"(\d+(?:\.\d+)?)", raw)
@@ -1327,7 +1359,7 @@ class EngineeringDrawingAgent:
                             confidence=float(b.get("confidence", 0.92)),
                         )
                     )
-            m_curv = re.search(r"\bCURVE\s+NO\.?\s*[- ]*\d+[A-Z]?(?:\s*\([LR]H\))?", txt, re.I)
+            m_curv = re.search(r"\bCURVE\s+NO\.?\s*[- ]*\d+(?:[- ]?[A-Z])?(?:\s*\([LR]H\))?", txt, re.I)
             if m_curv:
                 cid = " ".join(m_curv.group(0).split())
                 key = ("Curve", _norm_key(cid))

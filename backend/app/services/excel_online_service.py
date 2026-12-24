@@ -1368,6 +1368,31 @@ class ExcelOnlineService:
                         write_headers = True
                 existing_sigs = set()
                 pk_col_idx = ExcelAutomationEngine._find_primary_key_col(final_headers)
+                if pk_col_idx is None:
+                    pk_col_idx = next(
+                        (idx for idx, h in enumerate(final_headers) if str(h).strip().lower() in ("document name", "filename", "file name")),
+                        None,
+                    )
+                src_col_idx = next(
+                    (
+                        idx for idx, h in enumerate(final_headers)
+                        if idx != pk_col_idx and str(h).strip().lower() in ("source reference", "source document", "document name", "source page")
+                    ),
+                    None,
+                )
+
+                def _pk_key(vals: List[Any]) -> str:
+                    if pk_col_idx is None or pk_col_idx >= len(vals):
+                        return ""
+                    pv = str(vals[pk_col_idx] or "").strip().lower()
+                    if not pv or pv in ("-", "n/a", "unread", "not found"):
+                        return ""
+                    if src_col_idx is not None and src_col_idx < len(vals):
+                        sv = str(vals[src_col_idx] or "").strip().lower()
+                        if sv:
+                            return f"{pv}||{sv}"
+                    return pv
+
                 pk_to_row = {}
                 for i_off in range(header_offset + 1, len(existing_values)):
                     r = existing_values[i_off] or []
@@ -1380,15 +1405,40 @@ class ExcelOnlineService:
                     padded_f = [str(f[i]) if i < len(f) and f[i] is not None else "" for i in range(len(final_headers))]
                     sig = _row_signature(padded)
                     existing_sigs.add(sig)
-                    if pk_col_idx is not None:
-                        pk_val = str(padded[pk_col_idx] or "").strip().lower()
-                        if pk_val and pk_val not in ("-", "n/a", "unread"):
-                            pk_to_row[pk_val] = (excel_row_num, sig, padded_f)
+                    comp_pk = _pk_key(padded)
+                    if comp_pk:
+                        pk_to_row[comp_pk] = (excel_row_num, sig, padded_f)
                 next_row_1based = highest_nonempty_row_1based + 1
 
             pk_col_idx = ExcelAutomationEngine._find_primary_key_col(final_headers)
+            if pk_col_idx is None:
+                pk_col_idx = next(
+                    (idx for idx, h in enumerate(final_headers) if str(h).strip().lower() in ("document name", "filename", "file name")),
+                    None,
+                )
+            src_col_idx = next(
+                (
+                    idx for idx, h in enumerate(final_headers)
+                    if idx != pk_col_idx and str(h).strip().lower() in ("source reference", "source document", "document name", "source page")
+                ),
+                None,
+            )
+
+            def _pk_key_write(vals: List[Any]) -> str:
+                if pk_col_idx is None or pk_col_idx >= len(vals):
+                    return ""
+                pv = str(vals[pk_col_idx] or "").strip().lower()
+                if not pv or pv in ("-", "n/a", "unread", "not found"):
+                    return ""
+                if src_col_idx is not None and src_col_idx < len(vals):
+                    sv = str(vals[src_col_idx] or "").strip().lower()
+                    if sv:
+                        return f"{pv}||{sv}"
+                return pv
+
             rows_matrix: List[List[Any]] = []
             rows_to_update: List[Tuple[int, List[Any], List[Any], List[bool]]] = []
+            queued_update_by_row: Dict[int, int] = {}
             duplicates_skipped = 0
 
             def _sanitize_for_graph(val: Any, header_name: str = "") -> Any:
@@ -1442,7 +1492,7 @@ class ExcelOnlineService:
 
                 did_update = False
                 if duplicate_handling == "update_existing" and pk_col_idx is not None:
-                    pk_val = str(row_vals[pk_col_idx] or "").strip().lower()
+                    pk_val = _pk_key_write(row_vals)
                     if pk_val and pk_val in pk_to_row:
                         target_r, old_sig, old_formulas = pk_to_row[pk_val]
                         if sig != old_sig:
@@ -1451,7 +1501,12 @@ class ExcelOnlineService:
                                 old_formulas[c] if formula_mask[c] else row_vals[c]
                                 for c in range(len(final_headers))
                             ]
-                            rows_to_update.append((target_r, write_vals, row_vals, formula_mask))
+                            entry = (target_r, write_vals, row_vals, formula_mask)
+                            if target_r in queued_update_by_row:
+                                rows_to_update[queued_update_by_row[target_r]] = entry
+                            else:
+                                queued_update_by_row[target_r] = len(rows_to_update)
+                                rows_to_update.append(entry)
                             existing_sigs.add(sig)
                             pk_to_row[pk_val] = (target_r, sig, old_formulas)
                         else:
