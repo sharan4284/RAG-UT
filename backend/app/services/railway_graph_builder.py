@@ -142,7 +142,16 @@ class RailwayGraphBuilder:
                 if abs(float(lb.get("cy", 0)) - cy) <= 38.0
                 and x0 - 150 <= float(lb.get("cx", 0)) <= x1 + 150
             ]
-            lbl_text = str(near_lbls[0]["text"]).strip() if near_lbls else f"Track Corridor #{idx}"
+            if near_lbls:
+                raw_lbl = str(near_lbls[0]["text"]).strip()
+                m_trk_only = re.search(
+                    r"\b((?:UP|DN|DOWN|COMMON)?\s*(?:MAIN|LOOP|GOODS|PASSENGER|STABLING|SIDING)\s*(?:LINE)?(?:\s*(?:NO\.?\s*)?\d+)?)\b",
+                    raw_lbl,
+                    re.I,
+                )
+                lbl_text = re.sub(r"\s+", " ", m_trk_only.group(1)).strip().upper() if (m_trk_only and len(raw_lbl) > 36) else raw_lbl
+            else:
+                lbl_text = f"Track Corridor #{idx}"
             is_loop = "LOOP" in lbl_text.upper() or "STABLING" in lbl_text.upper() or "GOODS" in lbl_text.upper()
             is_main = "MAIN" in lbl_text.upper() or (not is_loop and (x1 - x0) >= 0.45 * page_w)
             edge_kind = "loop_line" if is_loop else ("main_track" if is_main else "loop_line")
@@ -262,6 +271,48 @@ class RailwayGraphBuilder:
                 for num in re.findall(r"\b(10[1-9][AB]?)\b", txt.upper()):
                     point_boxes.setdefault(num, []).append(b)
 
+        # 4a. Enrich Points & Crossings from structured bordered tables (pdfplumber raw rows)
+        pt_table_meta: Dict[str, Dict[str, Any]] = {}
+        tc_table_meta: Dict[str, Dict[str, Any]] = {}
+        for st in (inspector_payload.get("subtables") or []):
+            raw_rows = st.get("raw_pdfplumber_rows") or []
+            if len(raw_rows) < 2:
+                continue
+            hdrs_list = [" ".join(str(c or "").split()).upper() for c in raw_rows[0]]
+            hdr_blob = " ".join(hdrs_list)
+            if "POINT" in hdr_blob and any(k in hdr_blob for k in ("MACHINE", "ANGLE", "CHAIN", "TRACK LINK", "STATUS")):
+                for r in raw_rows[1:]:
+                    cells = [" ".join(str(c or "").split()) for c in r]
+                    if not any(cells):
+                        continue
+                    rm = {hdrs_list[i]: cells[i] for i in range(min(len(hdrs_list), len(cells)))}
+                    p_raw = next((v for k, v in rm.items() if "POINT NO" in k or k == "POINT" or ("POINT" in k and "MACHINE" not in k)), "")
+                    m_pid = re.search(r"(\d{3}[AB]?)", p_raw.upper())
+                    if not m_pid:
+                        continue
+                    pt_table_meta[m_pid.group(1)] = {
+                        "point_machine": next((v for k, v in rm.items() if "MACHINE" in k and v), NOT_FOUND_VALUE),
+                        "crossing_angle": next((v for k, v in rm.items() if "ANGLE" in k and v), NOT_FOUND_VALUE),
+                        "chainage": next((v for k, v in rm.items() if "CHAIN" in k and v), NOT_FOUND_VALUE),
+                        "track_link": next((v for k, v in rm.items() if "TRACK" in k and v), NOT_FOUND_VALUE),
+                        "status": next((v for k, v in rm.items() if "STATUS" in k and v), NOT_FOUND_VALUE),
+                    }
+            elif "TRACK CIRCUIT" in hdr_blob or ("TC" in hdrs_list and any(k in hdr_blob for k in ("START", "END", "TRACK"))):
+                for r in raw_rows[1:]:
+                    cells = [" ".join(str(c or "").split()) for c in r]
+                    if not any(cells):
+                        continue
+                    rm = {hdrs_list[i]: cells[i] for i in range(min(len(hdrs_list), len(cells)))}
+                    tid_raw = next((v.strip().upper() for k, v in rm.items() if ("CIRCUIT" in k or k in ("TC", "TC ID")) and v), "")
+                    if not tid_raw:
+                        continue
+                    tc_table_meta[tid_raw] = {
+                        "track_ref": next((v for k, v in rm.items() if "TRACK NAME" in k or (k == "TRACK") and v), NOT_FOUND_VALUE),
+                        "start_ch": next((v for k, v in rm.items() if "START" in k and v), NOT_FOUND_VALUE),
+                        "end_ch": next((v for k, v in rm.items() if "END" in k and v), NOT_FOUND_VALUE),
+                        "tc_type": next((v for k, v in rm.items() if "TYPE" in k and v), "Track Circuit"),
+                    }
+
         point_rows: List[Dict[str, Any]] = []
         for pid, pboxes in sorted(point_boxes.items()):
             best = max(pboxes, key=lambda x: float(x.get("confidence", 0.0)))
@@ -272,6 +323,9 @@ class RailwayGraphBuilder:
                 for d in turnouts_diag
             )
             corr, unc = _nearest_corridor(px, py)
+            tmeta = pt_table_meta.get(pid) or {}
+            t_ref = tmeta.get("track_link") if (tmeta.get("track_link") and tmeta.get("track_link") != NOT_FOUND_VALUE) else (corr["label"] if corr and not unc else NEEDS_VERIFICATION)
+            p_ch = tmeta.get("chainage") or NOT_FOUND_VALUE
             nid = f"PT_{pid}"
             _add_node(RailwayGraphNode(
                 id=nid,
@@ -283,11 +337,12 @@ class RailwayGraphBuilder:
                 width=float(best.get("width", 28)), height=float(best.get("height", 16)),
                 x_pct=_pct(px, page_w), y_pct=_pct(py, page_h),
                 direction=corr["dir"] if corr else "COMMON",
-                track_ref=corr["label"] if corr and not unc else NEEDS_VERIFICATION,
+                track_ref=t_ref,
+                chainage=p_ch,
                 confidence=round(float(best.get("confidence", 0.88)), 3),
                 source_ref=f"{filename} · P{best.get('page', 1)}",
-                verification_status="VERIFIED" if (has_diag or len(pboxes) >= 2) else NEEDS_VERIFICATION,
-                attributes={"mentions": len(pboxes), "has_turnout_geometry": has_diag, "context": str(best.get("text", ""))[:120]},
+                verification_status="VERIFIED" if (has_diag or len(pboxes) >= 2 or bool(tmeta)) else NEEDS_VERIFICATION,
+                attributes={"mentions": len(pboxes), "has_turnout_geometry": has_diag, "context": str(best.get("text", ""))[:120], **tmeta},
             ))
             point_rows.append({
                 "document_id": document_id,
@@ -295,10 +350,15 @@ class RailwayGraphBuilder:
                 "component_id": pid,
                 "original_text": str(best.get("text") or "").strip(),
                 "normalized_value": f"PT {pid}",
-                "track_ref": corr["label"] if corr and not unc else NEEDS_VERIFICATION,
+                "track_ref": t_ref,
+                "chainage": p_ch,
+                "direction": corr["dir"] if corr else "COMMON",
+                "point_machine": tmeta.get("point_machine", NOT_FOUND_VALUE),
+                "crossing_angle": tmeta.get("crossing_angle", NOT_FOUND_VALUE),
+                "status": tmeta.get("status", NOT_FOUND_VALUE),
                 "has_turnout_geometry": has_diag,
                 "confidence": round(float(best.get("confidence", 0.88)), 3),
-                "verification_status": "VERIFIED" if (has_diag or len(pboxes) >= 2) else NEEDS_VERIFICATION,
+                "verification_status": "VERIFIED" if (has_diag or len(pboxes) >= 2 or bool(tmeta)) else NEEDS_VERIFICATION,
             })
 
         # Add Turnout / Crossover topology edges ONLY where real diagonal vector segments connect corridor y_a -> y_b
@@ -367,19 +427,29 @@ class RailwayGraphBuilder:
             corr, unc = _nearest_corridor(tx, ty)
             if tr.track_layout == "Track Circuit":
                 nid = f"TC_{_norm(tr.track_id)}"
+                tc_meta = tc_table_meta.get(tr.track_id.upper()) or {}
+                tc_trk = tc_meta.get("track_ref") if (tc_meta.get("track_ref") and tc_meta.get("track_ref") != NOT_FOUND_VALUE) else (corr["label"] if corr else NOT_FOUND_VALUE)
+                if len(tc_trk) > 36:
+                    m_tr = re.search(r"\b((?:UP|DN|DOWN|COMMON)?\s*(?:MAIN|LOOP|GOODS|PASSENGER|STABLING|SIDING)\s*(?:LINE)?(?:\s*(?:NO\.?\s*)?\d+)?)\b", tc_trk, re.I)
+                    if m_tr:
+                        tc_trk = re.sub(r"\s+", " ", m_tr.group(1)).strip().upper()
                 _add_node(RailwayGraphNode(
                     id=nid, component_type="track_circuit", label=tr.track_id,
                     normalized_value=tr.track_id, page=tr.page_number,
                     x=tx, y=ty, width=30, height=16,
                     x_pct=_pct(tx, page_w), y_pct=_pct(ty, page_h),
-                    direction=tr.direction, track_ref=corr["label"] if corr else NOT_FOUND_VALUE,
+                    direction=tr.direction, track_ref=tc_trk,
+                    chainage=tc_meta.get("start_ch", NOT_FOUND_VALUE),
                     confidence=tr.confidence, source_ref=f"{filename} · P{tr.page_number}",
                     verification_status="VERIFIED",
                 ))
                 tc_rows.append({
                     "document_id": document_id, "page_number": tr.page_number,
                     "component_id": tr.track_id, "original_text": tr.track_relationships,
-                    "normalized_value": tr.track_id, "track_ref": corr["label"] if corr else NOT_FOUND_VALUE,
+                    "normalized_value": tr.track_id, "track_ref": tc_trk,
+                    "start_ch": tc_meta.get("start_ch", NOT_FOUND_VALUE),
+                    "end_ch": tc_meta.get("end_ch", NOT_FOUND_VALUE),
+                    "tc_type": tc_meta.get("tc_type", "Track Circuit"),
                     "confidence": tr.confidence, "verification_status": "VERIFIED",
                 })
             elif "Platform" in tr.track_layout or "AREA" in tr.track_id.upper() or "FOB" in tr.track_id.upper():
@@ -519,8 +589,11 @@ class RailwayGraphBuilder:
                     "original_text": r.destination_or_overlap,
                     "normalized_value": r.route_id,
                     "source_signal": r.source_signal,
+                    "exit_signal": r.exit_signal,
                     "direction": r.section_mapping,
                     "points_conditions": r.points_and_conditions,
+                    "track_circuits": r.track_circuits,
+                    "overlap": r.overlap,
                     "confidence": r.confidence,
                     "verification_status": "VERIFIED" if r.verification_status == "valid" else NEEDS_VERIFICATION,
                 }

@@ -107,7 +107,7 @@ class EngineeringDrawingAgent:
 
         level_crossings = self._extract_level_crossings(evidence, subtables)
         tracks = self._extract_tracks(evidence, page_metrics)
-        signals = self._extract_signals(evidence, signal_dirs)
+        signals = self._extract_signals(evidence, signal_dirs, subtables)
         measurements = self._extract_measurements(evidence)
         annotations = self._extract_annotations(evidence, hindi_spans)
         verification_items = self._build_verification_report(
@@ -223,14 +223,34 @@ class EngineeringDrawingAgent:
 
         station_name = NOT_FOUND_VALUE
         station_code = NOT_FOUND_VALUE
-        m_stn = re.search(r"(?:REMODELING\s+OF|OF)\s+([A-Z]{3,})\s+STN", full_blob, re.IGNORECASE)
-        if m_stn:
-            station_name = m_stn.group(1).upper()
-        elif any(str(b.get("text") or "").strip().upper() == "GALGALIA" for b in evidence):
+        m_stn_lbl = re.search(
+            r"\bSTATION\s*:\s*([A-Z][A-Z\s\-]{2,32}?)(?=\s*\(|\s{2,}|\bPLAN\b|\bDRG\b|\bREF\b|\bDIVISION\b|\bREV\b|\n|$)",
+            full_blob,
+            re.IGNORECASE,
+        )
+        if m_stn_lbl:
+            station_name = re.sub(r"\s+", " ", m_stn_lbl.group(1)).strip().upper()
+            m_code_after = re.search(r"\bSTATION\s*:\s*[A-Z][A-Z\s\-]{2,32}?\s*\(([A-Z]{2,5})\)", full_blob, re.IGNORECASE)
+            if m_code_after:
+                station_code = m_code_after.group(1).upper()
+        if station_name == NOT_FOUND_VALUE:
+            m_stn = re.search(r"(?:REMODELING|REMODELLING)\s+OF\s+([A-Z]{3,})\s+(?:STN|STATION)\b", full_blob, re.IGNORECASE)
+            if m_stn:
+                station_name = m_stn.group(1).upper()
+        if station_name == NOT_FOUND_VALUE:
+            m_sec = re.search(
+                r"\bSECTION\s*:\s*([A-Z][A-Z\s\-]{2,42}?)(?=\s{2,}|\bPLAN\b|\bDRG\b|\bREF\b|\bDIVISION\b|\bREV\b|\n|$)",
+                full_blob,
+                re.IGNORECASE,
+            )
+            if m_sec:
+                station_name = re.sub(r"\s+", " ", m_sec.group(1)).strip().upper()
+        if station_name == NOT_FOUND_VALUE and any(str(b.get("text") or "").strip().upper() == "GALGALIA" for b in evidence):
             station_name = "GALGALIA"
-        m_fn_code = re.search(r"\(([A-Z]{2,5})\)", filename or "")
-        if m_fn_code:
-            station_code = m_fn_code.group(1).upper()
+        if station_code == NOT_FOUND_VALUE:
+            m_fn_code = re.search(r"\(([A-Z]{2,5})\)", filename or "")
+            if m_fn_code:
+                station_code = m_fn_code.group(1).upper()
         if station_code == NOT_FOUND_VALUE:
             m_gaga = re.search(r"\b(GAGA)\b", full_blob)
             if m_gaga:
@@ -254,12 +274,22 @@ class EngineeringDrawingAgent:
             department = "Engineering / Signalling Department"
 
         division = NOT_FOUND_VALUE
-        for b in sorted(evidence, key=lambda item: float(item.get("x", 0)), reverse=True):
-            txt = str(b.get("text") or "").strip()
-            m_div = re.search(r"\b([A-Za-z]{3,})\s+DIVISION\b", txt, re.I)
-            if m_div and m_div.group(1).upper() not in {"THE", "OF", "THIS", "AREA", "THAT", "A"}:
-                division = f"{m_div.group(1).upper()} DIVISION"
-                break
+        m_div_lbl = re.search(
+            r"\bDIVISION\s*:\s*([A-Z][A-Z\s]{2,24}?)(?=\s{2,}|\bREV\b|\bN\.?\s*F\.?\b|\bDATE\b|\bSCALE\b|\bPLAN\b|\n|$)",
+            full_blob,
+            re.IGNORECASE,
+        )
+        if m_div_lbl:
+            d_tok = re.sub(r"\s+", " ", m_div_lbl.group(1)).strip().upper()
+            if d_tok not in {"THE", "OF", "THIS", "AREA", "THAT", "A", "NOT"}:
+                division = f"{d_tok} DIVISION" if not d_tok.endswith("DIVISION") else d_tok
+        if division == NOT_FOUND_VALUE:
+            for b in sorted(evidence, key=lambda item: float(item.get("x", 0)), reverse=True):
+                txt = str(b.get("text") or "").strip()
+                m_div = re.search(r"\b([A-Za-z]{3,})\s+DIVISION\b", txt, re.I)
+                if m_div and m_div.group(1).upper() not in {"THE", "OF", "THIS", "AREA", "THAT", "A"}:
+                    division = f"{m_div.group(1).upper()} DIVISION"
+                    break
 
         # Drawing Title
         title_parts = []
@@ -273,25 +303,27 @@ class EngineeringDrawingAgent:
         if drawing_title == NOT_FOUND_VALUE and "SIP" in filename.upper():
             drawing_title = f"Signal Interlocking Plan ({filename})"
 
-        # Drawing Number via SIP.*, primary KIR/... or NFR/... PLAN NO., or DRG. No. spatial lookup
+        # Drawing Number via SIP.*, tight PLAN/DRG/REF match (never bleeding across newlines or header labels)
         drg_no = NOT_FOUND_VALUE
         m_drg = re.search(r"\b(SIP\.[A-Z0-9.]+)\b", full_blob)
         if m_drg:
             drg_no = m_drg.group(1)
         else:
             plan_matches = re.findall(
-                r"(?:PLAN\s*NO\.?\s*[:=-]+\s*)([A-Z]{2,5}\s*/\s*[A-Z0-9\s/()-]+)",
+                r"(?:(?:PLAN|DRG)\.?\s*NO\.?\s*[:=-]+|\bREF\s*[:=-]+)\s*([A-Z0-9][A-Z0-9./()-]{3,40})",
                 full_blob,
                 re.I,
             )
             if plan_matches:
-                cleaned_plans = [re.sub(r"\s*/\s*", "/", p).strip() for p in plan_matches]
-                primary_hits = [p for p in cleaned_plans if re.match(r"^(?:NFR|KIR)/", p, re.I)]
+                cleaned_plans = [p.split("\n")[0].strip().rstrip(",;:") for p in plan_matches]
+                primary_hits = [p for p in cleaned_plans if re.match(r"^(?:NFR|KIR|SIP|SLP|RCC|TCP|PCP|LCP|AC)/|^(?:SIP|RCC)\.", p, re.I)]
                 drg_no = primary_hits[0] if primary_hits else cleaned_plans[0]
             else:
                 val = self._find_value_near_label(evidence, re.compile(r"(?:DRG|PLAN)\.?\s*NO", re.I), dx_min=-20, dx_max=250, dy_max=55)
                 if val:
-                    drg_no = val
+                    val_clean = val.split("\n")[0].strip()
+                    if not re.search(r"\b(?:LC\s+NUMBER|CLASS|CHAINAGE|SIGNAL\s+ID)\b", val_clean, re.I):
+                        drg_no = val_clean
 
         case_no = self._find_value_near_label(evidence, re.compile(r"CASE\s*NO", re.I), dx_min=40, dx_max=260, dy_max=25) or NOT_FOUND_VALUE
         scope_val = NOT_FOUND_VALUE
@@ -636,6 +668,65 @@ class EngineeringDrawingAgent:
         routes: List[EngineeringRouteRecord] = []
         sig_dirs: Dict[str, str] = {}
 
+        # 0. Structured bordered Route Control Chart tables (pdfplumber raw rows)
+        seen_route_ids = set()
+        for st in subtables:
+            raw_rows = st.get("raw_pdfplumber_rows") or []
+            if len(raw_rows) < 2:
+                continue
+            hdr_idx = next(
+                (
+                    i for i, r in enumerate(raw_rows[:3])
+                    if any("ROUTE" in str(c or "").upper() for c in r)
+                    and any(k in " ".join(str(c or "") for c in r).upper() for k in ("ENTRY", "EXIT", "POINT", "OVERLAP", "TRACK CIRCUIT"))
+                ),
+                -1,
+            )
+            if hdr_idx < 0:
+                continue
+            hdrs = [" ".join(str(c or "").split()).upper() for c in raw_rows[hdr_idx]]
+            for r in raw_rows[hdr_idx + 1:]:
+                cells = [" ".join(str(c or "").split()) for c in r]
+                if not any(cells):
+                    continue
+                rmap = {hdrs[i]: cells[i] for i in range(min(len(hdrs), len(cells)))}
+                rid = next((v.strip().upper() for k, v in rmap.items() if "ROUTE" in k and v), "")
+                if not rid or rid in seen_route_ids:
+                    continue
+                seen_route_ids.add(rid)
+                entry_sig = next((v.strip().upper() for k, v in rmap.items() if "ENTRY" in k and v), NOT_FOUND_VALUE)
+                exit_sig = next((v.strip().upper() for k, v in rmap.items() if "EXIT" in k and v), NOT_FOUND_VALUE)
+                req_pts = next((v.strip() for k, v in rmap.items() if "POINT" in k and v), NOT_FOUND_VALUE)
+                tc_cond = next((v.strip() for k, v in rmap.items() if ("TRACK CIRCUIT" in k or k == "TC" or "CIRCUIT" in k) and v), NOT_FOUND_VALUE)
+                ov_val = next((v.strip() for k, v in rmap.items() if "OVERLAP" in k and v), NOT_FOUND_VALUE)
+                dir_val = next((v.strip().upper() for k, v in rmap.items() if "DIR" in k and v), NOT_FOUND_VALUE)
+                if entry_sig != NOT_FOUND_VALUE and dir_val in ("UP", "DN", "DOWN"):
+                    sig_dirs.setdefault(entry_sig, "DN" if dir_val == "DOWN" else dir_val)
+                if exit_sig != NOT_FOUND_VALUE and dir_val in ("UP", "DN", "DOWN"):
+                    sig_dirs.setdefault(exit_sig, "DN" if dir_val == "DOWN" else dir_val)
+                desc_parts = [
+                    f"{entry_sig}->{exit_sig}" if exit_sig != NOT_FOUND_VALUE else entry_sig,
+                    f"Pts: {req_pts}" if req_pts != NOT_FOUND_VALUE else "",
+                    f"TC: {tc_cond}" if tc_cond != NOT_FOUND_VALUE else "",
+                    f"Overlap: {ov_val}" if ov_val != NOT_FOUND_VALUE else "",
+                ]
+                routes.append(
+                    EngineeringRouteRecord(
+                        route_id=rid,
+                        source_signal=entry_sig,
+                        exit_signal=exit_sig,
+                        destination_or_overlap=" | ".join(p for p in desc_parts if p) or NOT_FOUND_VALUE,
+                        points_and_conditions=req_pts,
+                        track_circuits=tc_cond,
+                        overlap=ov_val,
+                        related_chart_ref="ROUTE CONTROL CHART",
+                        section_mapping="DN" if dir_val == "DOWN" else dir_val,
+                        page_number=int(st.get("page", 1)),
+                        confidence=0.98,
+                        verification_status="valid",
+                    )
+                )
+
         # 1. Extract Signal Overlaps UP (x ~ 4480..4915, y ~ 1700..1950) & DN (Subtable #6)
         up_left_tokens = sorted(
             [
@@ -774,10 +865,14 @@ class EngineeringDrawingAgent:
         table_records: Dict[str, EngineeringLevelCrossingRecord] = {}
         for st in subtables or []:
             raw_rows = st.get("raw_pdfplumber_rows") or []
-            if not raw_rows or not any("L-XING" in " ".join(str(c or "") for c in r).upper() for r in raw_rows[:3]):
+            if len(raw_rows) < 2:
                 continue
             hdr_idx = next(
-                (i for i, r in enumerate(raw_rows[:4]) if any("CLASS" in str(c or "").upper() or "CHAIN" in str(c or "").upper() for c in r)),
+                (
+                    i for i, r in enumerate(raw_rows[:4])
+                    if any(k in " ".join(str(c or "") for c in r).upper() for k in ("L-XING", "LC NO", "LC NUMBER", "CROSSING NO", "GATE NO"))
+                    and any(k in " ".join(str(c or "") for c in r).upper() for k in ("CLASS", "CHAIN", "KM", "TVU", "STATUS", "INTERLOCK"))
+                ),
                 -1,
             )
             if hdr_idx < 0:
@@ -788,7 +883,10 @@ class EngineeringDrawingAgent:
                 if not any(cells):
                     continue
                 row_map = {hdrs[i]: cells[i] for i in range(min(len(hdrs), len(cells)))}
-                raw_lc = row_map.get("L-XING NO.", "")
+                raw_lc = next(
+                    (v for k, v in row_map.items() if any(t in k for t in ("L-XING", "LC NO", "LC NUMBER", "CROSSING", "GATE")) and v),
+                    "",
+                )
                 if not raw_lc:
                     continue
                 m_num = re.search(r"(\d{2,4})", raw_lc)
@@ -798,31 +896,35 @@ class EngineeringDrawingAgent:
                 ch_val = next((v for k, v in row_map.items() if "CHAIN" in k and v), NOT_FOUND_VALUE)
                 if ch_val != NOT_FOUND_VALUE and not ch_val.upper().endswith("M"):
                     ch_val = f"{ch_val} M"
-                loc_val = next((v for k, v in row_map.items() if "LOCATION" in k and v), NOT_FOUND_VALUE)
-                cls_val = row_map.get("CLASS") or NOT_FOUND_VALUE
-                if cls_val != NOT_FOUND_VALUE and "CLASS" not in cls_val.upper():
-                    cls_val = f"'{cls_val}' CLASS"
+                loc_val = next((v for k, v in row_map.items() if ("LOCATION" in k or "KM" in k) and v), NOT_FOUND_VALUE)
+                raw_cls = next((v for k, v in row_map.items() if "CLASS" in k and v), NOT_FOUND_VALUE)
+                cls_clean = raw_cls.replace('"', "").replace("'", "").strip() if raw_cls != NOT_FOUND_VALUE else NOT_FOUND_VALUE
+                if cls_clean != NOT_FOUND_VALUE and "CLASS" not in cls_clean.upper() and cls_clean.upper() != "SPECIAL":
+                    cls_clean = f"{cls_clean.upper()} CLASS"
+                elif cls_clean != NOT_FOUND_VALUE:
+                    cls_clean = cls_clean.upper()
                 cat_val = row_map.get("CATEGORY") or NOT_FOUND_VALUE
                 tvu_val = row_map.get("TVU") or ""
                 tvu_dt = row_map.get("TVU DATE") or ""
                 tvu_full = f"TVU={tvu_val}" + (f", {tvu_dt}" if tvu_dt else "") if tvu_val else NOT_FOUND_VALUE
+                il_status = next((v for k, v in row_map.items() if "INTERLOCK" in k and v), "")
                 rem_parts = [
-                    row_map.get("EXISTING/ PROPOSED") or row_map.get("EXISTING/PROPOSED") or "",
+                    row_map.get("EXISTING/ PROPOSED") or row_map.get("EXISTING/PROPOSED") or row_map.get("STATUS") or "",
                     row_map.get("BETWEEN STATIONS") or "",
-                    row_map.get("INTERLOCKED /NON-INTER LOCKED") or row_map.get("INTERLOCKED/NON-INTERLOCKED") or "",
+                    il_status,
                     row_map.get("REMARKS") or "",
                 ]
                 table_records[canon] = EngineeringLevelCrossingRecord(
                     lc_number=canon,
-                    classification=cls_val,
+                    classification=cls_clean,
                     manning_status=cat_val,
                     chainage=ch_val,
                     km_reference=loc_val,
-                    ohe_mast_ref=f"OHE-{loc_val}" if loc_val != NOT_FOUND_VALUE and not loc_val.upper().startswith("OHE") else loc_val,
+                    ohe_mast_ref=f"OHE-{loc_val}" if loc_val != NOT_FOUND_VALUE and not loc_val.upper().startswith(("OHE", "KM")) else loc_val,
                     tvu_details=tvu_full,
                     associated_annotations=" ; ".join(p for p in rem_parts if p),
                     page_number=int(st.get("page", 1)),
-                    confidence=0.97,
+                    confidence=0.98,
                     verification_status="valid",
                 )
 
@@ -882,15 +984,22 @@ class EngineeringDrawingAgent:
             tvu_m = re.search(r"\(?(TVU\s*=\s*\d+(?:\s*,\s*[A-Z]{3}/\d{4})?)\)?", blob, re.I)
 
             tbl_fb = table_records.get(lc_canon)
-            cls_val = f"'{cls_m.group(1).upper()}' CLASS" if cls_m else (tbl_fb.classification if tbl_fb else NOT_FOUND_VALUE)
-            man_val = manning_m.group(1).upper() if manning_m else (tbl_fb.manning_status if tbl_fb else NOT_FOUND_VALUE)
-            ch_val = f"{ch_m.group(1)} {ch_m.group(2).upper()}" if ch_m else (tbl_fb.chainage if tbl_fb else NOT_FOUND_VALUE)
-            km_val = km_m.group(1) if km_m else (tbl_fb.km_reference if tbl_fb else NOT_FOUND_VALUE)
-            ohe_val = ohe_m.group(1) if ohe_m else (tbl_fb.ohe_mast_ref if tbl_fb else NOT_FOUND_VALUE)
-            tvu_val = tvu_m.group(1) if tvu_m else (tbl_fb.tvu_details if tbl_fb else NOT_FOUND_VALUE)
-            ann_str = " ; ".join(context_lines[:5])
-            if tbl_fb and tbl_fb.associated_annotations:
-                ann_str = f"{ann_str} | {tbl_fb.associated_annotations}".strip(" |")
+            if tbl_fb:
+                cls_val = tbl_fb.classification if tbl_fb.classification != NOT_FOUND_VALUE else (f"{cls_m.group(1).upper()} CLASS" if cls_m else NOT_FOUND_VALUE)
+                man_val = tbl_fb.manning_status if tbl_fb.manning_status != NOT_FOUND_VALUE else (manning_m.group(1).upper() if manning_m else NOT_FOUND_VALUE)
+                ch_val = tbl_fb.chainage if tbl_fb.chainage != NOT_FOUND_VALUE else (f"{ch_m.group(1)} {ch_m.group(2).upper()}" if ch_m else NOT_FOUND_VALUE)
+                km_val = tbl_fb.km_reference if tbl_fb.km_reference != NOT_FOUND_VALUE else (km_m.group(1) if km_m else NOT_FOUND_VALUE)
+                ohe_val = tbl_fb.ohe_mast_ref if tbl_fb.ohe_mast_ref != NOT_FOUND_VALUE else (ohe_m.group(1) if ohe_m else NOT_FOUND_VALUE)
+                tvu_val = tbl_fb.tvu_details if tbl_fb.tvu_details != NOT_FOUND_VALUE else (tvu_m.group(1) if tvu_m else NOT_FOUND_VALUE)
+                ann_str = tbl_fb.associated_annotations or " ; ".join(context_lines[:5])
+            else:
+                cls_val = f"{cls_m.group(1).upper()} CLASS" if cls_m else NOT_FOUND_VALUE
+                man_val = manning_m.group(1).upper() if manning_m else NOT_FOUND_VALUE
+                ch_val = f"{ch_m.group(1)} {ch_m.group(2).upper()}" if ch_m else NOT_FOUND_VALUE
+                km_val = km_m.group(1) if km_m else NOT_FOUND_VALUE
+                ohe_val = ohe_m.group(1) if ohe_m else NOT_FOUND_VALUE
+                tvu_val = tvu_m.group(1) if tvu_m else NOT_FOUND_VALUE
+                ann_str = " ; ".join(context_lines[:5])
 
             records.append(
                 EngineeringLevelCrossingRecord(
@@ -995,8 +1104,50 @@ class EngineeringDrawingAgent:
         self,
         evidence: List[Dict[str, Any]],
         signal_dirs: Dict[str, str],
+        subtables: Optional[List[Dict[str, Any]]] = None,
     ) -> List[EngineeringSignalRecord]:
-        """Extracts individual signals and links chainage ONLY on direct spatial evidence."""
+        """Extracts individual signals from BOTH structured Signal Location tables and spatial callouts."""
+        table_signals: Dict[str, EngineeringSignalRecord] = {}
+        for st in subtables or []:
+            raw_rows = st.get("raw_pdfplumber_rows") or []
+            if len(raw_rows) < 2:
+                continue
+            hdr_idx = next(
+                (
+                    i for i, r in enumerate(raw_rows[:3])
+                    if any("SIGNAL" in str(c or "").upper() and "ID" in str(c or "").upper() for c in r)
+                    and any(k in " ".join(str(c or "") for c in r).upper() for k in ("TYPE", "DIRECTION", "CHAINAGE", "TRACK", "OHE"))
+                ),
+                -1,
+            )
+            if hdr_idx < 0:
+                continue
+            hdrs = [" ".join(str(c or "").split()).upper() for c in raw_rows[hdr_idx]]
+            for r in raw_rows[hdr_idx + 1:]:
+                cells = [" ".join(str(c or "").split()) for c in r]
+                if not any(cells):
+                    continue
+                rmap = {hdrs[i]: cells[i] for i in range(min(len(hdrs), len(cells)))}
+                sid = next((v.strip().upper() for k, v in rmap.items() if "SIGNAL" in k and "ID" in k and v), "")
+                if not sid or not self.SIGNAL_TOKEN_RE.fullmatch(sid):
+                    continue
+                s_type = next((v.strip() for k, v in rmap.items() if "TYPE" in k and v), NOT_FOUND_VALUE)
+                s_dir = next((v.strip().upper() for k, v in rmap.items() if "DIR" in k and v), NOT_FOUND_VALUE)
+                s_ch = next((v.strip() for k, v in rmap.items() if "CHAIN" in k and v), NOT_FOUND_VALUE)
+                s_trk = next((v.strip() for k, v in rmap.items() if ("TRACK" in k or "LINE" in k) and v), NOT_FOUND_VALUE)
+                s_ohe = next((v.strip() for k, v in rmap.items() if "OHE" in k and v), "")
+                table_signals[sid] = EngineeringSignalRecord(
+                    signal_id=sid,
+                    signal_category=s_type,
+                    signal_direction="DN" if s_dir == "DOWN" else s_dir,
+                    associated_line=s_trk,
+                    associated_chainage=s_ch,
+                    associated_annotations=f"OHE: {s_ohe}" if s_ohe else f"{s_type} on {s_trk}",
+                    page_number=int(st.get("page", 1)),
+                    confidence=0.98,
+                    verification_status="valid",
+                )
+
         # Collect anchor boxes containing valid signal tokens outside plain English words
         cand_map: Dict[str, List[Dict[str, Any]]] = {}
         chainage_boxes = [
@@ -1012,12 +1163,21 @@ class EngineeringDrawingAgent:
                 # Filter out random OCR noise like S101/C25/S250 inside dates/years/lengths
                 if re.fullmatch(r"[SC]\d{3,}", sid):
                     continue
-                if re.fullmatch(r"[SC](?:0|1[01579]|2[0-9]|4[0234589]|5\d|6\d|7\d|8\d|9\d)", sid) and sid not in signal_dirs:
+                if re.fullmatch(r"[SC](?:0|1[01579]|2[0-9]|4[0234589]|5\d|6\d|7\d|8\d|9\d)", sid) and sid not in signal_dirs and sid not in table_signals:
                     continue
                 cand_map.setdefault(sid, []).append(b)
 
         signals: List[EngineeringSignalRecord] = []
-        for sid, boxes in sorted(cand_map.items()):
+        all_sids = sorted(set(list(cand_map.keys()) + list(table_signals.keys())))
+        for sid in all_sids:
+            if sid in table_signals:
+                ts = table_signals[sid]
+                boxes = cand_map.get(sid) or []
+                if boxes and ts.position_bbox is None:
+                    ts.position_bbox = _bbox_from_item(max(boxes, key=lambda item: float(item.get("confidence", 0.0))))
+                signals.append(ts)
+                continue
+            boxes = cand_map[sid]
             best = max(boxes, key=lambda item: float(item.get("confidence", 0.0)))
             direction = signal_dirs.get(sid) or signal_dirs.get(re.sub(r"[A-D]\d?$", "", sid), NOT_FOUND_VALUE)
             if direction == NOT_FOUND_VALUE:

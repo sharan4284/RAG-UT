@@ -26,6 +26,7 @@ from app.models.database_models import (
     ExcelWorkbookConnection,
     ExtractedData,
     MicrosoftOAuthConnection,
+    ProcessingJob,
     SyncDestinationStatus,
     UserSettings,
 )
@@ -184,22 +185,36 @@ class UnifiedSyncManager:
                 user_cfg=cfg,
             )
 
-        # Keep Document.sync_status / sync_error consistent with the latest verified sync outcome
+        # Keep Document.sync_status / sync_error AND latest ProcessingJob.sync_status consistent
         online_res = results.get("online")
         desktop_res = results.get("desktop")
+        new_doc_sync = None
+        new_doc_err = None
         if online_res and online_res.get("status") == "SYNCED" and online_res.get("verified"):
-            doc.sync_status = "synchronized"
-            doc.sync_error = None
-            doc.last_synced_at = datetime.now(timezone.utc)
-            await db.commit()
+            new_doc_sync = "synchronized"
+            new_doc_err = None
         elif online_res and online_res.get("status") == "FAILED":
-            doc.sync_status = "failed"
-            doc.sync_error = online_res.get("error") or "Microsoft Excel Online synchronization failed."
-            await db.commit()
+            new_doc_sync = "failed"
+            new_doc_err = online_res.get("error") or "Microsoft Excel Online synchronization failed."
         elif desktop_res and desktop_res.get("status") == "SYNCED" and desktop_res.get("verified") and not online_res:
-            doc.sync_status = "synchronized"
-            doc.sync_error = None
-            doc.last_synced_at = datetime.now(timezone.utc)
+            new_doc_sync = "synchronized"
+            new_doc_err = None
+
+        if new_doc_sync is not None:
+            doc.sync_status = new_doc_sync
+            doc.sync_error = new_doc_err
+            if new_doc_sync == "synchronized":
+                doc.last_synced_at = datetime.now(timezone.utc)
+            latest_job = (
+                await db.execute(
+                    select(ProcessingJob)
+                    .where(ProcessingJob.document_id == document_id)
+                    .order_by(ProcessingJob.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if latest_job is not None:
+                latest_job.sync_status = new_doc_sync
             await db.commit()
 
         return {

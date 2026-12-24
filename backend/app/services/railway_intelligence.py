@@ -55,6 +55,33 @@ def _safe(val: Any, fallback: str = NOT_FOUND) -> str:
     return s
 
 
+def _clean_lc_class(raw: Any) -> str:
+    s = _safe(raw)
+    if s == NOT_FOUND:
+        return s
+    # Remove stray/unmatched single or double quotes around class labels like 'B2' CLASS or B2' CLASS
+    s = s.replace('"', "").replace("'", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _clean_track_label(raw: Any) -> str:
+    s = _safe(raw)
+    if s == NOT_FOUND:
+        return s
+    # If a full callout line leaked into track_ref, extract the concise track line phrase only
+    if len(s) > 36 or re.search(r"\b(?:SIG|CH|HASSDAC|SSDAC|MSDAC|AXLE|OHE|CSL)\b", s, re.I):
+        m = re.search(
+            r"\b((?:UP|DN|DOWN|COMMON)?\s*(?:MAIN|LOOP|GOODS|PASSENGER|STABLING|SIDING)\s*(?:LINE)?(?:\s*(?:NO\.?\s*)?\d+)?)\b",
+            s,
+            re.I,
+        )
+        if m:
+            cleaned = re.sub(r"\s+", " ", m.group(1)).strip().upper()
+            if cleaned:
+                return cleaned
+    return s
+
+
 def _parse_chainage_meters(raw: str) -> Optional[float]:
     if not raw or raw == NOT_FOUND:
         return None
@@ -75,7 +102,7 @@ class RailwaySignallingIntelligenceEngine:
     )
     AXLE_CONTEXT_RE = re.compile(r"\b(?:axle\s*counter|ssdac|msdac|hassdac|dpac|evac|bpac|ac\s*section)\b", re.IGNORECASE)
     POINT_MACHINE_RE = re.compile(
-        r"\b((?:E?PM|IRS[-\s]*PM|POINT\s*(?:M/C|MACHINE)|CLAMP\s*LOCK)[-\s:#]*[0-9A-Z]{1,6})\b",
+        r"\b((?:E?PM|IRS[-\s]*PM|CLAMP\s*LOCK)[-\s:#]*[0-9]+[A-Z]?|(?:POINT\s*(?:M/C|MACHINE)\s*(?:NO\.?\s*)?)(?:E?PM[-\s]*)?[0-9]+[A-Z]?)\b",
         re.IGNORECASE,
     )
     OVERLAP_RE = re.compile(r"\b((?:SIGNAL\s*)?OVERLAP\s*[:=]?\s*\d{2,4}\s*M|\bO/?V\s*[:=]?\s*\d{2,4}\s*M)\b", re.IGNORECASE)
@@ -88,24 +115,29 @@ class RailwaySignallingIntelligenceEngine:
     @classmethod
     def classify_railway_subtype(cls, text: str, filename: str = "") -> str:
         blob = f"{filename} {text[:4500]}".lower()
-        if any(k in blob for k in ("ei sip", "signal interlocking plan", "interlocking plan", "sip.")):
-            return "Signal Interlocking Plan (EI SIP)"
-        if "electronic interlocking" in blob or re.search(r"\bei\s+(?:plan|scheme|arrangement)\b", blob):
-            return "Electronic Interlocking (EI) Plan"
-        if any(k in blob for k in ("yard layout", "station yard", "remodeling of", "remodelling of", "yard plan")):
-            return "Station Yard Layout Plan"
+        # Check specific specialized schedule/plan subtypes BEFORE generic "ei sip" / "sip."
+        if any(k in blob for k in ("route control chart", "control table", "selection table")):
+            return "Route Control Chart"
         if "signal location plan" in blob or "location plan" in blob:
             return "Signal Location Plan"
-        if "route control chart" in blob or "control table" in blob or "selection table" in blob:
-            return "Route Control Chart"
         if "point and crossing" in blob or "point & crossing" in blob:
             return "Point and Crossing Plan"
         if "track circuit plan" in blob or "bonding plan" in blob or "insulation plan" in blob:
             return "Track Circuit Plan"
-        if "axle counter" in blob or "ssdac" in blob or "msdac" in blob or "hassdac" in blob:
+        if "axle counter plan" in blob or (
+            any(k in blob for k in ("axle counter", "ssdac", "msdac", "hassdac"))
+            and "ei sip" not in blob
+            and "signal interlocking plan" not in blob
+        ):
             return "Axle Counter Plan"
-        if "level crossing plan" in blob or "l-xing plan" in blob or "lc gate plan" in blob:
+        if "level crossing plan" in blob or "l-xing plan" in blob or "lc gate plan" in blob or "l-xing interlocking" in blob:
             return "Level Crossing Plan"
+        if any(k in blob for k in ("yard layout", "station yard", "remodeling of", "remodelling of", "yard plan")):
+            return "Station Yard Layout Plan"
+        if any(k in blob for k in ("ei sip", "signal interlocking plan", "interlocking plan", "sip.")):
+            return "Signal Interlocking Plan (EI SIP)"
+        if "electronic interlocking" in blob or re.search(r"\bei\s+(?:plan|scheme|arrangement)\b", blob):
+            return "Electronic Interlocking (EI) Plan"
         if "aspect" in blob and ("indication" in blob or "diagram" in blob or "control chart" in blob):
             return "Signal Aspect & Indication Diagram"
         if "s&t" in blob or "signalling and telecommunication" in blob or "signaling and telecommunication" in blob:
@@ -148,6 +180,56 @@ class RailwaySignallingIntelligenceEngine:
         existing_hits = 0
         dismantle_hits = 0
 
+        # 0. Structured bordered table extraction for Axle Counters first (highest fidelity)
+        ac_generic_only = {"AC", "A.C", "A.C.", "SSDAC", "MSDAC", "HASSDAC", "DPAC", "EVAC", "BPAC", "UFSBI", "SSDAC/MSDAC", "MSDAC/SSDAC"}
+        def _ac_dedup_key(eid: str) -> str:
+            # Collapse OCR confusion between trailing 'I'/'L' and '1', 'O' and '0' in short equipment IDs
+            k = re.sub(r"[^A-Z0-9]", "", eid.upper())
+            if re.search(r"[0-9]", k) or k.endswith(("I", "L")):
+                return k.replace("I", "1").replace("L", "1").replace("O", "0")
+            return k
+
+        subtables_src = (eng_report_dict or {}).get("subtables") or []
+        for st in subtables_src:
+            raw_rows = st.get("raw_pdfplumber_rows") or []
+            if len(raw_rows) < 2:
+                continue
+            hdr_idx = next(
+                (i for i, r in enumerate(raw_rows[:3]) if any("EQUIPMENT" in str(c or "").upper() for c in r) and any("SYSTEM" in str(c or "").upper() or "SECTION" in str(c or "").upper() or "TRACK" in str(c or "").upper() for c in r)),
+                -1,
+            )
+            if hdr_idx < 0:
+                continue
+            hdrs = [" ".join(str(c or "").split()).upper() for c in raw_rows[hdr_idx]]
+            for r in raw_rows[hdr_idx + 1:]:
+                cells = [" ".join(str(c or "").split()) for c in r]
+                if not any(cells):
+                    continue
+                rmap = {hdrs[i]: cells[i] for i in range(min(len(hdrs), len(cells)))}
+                eq_id = next((v.strip().upper() for k, v in rmap.items() if "EQUIPMENT" in k and v), "")
+                if not eq_id or eq_id in ac_generic_only:
+                    continue
+                dk = _ac_dedup_key(eq_id)
+                if dk in seen_ac:
+                    continue
+                seen_ac.add(dk)
+                sys_type = next((v.strip() for k, v in rmap.items() if "TYPE" in k or "SYSTEM" in k), "Axle Counter")
+                sec_name = next((v.strip() for k, v in rmap.items() if "SECTION" in k and v), eq_id)
+                trk_name = _clean_track_label(next((v.strip() for k, v in rmap.items() if "TRACK" in k and v), NOT_FOUND))
+                st_val = next((v.strip() for k, v in rmap.items() if "STATUS" in k and v), "")
+                axle_counters.append({
+                    "equipment_id": eq_id,
+                    "equipment_type": f"Axle Counter ({sys_type})" if sys_type and "AXLE" not in sys_type.upper() else (sys_type or "Axle Counter"),
+                    "section_id": sec_name,
+                    "associated_track": trk_name,
+                    "start_location": st_val or NOT_FOUND,
+                    "end_location": NOT_FOUND,
+                    "original_text": " | ".join(c for c in cells if c)[:180],
+                    "page_number": int(st.get("page", 1) or 1),
+                    "confidence": 0.98,
+                    "verification_status": "VERIFIED",
+                })
+
         for b in evidence_boxes or []:
             txt = str(b.get("text") or "").strip()
             if not txt:
@@ -163,24 +245,35 @@ class RailwaySignallingIntelligenceEngine:
             if cls.DISMANTLE_RE.search(txt):
                 dismantle_hits += 1
 
-            # Axle counters (require explicit AC/SSDAC/MSDAC/HASSDAC/DPAC/BPAC token)
+            # Axle counters (require explicit hyphenated/numbered equipment ID, never bare family/title tokens)
             if cls.AXLE_CONTEXT_RE.search(txt):
                 for m in cls.AXLE_COUNTER_RE.finditer(txt):
-                    eq_id = re.sub(r"\s+", "-", m.group(1).strip().upper())
-                    if eq_id in ("AC", "A.C", "A.C.") or len(eq_id) < 3 or eq_id in seen_ac:
+                    eq_id = re.sub(r"\s+", "-", m.group(1).strip().upper()).strip("-/")
+                    if eq_id in ac_generic_only or len(eq_id) < 4:
                         continue
-                    seen_ac.add(eq_id)
+                    # Reject generic "<FAMILY>/<FAMILY>" or words without digits/hyphenated suffix
+                    if "/" in eq_id and not re.search(r"\d", eq_id):
+                        continue
+                    if not ("-" in eq_id or re.search(r"\d", eq_id)):
+                        continue
+                    dk = _ac_dedup_key(eq_id)
+                    if dk in seen_ac:
+                        continue
+                    seen_ac.add(dk)
                     eq_type = "Axle Counter"
                     for tag in ("HASSDAC", "MSDAC", "SSDAC", "DPAC", "EVAC", "BPAC", "UFSBI"):
                         if tag in eq_id:
                             eq_type = f"Axle Counter ({tag})"
                             break
+                    # Extract clean track name if present on the same line
+                    trk_hint = _clean_track_label(txt) if re.search(r"\b(?:MAIN|LOOP|SIDING)\b", txt, re.I) else NOT_FOUND
+                    ch_m = re.search(r"\bCH\.?\s*[:.]?\s*(\d+(?:\.\d+)?\s*(?:KM|M))\b", txt, re.I)
                     axle_counters.append({
                         "equipment_id": eq_id,
                         "equipment_type": eq_type,
                         "section_id": eq_id,
-                        "associated_track": NOT_FOUND,
-                        "start_location": loc_str,
+                        "associated_track": trk_hint,
+                        "start_location": f"CH {ch_m.group(1)}" if ch_m else loc_str,
                         "end_location": NOT_FOUND,
                         "original_text": txt[:180],
                         "page_number": page,
@@ -395,7 +488,10 @@ class RailwaySignallingIntelligenceEngine:
         subtype = (classification or {}).get("railway_doc_subtype") or cls.classify_railway_subtype(
             combined_text, str(graph_dict.get("filename") or "")
         )
-        extras = cls.extract_signalling_extras(evidence, page_metrics, eng_report_dict=eng_report_dict)
+        eng_with_subtables = dict(eng_report_dict or {})
+        if ip.get("subtables") and "subtables" not in eng_with_subtables:
+            eng_with_subtables["subtables"] = ip.get("subtables")
+        extras = cls.extract_signalling_extras(evidence, page_metrics, eng_report_dict=eng_with_subtables)
 
         enriched["railway_doc_subtype"] = subtype
         enriched["color_interpretation_notice"] = COLOR_NOTICE
@@ -977,26 +1073,40 @@ class RailwaySignallingIntelligenceEngine:
         for g in graphs:
             fn = str(g.get("filename") or "")
             pm_map = {_norm(pm["machine_id"]): pm for pm in g.get("point_machines") or []}
+            attached_pms = set()
             for p in (g.get("categorized_tables") or {}).get("point_information") or []:
                 pt_count += 1
                 pid = _safe(p.get("component_id"))
+                pm_val = _safe(p.get("point_machine"))
+                if pm_val != NOT_FOUND:
+                    attached_pms.add(_norm(pm_val))
+                    m_pm_num = re.search(r"(\d{3}[AB]?)", pm_val.upper())
+                    if m_pm_num:
+                        attached_pms.add(m_pm_num.group(1))
                 _push(
                     CONSOLIDATED_9_SHEETS[3], "Points and Crossings", f"PT {pid}", _safe(p.get("track_ref")),
                     {
                         "Point Number": pid,
-                        "Point Type": "Turnout / Crossover" if p.get("has_turnout_geometry") else "Point Reference",
-                        "Track Association": _safe(p.get("track_ref")),
-                        "Direction": NOT_FOUND,
-                        "Chainage": NOT_FOUND,
-                        "Related Signals": NOT_FOUND,
-                        "Related Routes": NOT_FOUND,
+                        "Point Type": _safe(p.get("crossing_angle")) if p.get("crossing_angle") and p.get("crossing_angle") != NOT_FOUND else ("Turnout / Crossover" if p.get("has_turnout_geometry") else "Point Reference"),
+                        "Track Association": _clean_track_label(p.get("track_ref")),
+                        "Direction": _safe(p.get("direction")),
+                        "Chainage": _safe(p.get("chainage")),
+                        "Related Signals": pm_val,
+                        "Related Routes": _safe(p.get("status")),
                         "Source Reference": f"{fn} · P{p.get('page_number', 1)}",
                     },
                     conf=p.get("confidence", 0.85),
                     status="valid" if p.get("verification_status") == "VERIFIED" else "needs_review",
                     page=p.get("page_number", 1),
                 )
-            for pm in pm_map.values():
+            for pm_k, pm in pm_map.items():
+                if pm_k in attached_pms:
+                    continue
+                m_k_num = re.search(r"(\d{3}[AB]?)", pm["machine_id"].upper())
+                if m_k_num and m_k_num.group(1) in attached_pms:
+                    continue
+                if pm["machine_id"].upper() == "CLAMP LOCK PM" and attached_pms:
+                    continue
                 pt_count += 1
                 _push(
                     CONSOLIDATED_9_SHEETS[3], "Points and Crossings", pm["machine_id"], pm["point_type"],
@@ -1031,11 +1141,11 @@ class RailwaySignallingIntelligenceEngine:
                     CONSOLIDATED_9_SHEETS[4], "Track Circuits & Axle Counters", tc["component_id"], "Track Circuit",
                     {
                         "Equipment ID": _safe(tc.get("component_id")),
-                        "Equipment Type": "Track Circuit",
+                        "Equipment Type": _safe(tc.get("tc_type"), "Track Circuit"),
                         "Section Identification": _safe(tc.get("component_id")),
-                        "Associated Track": _safe(tc.get("track_ref")),
-                        "Start Location": NOT_FOUND,
-                        "End Location": NOT_FOUND,
+                        "Associated Track": _clean_track_label(tc.get("track_ref")),
+                        "Start Location": _safe(tc.get("start_ch")),
+                        "End Location": _safe(tc.get("end_ch")),
                         "Related Signals": NOT_FOUND,
                         "Source Reference": f"{fn} · P{tc.get('page_number', 1)}",
                     },
@@ -1049,7 +1159,7 @@ class RailwaySignallingIntelligenceEngine:
                         "Equipment ID": ac["equipment_id"],
                         "Equipment Type": ac["equipment_type"],
                         "Section Identification": ac.get("section_id", ac["equipment_id"]),
-                        "Associated Track": _safe(ac.get("associated_track")),
+                        "Associated Track": _clean_track_label(ac.get("associated_track")),
                         "Start Location": _safe(ac.get("start_location")),
                         "End Location": _safe(ac.get("end_location")),
                         "Related Signals": NOT_FOUND,
@@ -1076,11 +1186,11 @@ class RailwaySignallingIntelligenceEngine:
                     {
                         "Route ID": _safe(r.get("component_id")),
                         "Entry Signal": _safe(r.get("source_signal")),
-                        "Exit Signal": NOT_FOUND,
+                        "Exit Signal": _safe(r.get("exit_signal")),
                         "Associated Track": _safe(r.get("direction")),
                         "Required Points": _safe(r.get("points_conditions")),
-                        "Track Circuit Conditions": NOT_FOUND,
-                        "Overlap Information": _safe(r.get("original_text")) if "OVERLAP" in str(r.get("original_text") or "").upper() else ov_text,
+                        "Track Circuit Conditions": _safe(r.get("track_circuits")),
+                        "Overlap Information": _safe(r.get("overlap")) if r.get("overlap") and r.get("overlap") != NOT_FOUND else (_safe(r.get("original_text")) if "OVERLAP" in str(r.get("original_text") or "").upper() else ov_text),
                         "Interlocking Reference": _safe(g.get("drawing_number")),
                         "Verification Status": r.get("verification_status", NEEDS_VERIFICATION),
                     },
@@ -1089,6 +1199,9 @@ class RailwaySignallingIntelligenceEngine:
                     page=r.get("page_number", 1),
                 )
             for ch in g.get("relationship_chains") or []:
+                # Emit chain rows only when linked to an actual route/point/TC (avoid blank NOT FOUND spam)
+                if ch["relationship_status"] != UNVERIFIED and ch.get("routes") == NOT_FOUND and ch.get("points") == NOT_FOUND and ch.get("track_circuits_or_ac") == NOT_FOUND:
+                    continue
                 if ch["relationship_status"] != UNVERIFIED or rt_count == 0:
                     rt_count += 1
                     _push(
@@ -1123,16 +1236,22 @@ class RailwaySignallingIntelligenceEngine:
             for lc in (g.get("categorized_tables") or {}).get("level_crossing_information") or []:
                 lc_count += 1
                 nv = str(lc.get("normalized_value") or "")
-                lc_cls = nv.split("(", 1)[-1].rstrip(")") if "(" in nv else NOT_FOUND
+                lc_cls = _clean_lc_class(nv.split("(", 1)[-1].rstrip(")")) if "(" in nv else NOT_FOUND
+                orig_lc = str(lc.get("original_text") or "")
+                il_stat = NEEDS_VERIFICATION
+                if re.search(r"\bNON[-\s]*INTERLOCKED\b", orig_lc, re.I):
+                    il_stat = "NON-INTERLOCKED"
+                elif re.search(r"\bINTERLOCKED\b", orig_lc, re.I):
+                    il_stat = "INTERLOCKED"
                 _push(
                     CONSOLIDATED_9_SHEETS[6], "Level Crossings", lc["component_id"], nv,
                     {
                         "Crossing Number": _safe(lc.get("component_id")),
                         "Chainage": _safe(lc.get("chainage")),
-                        "Classification": _safe(lc_cls),
+                        "Classification": lc_cls,
                         "Category": _safe(lc.get("tvu")),
                         "Associated Station": stn,
-                        "Interlocking Status": NEEDS_VERIFICATION,
+                        "Interlocking Status": il_stat,
                         "Remarks": _safe(lc.get("km_reference")),
                         "Source Reference": f"{fn} · P{lc.get('page_number', 1)}",
                     },

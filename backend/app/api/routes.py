@@ -1618,6 +1618,7 @@ async def sync_consolidated_railway_to_excel_online(
             total_skipped += int(res.get("duplicates_skipped", 0))
             if not res.get("verified"):
                 all_verified = False
+                errors.append(f"{tab_name}: {res.get('verification_details') or 'read-back verification did not pass'}")
         except Exception as exc:
             all_verified = False
             errors.append(f"{tab_name}: {exc}")

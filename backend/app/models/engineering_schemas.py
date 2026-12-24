@@ -100,8 +100,11 @@ class SignalAspectChartEntry(BaseModel):
 class EngineeringRouteRecord(BaseModel):
     route_id: str
     source_signal: str = NOT_FOUND_VALUE
+    exit_signal: str = NOT_FOUND_VALUE
     destination_or_overlap: str = NOT_FOUND_VALUE
     points_and_conditions: str = NOT_FOUND_VALUE
+    track_circuits: str = NOT_FOUND_VALUE
+    overlap: str = NOT_FOUND_VALUE
     related_chart_ref: str = NOT_FOUND_VALUE
     section_mapping: str = NOT_FOUND_VALUE
     page_number: int = 1

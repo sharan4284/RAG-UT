@@ -778,20 +778,32 @@ class SpecializedDomainExtractor:
             full_text, re.IGNORECASE,
         )
         due_dt_m = re.search(r"(?:Due\s*Date|Payment\s*Due)\s*[:\-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", full_text, re.IGNORECASE)
-        vendor_m = re.search(r"(?:Vendor|Supplier|Sold\s*By|Merchant|Issuer|Billed\s*By|From)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
-        customer_m = re.search(r"(?:Bill\s*To|Customer|Client|Billed\s*To)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]{3,60})", full_text, re.IGNORECASE)
-        sub_m = re.search(r"(?:Sub[\-\s]?Total)\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
-        tax_m = re.search(r"(?:Tax|GST|VAT|CGST|SGST|IGST)(?:\s*\([^)]+\))?\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
-        tot_m = re.search(r"(?:Grand\s*Total|Total\s*Amount|Amount\s*Due|Balance\s*Due|Net\s*Payable|Total)\s*[:\-]?\s*([$€£₹]?\s*[0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        vendor_m = re.search(
+            r"(?:Vendor|Supplier|Sold\s*By|Merchant|Issuer|Billed\s*By|From)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]+?)(?=\s{2,}|\bGSTIN\b|\bVAT\b|\bPAN\b|\bInvoice\b|\bBill\b|\bDate\b|\n|$)",
+            full_text,
+            re.IGNORECASE,
+        )
+        customer_m = re.search(
+            r"(?:Bill\s*To|Customer|Client|Billed\s*To)\s*[:\-]\s*([A-Za-z0-9 &.,'\-]+?)(?=\s{2,}|\bGSTIN\b|\bVAT\b|\bInvoice\b|\bDue\b|\n|$)",
+            full_text,
+            re.IGNORECASE,
+        )
+        gstin_m = re.search(r"\bGSTIN\s*[:\-]?\s*([A-Z0-9]{10,18})\b", full_text, re.IGNORECASE)
+        sub_m = re.search(r"(?:Sub[\-\s]?Total)\s*[:\-]?\s*(?:Rs\.?|INR|[$€£₹])?\s*([0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        tax_m = re.search(r"(?:Tax|GST|VAT|CGST|SGST|IGST)(?:\s*\([^)]+\))?\s*[:\-]?\s*(?:Rs\.?|INR|[$€£₹])?\s*([0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        tot_m = re.search(r"(?:Grand\s*Total|Total\s*Amount|Amount\s*Due|Balance\s*Due|Net\s*Payable)\s*[:\-]?\s*(?:Rs\.?|INR|[$€£₹])?\s*([0-9,]+\.\d{2})", full_text, re.IGNORECASE)
+        if not tot_m:
+            tot_m = re.search(r"(?<!Sub[\-\s])(?<!Sub)\bTotal\s*[:\-]?\s*(?:Rs\.?|INR|[$€£₹])?\s*([0-9,]+\.\d{2})", full_text, re.IGNORECASE)
 
         inv_no = inv_no_m.group(1).strip() if inv_no_m else ""
         inv_date = inv_dt_m.group(1).strip() if inv_dt_m else ""
         due_date = due_dt_m.group(1).strip() if due_dt_m else ""
-        vendor = vendor_m.group(1).strip().split("\n")[0] if vendor_m else ""
-        customer = customer_m.group(1).strip().split("\n")[0] if customer_m else ""
-        subtotal = sub_m.group(1).strip() if sub_m else ""
-        tax_amt = tax_m.group(1).strip() if tax_m else ""
-        grand_total = tot_m.group(1).strip() if tot_m else ""
+        vendor = vendor_m.group(1).strip().split("\n")[0].strip() if vendor_m else ""
+        customer = customer_m.group(1).strip().split("\n")[0].strip() if customer_m else ""
+        gstin = gstin_m.group(1).strip() if gstin_m else ""
+        subtotal = sub_m.group(1).replace(",", "").strip() if sub_m else ""
+        tax_amt = tax_m.group(1).replace(",", "").strip() if tax_m else ""
+        grand_total = tot_m.group(1).replace(",", "").strip() if tot_m else ""
 
         line_tokens = (
             "qty", "quantity", "hrs", "hours", "units", "amount", "price", "total",
@@ -817,6 +829,12 @@ class SpecializedDomainExtractor:
                         row_map["Vendor"] = vendor
                     if inv_date and not any("date" in k.lower() for k in row_map):
                         row_map["Invoice Date"] = inv_date
+                    if due_date and "Due Date" not in row_map:
+                        row_map["Due Date"] = due_date
+                    if customer and "Bill To" not in row_map:
+                        row_map["Bill To"] = customer
+                    if gstin and "GSTIN" not in row_map:
+                        row_map["GSTIN"] = gstin
 
                     v_status = "valid"
                     v_note = None
@@ -882,6 +900,41 @@ class SpecializedDomainExtractor:
                         "validation_note": v_note,
                         "structured_row": srow,
                     })
+
+        # Append Subtotal / GST / Grand Total summary rows so totals are ALWAYS present on the primary invoice sheet
+        if records and (subtotal or tax_amt or grand_total):
+            base_hdr_cols = {
+                **({"Invoice Number": inv_no} if inv_no else {}),
+                **({"Invoice Date": inv_date} if inv_date else {}),
+                **({"Due Date": due_date} if due_date else {}),
+                **({"Vendor": vendor} if vendor else {}),
+                **({"Bill To": customer} if customer else {}),
+                **({"GSTIN": gstin} if gstin else {}),
+            }
+            desc_col = next(
+                (k for k in (records[0].get("structured_row") or {}).keys() if any(t in k.lower() for t in ("item", "desc", "particular"))),
+                "Item Description",
+            )
+            amt_col = next(
+                (k for k in (records[0].get("structured_row") or {}).keys() if any(t in k.lower() for t in ("amount", "total")) and "sub" not in k.lower() and "tax" not in k.lower()),
+                "Amount",
+            )
+            for label, val in (("Subtotal", subtotal), ("GST / Tax", tax_amt), ("Total Amount", grand_total)):
+                if not val:
+                    continue
+                srow = {**base_hdr_cols, desc_col: label, amt_col: val}
+                records.append({
+                    "category": "Invoice Summary",
+                    "field_name": label,
+                    "value": f"{label}: {val}",
+                    "unit": "Currency",
+                    "confidence": 0.96,
+                    "page_number": records[-1].get("page_number", 1),
+                    "source_type": "table",
+                    "validation_status": "valid",
+                    "validation_note": None,
+                    "structured_row": srow,
+                })
 
         # Single-page receipt / invoice summary fallback when no line-item rows matched
         if not records and (inv_no or grand_total or vendor):

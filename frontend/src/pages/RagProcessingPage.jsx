@@ -130,7 +130,11 @@ export default function RagProcessingPage() {
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Total Stored Vectors</div>
-          <div className="kpi-value">{health?.rag_engine?.indexed_vectors ?? 0}</div>
+          <div className="kpi-value">
+            {health?.rag_engine?.indexed_vectors >= 0
+              ? health.rag_engine.indexed_vectors
+              : (health?.rag_engine?.status === 'READY' ? 'Ready' : '—')}
+          </div>
           <div className="kpi-sub">Persistent across server restarts</div>
         </div>
         <div className="kpi-card">

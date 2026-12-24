@@ -1321,10 +1321,22 @@ class RagDocumentEngine:
             if not hits:
                 llm_summary = "No matching document evidence found in the vector index for that query."
             else:
-                top_snippets = [
-                    f"[Page {h['page_number']} · {h['chunk_type']} · cos={h['cosine_score']}] {h['content'].splitlines()[-1][:180]}"
-                    for h in hits[:3]
-                ]
+                q_tokens = {tok for tok in re.findall(r"[a-z0-9]{2,}", query_text.lower()) if tok not in {"the", "and", "for", "with", "what", "show", "list", "all", "are", "was", "from", "this", "that", "how"}}
+                top_snippets = []
+                for h in hits[:3]:
+                    lines = [ln.strip() for ln in str(h.get("content") or "").splitlines() if ln.strip() and not ln.strip().startswith("Document:")]
+                    if lines:
+                        def _line_score(ln: str) -> tuple:
+                            ll = ln.lower()
+                            hits_n = sum(1 for t in q_tokens if t in ll)
+                            is_hdr = 1 if ll.startswith(("columns:", "headers:", "page:", "section:")) else 0
+                            has_data = 1 if any(ch.isdigit() for ch in ln) or ":" in ln or "|" in ln else 0
+                            return (hits_n, -is_hdr, has_data, min(len(ln), 200))
+                        ranked = sorted(lines, key=_line_score, reverse=True)
+                        best_lines = " | ".join(ranked[:2])[:260]
+                    else:
+                        best_lines = str(h.get("content") or "")[:220]
+                    top_snippets.append(f"[Page {h['page_number']} · {h['chunk_type']} · cos={h['cosine_score']}] {best_lines}")
                 llm_summary = "Grounded Evidence Summary:\n" + "\n".join(top_snippets)
 
         db_session.add(RagRetrievalLog(
