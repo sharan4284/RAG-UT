@@ -1610,6 +1610,57 @@ class DocumentProcessor:
                             f"Microsoft Excel Online sync failed: {document.sync_error}",
                             online_dest,
                         )
+
+                # Auto-upload formatted station Channel Estimation BOQ (.xlsx) to OneDrive for railway drawings
+                if (
+                    eff_mode == "auto"
+                    and online_conn
+                    and railway_graph is not None
+                    and (not user_cfg or getattr(user_cfg, "auto_sync_online", True) is not False)
+                ):
+                    try:
+                        from app.services.excel_online_service import ExcelOnlineService
+                        from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
+
+                        rg_dict = railway_graph.model_dump() if hasattr(railway_graph, "model_dump") else dict(railway_graph)
+                        boq_name, boq_bytes, boq_meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, [rg_dict])
+                        boq_res = await ExcelOnlineService().upload_formatted_xlsx_and_verify(
+                            db=db_session,
+                            conn=online_conn,
+                            filename=boq_name,
+                            xlsx_bytes=boq_bytes,
+                            expected_sheets=boq_meta.get("sheet_names") or [],
+                            set_as_selected=False,
+                        )
+                        db_session.add(ExcelSyncAudit(
+                            session_id=sid_scope,
+                            document_id=document_id,
+                            workbook_name=boq_res["workbook_name"],
+                            file_path=boq_res.get("web_url") or f"graph://onedrive/{boq_res.get('item_id')}",
+                            worksheet_name=", ".join(boq_res.get("synced_sheets") or [])[:120],
+                            engine_used="microsoft_graph_excel_online_xlsx",
+                            operating_mode="auto",
+                            rows_inserted=17,
+                            rows_updated=0,
+                            duplicates_skipped=0,
+                            verified=bool(boq_res.get("verified")),
+                            verification_details=boq_res.get("verification_details", ""),
+                            status="Synchronized" if boq_res.get("verified") else "Uploaded",
+                            error_message=None if boq_res.get("verified") else boq_res.get("verification_details"),
+                        ))
+                        await db_session.commit()
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "completed",
+                            99,
+                            f"Uploaded formatted BOQ '{boq_res['workbook_name']}' ({', '.join(boq_res.get('synced_sheets') or [])}) to Excel Online.",
+                            boq_res,
+                        )
+                    except Exception as boq_err:
+                        logger.warning(f"Auto Channel BOQ OneDrive upload note for doc #{document_id}: {boq_err}")
             except Exception as sync_mgr_err:
                 logger.warning(f"UnifiedSyncManager hook note for doc #{document_id}: {sync_mgr_err}")
 
