@@ -1180,9 +1180,109 @@ async def get_document_railway_graph(
         from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
         graph = json.loads(graph_path.read_text(encoding="utf-8"))
         graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
+        graph["verification_summary"] = RailwaySignallingIntelligenceEngine.compute_verification_summary(graph)
         return {"available": True, "document_id": document_id, "graph": graph}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read railway graph: {exc}")
+
+
+@router.post("/documents/{document_id}/railway-graph/verify-item")
+async def verify_railway_graph_item(
+    document_id: int,
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Records a human engineer's VERIFIED / NEEDS VERIFICATION / REJECTED review for one railway graph item."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
+    if not graph_path.exists():
+        raise HTTPException(status_code=404, detail="Railway graph data not found for this document.")
+
+    reviewer_name = str(payload.get("reviewer_name") or "").strip()
+    reviewer_designation = str(payload.get("reviewer_designation") or "").strip()
+    if not reviewer_name or not reviewer_designation:
+        raise HTTPException(status_code=400, detail="reviewer_name and reviewer_designation are required for audit traceability.")
+
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+    try:
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
+        updated = RailwaySignallingIntelligenceEngine.apply_item_verification(
+            graph,
+            item_type=str(payload.get("item_type") or "node"),
+            item_id=str(payload.get("item_id") or ""),
+            decision=str(payload.get("decision") or ""),
+            reviewer_name=reviewer_name,
+            reviewer_designation=reviewer_designation,
+            note=str(payload.get("note") or "").strip(),
+        )
+        graph_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        db.add(ProcessingLog(
+            document_id=document_id,
+            job_id=f"verify_{document_id}",
+            stage="engineering_verification",
+            status="completed",
+            message=f"{reviewer_name} ({reviewer_designation}) marked {payload.get('item_type')}:{payload.get('item_id')} -> {payload.get('decision')}",
+        ))
+        await db.commit()
+        return {"ok": True, "document_id": document_id, "graph": updated}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to persist verification review: {exc}")
+
+
+@router.post("/documents/{document_id}/railway-graph/signoff")
+async def signoff_railway_graph(
+    document_id: int,
+    payload: Dict[str, Any],
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Records a human engineering review sign-off for a processed railway drawing."""
+    sid = get_session_id(request, response)
+    doc = (await db.execute(select(Document).where(Document.id == document_id, Document.session_id == sid))).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    graph_path = settings.output_path / f"eng_graph_doc_{document_id}.json"
+    if not graph_path.exists():
+        raise HTTPException(status_code=404, detail="Railway graph data not found for this document.")
+
+    reviewer_name = str(payload.get("reviewer_name") or "").strip()
+    reviewer_designation = str(payload.get("reviewer_designation") or "").strip()
+    confirm_human_review = bool(payload.get("confirm_human_review"))
+    if not reviewer_name or not reviewer_designation:
+        raise HTTPException(status_code=400, detail="Engineer Name and Designation are required for sign-off.")
+    if not confirm_human_review:
+        raise HTTPException(status_code=400, detail="You must confirm that a qualified human engineer reviewed the extracted data.")
+
+    from app.services.railway_intelligence import RailwaySignallingIntelligenceEngine
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    graph = RailwaySignallingIntelligenceEngine._ensure_enriched_graph(graph)
+    updated = RailwaySignallingIntelligenceEngine.record_engineer_signoff(
+        graph,
+        reviewer_name=reviewer_name,
+        reviewer_designation=reviewer_designation,
+        employee_id=str(payload.get("employee_id") or "").strip(),
+        remarks=str(payload.get("remarks") or "").strip(),
+    )
+    graph_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+    so = updated["engineer_signoff"]
+    db.add(ProcessingLog(
+        document_id=document_id,
+        job_id=f"signoff_{document_id}",
+        stage="engineering_signoff",
+        status="completed",
+        message=f"Sign-off ({so['status']}) by {reviewer_name} ({reviewer_designation}) — {so['pending_items_at_signoff']} pending item(s).",
+    ))
+    await db.commit()
+    return {"ok": True, "document_id": document_id, "signoff": so, "graph": updated}
 
 
 @router.get("/documents/{document_id}/original-page-image")

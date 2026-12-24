@@ -870,6 +870,10 @@ class RailwaySignallingIntelligenceEngine:
         # SHEET 1: DOCUMENT INFORMATION
         for g in graphs:
             fn = str(g.get("filename") or "")
+            so = g.get("engineer_signoff") if isinstance(g.get("engineer_signoff"), dict) else {}
+            ver_status = _safe(so.get("status"), "PENDING HUMAN REVIEW")
+            rev_by = f"{so.get('reviewer_name', '')} ({so.get('reviewer_designation', '')})".strip(" ()") if so.get("reviewer_name") else NOT_FOUND
+            rev_dt = _safe(so.get("signed_at"))
             _push(
                 CONSOLIDATED_9_SHEETS[0], "Document Information", fn, _safe(g.get("drawing_number")),
                 {
@@ -881,8 +885,11 @@ class RailwaySignallingIntelligenceEngine:
                     "Drawing Number": _safe(g.get("drawing_number")),
                     "Revision Number": _safe(g.get("revision_number")),
                     "Approval Information": _safe(g.get("approval_status")),
+                    "Engineering Verification Status": ver_status,
+                    "Reviewed By": rev_by,
+                    "Sign-Off Date": rev_dt,
                     "Processing Date": proc_date,
-                    "Source Safety Note": "Analysis Only — Human Verification Required",
+                    "Source Safety Note": "Human Extraction Review — Not Statutory Commissioning Approval",
                 },
                 conf=g.get("overall_confidence", 0.9),
             )
@@ -1215,6 +1222,46 @@ class RailwaySignallingIntelligenceEngine:
                 },
                 conf=0.0, status="needs_review", page=m.get("page", 1),
             )
+        # Human verification reviews & engineer sign-offs recorded in UI
+        for g in graphs:
+            fn = str(g.get("filename") or "")
+            for rev in g.get("verification_reviews") or []:
+                val_id += 1
+                dec = str(rev.get("decision") or NEEDS_VERIFICATION)
+                _push(
+                    CONSOLIDATED_9_SHEETS[8], "Validation & Uncertainty", f"REVITEM_{val_id}", str(rev.get("item_id") or ""),
+                    {
+                        "Record ID": f"VAL_{val_id:03d}",
+                        "Component": f"{rev.get('item_type', 'item')} {rev.get('item_id', '')}",
+                        "Extracted Value": f"{fn} · Reviewer: {rev.get('reviewer_name', '')} ({rev.get('reviewer_designation', '')}) · {rev.get('note', '')}",
+                        "Confidence": 1.0 if dec == "VERIFIED" else 0.5,
+                        "Validation Status": dec,
+                        "Missing Information": NOT_FOUND,
+                        "Conflicting Information": NOT_FOUND if dec == "VERIFIED" else "Rejected / Flagged by reviewer",
+                        "Manual Review Required": "NO" if dec == "VERIFIED" else "YES",
+                    },
+                    conf=1.0 if dec == "VERIFIED" else 0.5,
+                    status="valid" if dec == "VERIFIED" else "needs_review",
+                )
+            so = g.get("engineer_signoff")
+            if isinstance(so, dict) and so.get("reviewer_name"):
+                val_id += 1
+                _push(
+                    CONSOLIDATED_9_SHEETS[8], "Validation & Uncertainty", f"SIGNOFF_{val_id}", fn,
+                    {
+                        "Record ID": f"VAL_{val_id:03d}",
+                        "Component": f"SIGN-OFF: {fn}",
+                        "Extracted Value": f"{so.get('reviewer_name')} ({so.get('reviewer_designation')}) · {so.get('signed_at', '')} · {so.get('remarks', '')}",
+                        "Confidence": 1.0,
+                        "Validation Status": str(so.get("status") or "REVIEWED_WITH_PENDING_ITEMS"),
+                        "Missing Information": f"{so.get('pending_items_at_signoff', 0)} pending item(s)" if so.get("pending_items_at_signoff", 0) else NOT_FOUND,
+                        "Conflicting Information": NOT_FOUND,
+                        "Manual Review Required": "NO" if so.get("status") == "ENGINEERING_REVIEW_COMPLETE" else "YES",
+                    },
+                    conf=1.0,
+                    status="valid" if so.get("status") == "ENGINEERING_REVIEW_COMPLETE" else "needs_review",
+                )
+
         if val_id == 0:
             _push(CONSOLIDATED_9_SHEETS[8], "Validation & Uncertainty", "Summary", "No conflicts detected", {
                 "Record ID": "VAL_001", "Component": "Overall Project", "Extracted Value": "No automated conflicts flagged",
@@ -1223,3 +1270,145 @@ class RailwaySignallingIntelligenceEngine:
             }, conf=1.0, status="needs_review")
 
         return recs
+
+    @classmethod
+    def apply_item_verification(
+        cls,
+        graph_dict: Dict[str, Any],
+        item_type: str,
+        item_id: str,
+        decision: str,
+        reviewer_name: str,
+        reviewer_designation: str,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Updates a node/edge/table item's verification status with immutable reviewer audit history."""
+        g = dict(graph_dict)
+        norm_dec = str(decision or "").strip().upper()
+        if norm_dec not in ("VERIFIED", "NEEDS VERIFICATION", "REJECTED"):
+            raise ValueError("Decision must be 'VERIFIED', 'NEEDS VERIFICATION', or 'REJECTED'.")
+        ts = datetime.now(timezone.utc).isoformat()
+        target_id = str(item_id or "").strip()
+        target_type = str(item_type or "").strip().lower()
+        updated = False
+
+        if target_type == "node":
+            for n in g.get("nodes") or []:
+                if str(n.get("id")) == target_id:
+                    n.setdefault("original_verification_status", n.get("verification_status", NEEDS_VERIFICATION))
+                    n["verification_status"] = norm_dec
+                    n["reviewed_by"] = reviewer_name
+                    n["reviewer_designation"] = reviewer_designation
+                    n["review_note"] = note
+                    n["reviewed_at"] = ts
+                    updated = True
+                    break
+        elif target_type == "edge":
+            for e in g.get("edges") or []:
+                if str(e.get("id")) == target_id:
+                    e.setdefault("original_verification_status", e.get("verification_status", NEEDS_VERIFICATION))
+                    e["verification_status"] = norm_dec
+                    e["uncertain"] = norm_dec == NEEDS_VERIFICATION
+                    e["reviewed_by"] = reviewer_name
+                    e["reviewer_designation"] = reviewer_designation
+                    e["review_note"] = note
+                    e["reviewed_at"] = ts
+                    updated = True
+                    break
+        else:
+            # Match table row across categorized_tables (format: "<table_key>:<component_id>" or "<component_id>")
+            ct = g.get("categorized_tables") or {}
+            tbl_hint, comp_hint = target_id.split(":", 1) if ":" in target_id else ("", target_id)
+            for tkey, rows in ct.items():
+                if tbl_hint and tkey != tbl_hint:
+                    continue
+                for r in rows or []:
+                    if str(r.get("component_id")) == comp_hint:
+                        r.setdefault("original_verification_status", r.get("verification_status", NEEDS_VERIFICATION))
+                        r["verification_status"] = norm_dec
+                        r["reviewed_by"] = reviewer_name
+                        r["reviewer_designation"] = reviewer_designation
+                        r["review_note"] = note
+                        r["reviewed_at"] = ts
+                        updated = True
+                        break
+                if updated:
+                    break
+
+        if not updated:
+            raise ValueError(f"Item '{target_type}:{target_id}' not found in railway graph.")
+
+        reviews = [
+            rv for rv in (g.get("verification_reviews") or [])
+            if not (rv.get("item_type") == target_type and rv.get("item_id") == target_id)
+        ]
+        reviews.append({
+            "item_type": target_type,
+            "item_id": target_id,
+            "decision": norm_dec,
+            "reviewer_name": reviewer_name,
+            "reviewer_designation": reviewer_designation,
+            "note": note,
+            "reviewed_at": ts,
+        })
+        g["verification_reviews"] = reviews
+        g["verification_summary"] = cls.compute_verification_summary(g)
+        g["uncertain_count"] = int(g["verification_summary"]["pending_count"])
+        return g
+
+    @classmethod
+    def compute_verification_summary(cls, graph_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Computes live counts of verified, pending, and rejected items across nodes & edges."""
+        nodes = graph_dict.get("nodes") or []
+        edges = graph_dict.get("edges") or []
+        all_items = list(nodes) + list(edges)
+        total = len(all_items)
+        pending = sum(1 for x in all_items if x.get("verification_status") == NEEDS_VERIFICATION)
+        rejected = sum(1 for x in all_items if x.get("verification_status") == "REJECTED")
+        verified = sum(1 for x in all_items if x.get("verification_status") == "VERIFIED")
+        pct = round(((verified + rejected) / total) * 100.0, 1) if total > 0 else 0.0
+        return {
+            "total_items": total,
+            "verified_count": verified,
+            "pending_count": pending,
+            "rejected_count": rejected,
+            "completion_pct": pct,
+        }
+
+    @classmethod
+    def record_engineer_signoff(
+        cls,
+        graph_dict: Dict[str, Any],
+        reviewer_name: str,
+        reviewer_designation: str,
+        employee_id: str = "",
+        remarks: str = "",
+    ) -> Dict[str, Any]:
+        """Records an auditable human engineering verification sign-off (not statutory commissioning approval)."""
+        g = dict(graph_dict)
+        vsum = cls.compute_verification_summary(g)
+        ts = datetime.now(timezone.utc).isoformat()
+        pending = int(vsum["pending_count"])
+        status = "ENGINEERING_REVIEW_COMPLETE" if pending == 0 else "REVIEWED_WITH_PENDING_ITEMS"
+        signoff = {
+            "status": status,
+            "reviewer_name": reviewer_name,
+            "reviewer_designation": reviewer_designation,
+            "employee_id": employee_id,
+            "remarks": remarks,
+            "signed_at": ts,
+            "pending_items_at_signoff": pending,
+            "verified_items_at_signoff": int(vsum["verified_count"]),
+            "rejected_items_at_signoff": int(vsum["rejected_count"]),
+            "scope_notice": (
+                "Records qualified human review of extracted document data. "
+                "Does NOT replace statutory railway signalling design or safety commissioning approval."
+            ),
+        }
+        g["engineer_signoff"] = signoff
+        history = list(g.get("signoff_history") or [])
+        history.append(signoff)
+        g["signoff_history"] = history
+        g["verification_summary"] = vsum
+        g["uncertain_count"] = pending
+        return g

@@ -339,6 +339,10 @@ export const syncConsolidatedRailwayOnline = async (docIds = []) =>
   (await api.post('/railway-intelligence/sync-consolidated-online', {
     doc_ids: docIds.map(Number).filter(Boolean),
   })).data;
+export const verifyRailwayGraphItem = async (docId, payload) =>
+  (await api.post(`/documents/${docId}/railway-graph/verify-item`, payload)).data;
+export const signoffRailwayGraph = async (docId, payload) =>
+  (await api.post(`/documents/${docId}/railway-graph/signoff`, payload)).data;
 export const getDocumentDiagrams = async (docId) => (await api.get(`/documents/${docId}/diagrams`)).data;
 export const getDocumentRagContext = async (docId) => (await api.get(`/documents/${docId}/rag-context`)).data;
 export const queryDocumentRag = async (docId, payload) => (await api.post(`/documents/${docId}/rag-query`, payload)).data;

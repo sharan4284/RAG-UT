@@ -10,6 +10,7 @@ import {
   getDocumentDetails, getDocumentRailwayGraph, getOriginalDrawingImageUrl,
   compareRailwayGraphs, getRailwayProjectSummary, askRailwayAssistant,
   downloadConsolidatedRailwayExcel, syncConsolidatedRailwayOnline,
+  verifyRailwayGraphItem, signoffRailwayGraph,
   queryDocumentRag, downloadDocumentExcel,
   triggerUnifiedSync, getDashboardSummary, getWebSocketProcessingUrl,
   createReconnectingWebSocket, formatApiError
@@ -101,6 +102,16 @@ export default function RailwayGraphWorkspacePage() {
   const [projectSummary, setProjectSummary] = useState(null);
   const [projectLoading, setProjectLoading] = useState(false);
   const [syncing9Sheet, setSyncing9Sheet] = useState(false);
+
+  // Interactive Engineering Verification & Human Sign-Off Workflow
+  const [showVerifyPanel, setShowVerifyPanel] = useState(false);
+  const [reviewerName, setReviewerName] = useState('');
+  const [reviewerDesignation, setReviewerDesignation] = useState('');
+  const [reviewerStaffId, setReviewerStaffId] = useState('');
+  const [signoffRemarks, setSignoffRemarks] = useState('');
+  const [confirmHumanReview, setConfirmHumanReview] = useState(false);
+  const [verifyBusyId, setVerifyBusyId] = useState('');
+  const [signingOff, setSigningOff] = useState(false);
 
   const loadWorkspace = async (preferDocId = null) => {
     try {
@@ -366,6 +377,102 @@ export default function RailwayGraphWorkspacePage() {
     }
   };
 
+  const handleVerifyItem = async (itemType, itemId, decision, note = '') => {
+    if (!selectedId) return;
+    if (!reviewerName.trim() || !reviewerDesignation.trim()) {
+      setShowVerifyPanel(true);
+      setBanner({ type: 'warning', text: 'Enter Reviewer Name and Designation in the Engineering Verification panel before marking items.' });
+      return;
+    }
+    try {
+      setVerifyBusyId(`${itemType}:${itemId}`);
+      setBanner(null);
+      const res = await verifyRailwayGraphItem(selectedId, {
+        item_type: itemType,
+        item_id: itemId,
+        decision,
+        reviewer_name: reviewerName.trim(),
+        reviewer_designation: reviewerDesignation.trim(),
+        note,
+      });
+      if (res?.graph) setGraphData(res.graph);
+      setBanner({ type: 'success', text: `Marked ${itemType} '${itemId}' as ${decision} by ${reviewerName.trim()} (${reviewerDesignation.trim()}).` });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setVerifyBusyId('');
+    }
+  };
+
+  const handleRecordSignoff = async () => {
+    if (!selectedId) return;
+    if (!reviewerName.trim() || !reviewerDesignation.trim()) {
+      setBanner({ type: 'warning', text: 'Engineer Name and Designation are required to record sign-off.' });
+      return;
+    }
+    if (!confirmHumanReview) {
+      setBanner({ type: 'warning', text: 'Please check the confirmation box acknowledging human document review.' });
+      return;
+    }
+    try {
+      setSigningOff(true);
+      setBanner(null);
+      const res = await signoffRailwayGraph(selectedId, {
+        reviewer_name: reviewerName.trim(),
+        reviewer_designation: reviewerDesignation.trim(),
+        employee_id: reviewerStaffId.trim(),
+        remarks: signoffRemarks.trim(),
+        confirm_human_review: true,
+      });
+      if (res?.graph) setGraphData(res.graph);
+      setBanner({
+        type: 'success',
+        text: `Human engineering review recorded (${res?.signoff?.status}) by ${reviewerName.trim()} (${reviewerDesignation.trim()}). Click "Sync 9-Sheet to Excel Online" to push to OneDrive.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'danger', text: formatApiError(err) });
+    } finally {
+      setSigningOff(false);
+    }
+  };
+
+  const reviewItems = useMemo(() => {
+    if (!graphData) return [];
+    const list = [];
+    for (const n of graphData.nodes || []) {
+      list.push({
+        item_type: 'node',
+        item_id: n.id,
+        label: n.label || n.id,
+        category: n.component_type,
+        page: n.page || 1,
+        confidence: n.confidence || 0,
+        status: n.verification_status || 'NEEDS VERIFICATION',
+        reviewed_by: n.reviewed_by || '',
+        note: n.review_note || '',
+      });
+    }
+    for (const e of graphData.edges || []) {
+      if (e.uncertain || e.verification_status === 'NEEDS VERIFICATION' || e.reviewed_by) {
+        list.push({
+          item_type: 'edge',
+          item_id: e.id,
+          label: e.label || `${e.source} -> ${e.target}`,
+          category: e.edge_type,
+          page: 1,
+          confidence: e.confidence || 0,
+          status: e.verification_status || 'NEEDS VERIFICATION',
+          reviewed_by: e.reviewed_by || '',
+          note: e.review_note || '',
+        });
+      }
+    }
+    // Sort NEEDS VERIFICATION & REJECTED to the top so reviewers see unresolved items immediately
+    const rank = (s) => (s === 'NEEDS VERIFICATION' ? 0 : s === 'REJECTED' ? 1 : 2);
+    list.sort((a, b) => rank(a.status) - rank(b.status) || a.confidence - b.confidence);
+    return list;
+  }, [graphData]);
+
   const nodeMap = useMemo(() => {
     const m = {};
     for (const n of graphData?.nodes || []) m[n.id] = n;
@@ -437,10 +544,145 @@ export default function RailwayGraphWorkspacePage() {
 
       {banner && <div className={`alerts alert-${banner.type}`}>{banner.text}</div>}
 
-      <div className="alerts alert-warning" style={{ marginBottom: 12, fontSize: '0.8rem' }}>
-        <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-        <strong>Engineering Verification Notice:</strong> Analysis &amp; decision-support only — does not determine train movements, authorize routes, or replace approved railway engineering verification. Red/green drawing lines are treated as CAD markup (not operational signal aspects) unless verified by chart/legend. Uncertain connections are flagged <code>NEEDS VERIFICATION</code>.
-      </div>
+      {(() => {
+        const vsum = graphData?.verification_summary || { total_items: 0, verified_count: 0, pending_count: 0, rejected_count: 0, completion_pct: 0 };
+        const signoff = graphData?.engineer_signoff;
+        const isReviewComplete = signoff?.status === 'ENGINEERING_REVIEW_COMPLETE';
+        return (
+          <>
+            <div className={`alerts ${isReviewComplete ? 'alert-success' : 'alert-warning'}`} style={{ marginBottom: 12, fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <div>
+                {isReviewComplete ? (
+                  <CheckCircle2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                ) : (
+                  <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                )}
+                <strong>Engineering Verification Notice:</strong> Analysis &amp; decision-support only — does not replace statutory railway signalling commissioning approval. Red/green drawing lines are CAD markup (not operational signal aspects) unless verified by chart/legend.{' '}
+                {graphData && (
+                  <span>
+                    <strong>Status:</strong> {vsum.verified_count} verified · {vsum.pending_count} pending · {vsum.rejected_count} rejected ({vsum.completion_pct}% reviewed).
+                    {signoff?.reviewer_name && (
+                      <>
+                        {' '}<strong>Signed off:</strong> {signoff.reviewer_name} ({signoff.reviewer_designation}) · {signoff.status}
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              {selectedId && graphData && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShowVerifyPanel((p) => !p)}
+                >
+                  {showVerifyPanel ? 'Hide Verification Checklist' : 'Fulfill Verification Checklist'}
+                </button>
+              )}
+            </div>
+
+            {showVerifyPanel && selectedId && graphData && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                  <div>
+                    <h3 style={{ fontSize: '0.95rem', fontWeight: 700, margin: 0 }}>
+                      Human Engineering Verification Checklist &amp; Sign-Off
+                    </h3>
+                    <p style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', margin: '2px 0 0' }}>
+                      Review flagged components against the source PDF, record decisions, and sign off with your name and designation. All reviews persist and export to Sheet 9 (<code>VALIDATION &amp; UNCERTAINTY</code>) and Sheet 1.
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={syncing9Sheet} onClick={handleSync9SheetOnline}>
+                    <RefreshCw size={13} /> Sync Verified Status to Excel Online
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, marginBottom: 12 }}>
+                  <input
+                    className="input"
+                    placeholder="Engineer Name *"
+                    value={reviewerName}
+                    onChange={(e) => setReviewerName(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="Designation (e.g. SSE Signal) *"
+                    value={reviewerDesignation}
+                    onChange={(e) => setReviewerDesignation(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="Staff / Employee ID (optional)"
+                    value={reviewerStaffId}
+                    onChange={(e) => setReviewerStaffId(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="Verification remarks (optional)"
+                    value={signoffRemarks}
+                    onChange={(e) => setSignoffRemarks(e.target.value)}
+                  />
+                </div>
+
+                <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto', marginBottom: 12 }}>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Type</th>
+                        <th>Component</th>
+                        <th>Page</th>
+                        <th>Conf</th>
+                        <th>Status</th>
+                        <th>Reviewer</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {reviewItems.slice(0, 80).map((it) => {
+                        const busy = verifyBusyId === `${it.item_type}:${it.item_id}`;
+                        return (
+                          <tr key={`${it.item_type}:${it.item_id}`}>
+                            <td>{it.category}</td>
+                            <td><strong>{it.label}</strong></td>
+                            <td>P{it.page}</td>
+                            <td>{Math.round((it.confidence || 0) * 100)}%</td>
+                            <td>
+                              <span className={`badge ${it.status === 'VERIFIED' ? 'badge-success' : it.status === 'REJECTED' ? 'badge-danger' : 'badge-warning'}`}>
+                                {it.status}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: '0.74rem' }}>{it.reviewed_by || '—'}</td>
+                            <td style={{ display: 'flex', gap: 4 }}>
+                              <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '2px 7px', fontSize: '0.72rem' }} disabled={busy} onClick={() => handleVerifyItem(it.item_type, it.item_id, 'VERIFIED')}>
+                                Verify
+                              </button>
+                              <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '2px 7px', fontSize: '0.72rem' }} disabled={busy} onClick={() => handleVerifyItem(it.item_type, it.item_id, 'NEEDS VERIFICATION')}>
+                                Pending
+                              </button>
+                              <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '2px 7px', fontSize: '0.72rem' }} disabled={busy} onClick={() => handleVerifyItem(it.item_type, it.item_id, 'REJECTED')}>
+                                Reject
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <label style={{ fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={confirmHumanReview} onChange={(e) => setConfirmHumanReview(e.target.checked)} />
+                    <span>I confirm a qualified human engineer reviewed the extracted values against the source drawing (not statutory commissioning approval).</span>
+                  </label>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={signingOff} onClick={handleRecordSignoff}>
+                    <CheckCircle2 size={14} /> {signingOff ? 'Recording...' : 'Record Human Verification Sign-Off'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {/* Multi-PDF Railway Signalling Intelligence & Consolidated 9-Sheet Workbook */}
       <div className="card" style={{ marginBottom: 16 }}>
