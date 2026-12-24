@@ -499,13 +499,10 @@ class EngineeringDrawingAgent:
                     date_val = m_dt_in.group(1).strip()
             full_name = inline_dt_rx.sub("", full_name).strip()
             full_name = re.sub(r"\bDate\s*:.*$", "", full_name, flags=re.I).strip()
-            # Deduplicate consecutive repeated words/names in OCR/digital merge (e.g. "SANJAY KUMAR JHA  SANJAY KUMAR JHA")
-            toks_fn = full_name.split()
-            if len(toks_fn) >= 2 and len(toks_fn) % 2 == 0 and toks_fn[: len(toks_fn) // 2] == toks_fn[len(toks_fn) // 2 :]:
-                full_name = " ".join(toks_fn[: len(toks_fn) // 2])
+            full_name = full_name.strip(" '\"`,;:")
             if not full_name:
                 m_sig_name = re.sub(r"Digitally\s+signed\s+by\s*", "", sig_joined, flags=re.I).strip()
-                m_sig_name = inline_dt_rx.sub("", m_sig_name).strip()
+                m_sig_name = inline_dt_rx.sub("", m_sig_name).strip(" '\"`,;:")
                 full_name = m_sig_name or NOT_FOUND_VALUE
 
             des_text = " ".join(des_parts).strip() or NOT_FOUND_VALUE
@@ -513,8 +510,33 @@ class EngineeringDrawingAgent:
             if des_text == NOT_FOUND_VALUE and re.fullmatch(r"(?:KIR|HQ|ENGG|S&T|DCM|DRM|SSE|CSTE|CTPM|CPDE)[A-Z0-9\-/]{2,}", full_name, re.I):
                 des_text = full_name
                 m_sig_only = re.sub(r"Digitally\s+signed\s+by\s*", "", sig_joined, flags=re.I)
-                m_sig_only = inline_dt_rx.sub("", m_sig_only).strip()
+                m_sig_only = inline_dt_rx.sub("", m_sig_only).strip(" '\"`,;:")
                 full_name = m_sig_only if (m_sig_only and m_sig_only.upper() != des_text.upper()) else NOT_FOUND_VALUE
+
+            # Final deduplication pass for ALL branches (fixes "AJIT KUMAR PATRA  AJIT KUMAR PATRA", "KAIKHOLEN SINGSON SINGSON", etc.)
+            if full_name != NOT_FOUND_VALUE:
+                toks_fn = full_name.strip(" '\"`,;:").split()
+                dedup_toks: List[str] = []
+                for tk in toks_fn:
+                    if dedup_toks and tk.upper() == dedup_toks[-1].upper():
+                        continue
+                    dedup_toks.append(tk)
+                if len(dedup_toks) >= 4 and len(dedup_toks) % 2 == 0 and [t.upper() for t in dedup_toks[: len(dedup_toks) // 2]] == [t.upper() for t in dedup_toks[len(dedup_toks) // 2 :]]:
+                    dedup_toks = dedup_toks[: len(dedup_toks) // 2]
+                if len(dedup_toks) >= 4 and len({t.upper() for t in dedup_toks}) < len(dedup_toks):
+                    seen_nt = set()
+                    uniq_nt = []
+                    for tk in dedup_toks:
+                        tu = tk.upper()
+                        if tu not in seen_nt:
+                            seen_nt.add(tu)
+                            uniq_nt.append(tk)
+                    dedup_toks = uniq_nt
+                full_name = " ".join(dedup_toks).strip() or NOT_FOUND_VALUE
+
+            # Clean trailing unmatched quote in date strings (e.g. "+05'30" -> "+05'30'")
+            if date_val != NOT_FOUND_VALUE and date_val.endswith("+05'30"):
+                date_val = date_val + "'"
             is_missing = full_name == NOT_FOUND_VALUE or sig_joined == NOT_FOUND_VALUE
 
             rows.append(
