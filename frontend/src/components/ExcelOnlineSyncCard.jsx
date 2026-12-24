@@ -27,7 +27,7 @@ function StatusBadge({ status }) {
   return <span className={`badge ${cls}`}>{s.replace(/_/g, ' ')}</span>;
 }
 
-export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlobalBanner }) {
+export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlobalBanner, onOnlineStatusChange }) {
   const [onlineStatus, setOnlineStatus] = useState(null);
   const [diagnostics, setDiagnostics] = useState(null);
   const [livePreview, setLivePreview] = useState(null);
@@ -70,6 +70,7 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
       }
       const st = stRes.data;
       setOnlineStatus(st);
+      if (typeof onOnlineStatusChange === 'function') onOnlineStatusChange(st);
 
       const diag = await getExcelOnlineDiagnostics(Boolean(probeLive && st?.connected)).catch(() => null);
       if (seq !== loadSeqRef.current) return;

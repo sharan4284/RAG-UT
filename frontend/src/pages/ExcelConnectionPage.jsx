@@ -37,6 +37,7 @@ export default function ExcelConnectionPage() {
   const [settings, setSettings] = useState(null);
   const [livePreview, setLivePreview] = useState(null);
   const [browserHandle, setBrowserHandle] = useState(null);
+  const [onlineWorkbookUrl, setOnlineWorkbookUrl] = useState('');
 
   const [modeTab, setModeTab] = useState('connect'); // connect | new_book | new_sheet
   const [connectPath, setConnectPath] = useState('');
@@ -526,12 +527,12 @@ export default function ExcelConnectionPage() {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <a
-            href="https://excel.cloud.microsoft/"
+            href={onlineWorkbookUrl || 'https://excel.cloud.microsoft/'}
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-primary"
             style={{ textDecoration: 'none' }}
-            title="Open Microsoft Excel Online in a new browser tab"
+            title={onlineWorkbookUrl ? 'Open the active synced workbook directly in Microsoft Excel Online' : 'Open Microsoft Excel Online in a new browser tab'}
           >
             <ExternalLink size={14} /> Open Excel Online
           </a>
@@ -570,6 +571,7 @@ export default function ExcelConnectionPage() {
         settings={settings}
         onSettingsUpdated={(updated) => setSettings(updated)}
         onGlobalBanner={setBanner}
+        onOnlineStatusChange={(st) => setOnlineWorkbookUrl(st?.connection?.selected_workbook_url || '')}
       />
 
       {/* Secondary: Optional Local Backup Workbook Summary */}
