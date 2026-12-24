@@ -991,6 +991,7 @@ class ExcelOnlineService:
         seen_ids = set()
         workbooks: List[Dict[str, Any]] = []
         endpoints = [
+            "/me/drive/root/children?$select=id,name,size,webUrl,lastModifiedDateTime,file,parentReference",
             "/me/drive/root/search(q='.xlsx')",
             "/me/drive/sharedWithMe",
         ]
@@ -998,6 +999,8 @@ class ExcelOnlineService:
             resp = await self._graph_request(db, conn, "GET", ep)
             if resp.status_code >= 400:
                 if idx == 0:
+                    logger.warning(f"OneDrive root/children returned {resp.status_code}: {resp.text[:200]}")
+                elif idx == 1 and not workbooks:
                     raise ExcelOnlineAPIError(f"Failed listing OneDrive workbooks ({resp.status_code}): {resp.text[:300]}")
                 continue
             items = resp.json().get("value", []) or []
@@ -1014,7 +1017,7 @@ class ExcelOnlineService:
                     "item_id": iid,
                     "drive_id": (remote.get("parentReference") or {}).get("driveId"),
                     "name": name,
-                    "source": "sharepoint_shared" if idx > 0 else "onedrive",
+                    "source": "sharepoint_shared" if idx == 2 else "onedrive",
                     "web_url": remote.get("webUrl") or item.get("webUrl"),
                     "last_modified": remote.get("lastModifiedDateTime") or item.get("lastModifiedDateTime"),
                     "size": remote.get("size") or item.get("size"),

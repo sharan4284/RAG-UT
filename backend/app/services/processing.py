@@ -257,7 +257,15 @@ class DocumentProcessor:
                             raise PDFPasswordRequiredError("PDF is password-protected.")
                     if HAS_PDFPLUMBER and _pdfplumber is not None:
                         try:
-                            plumber_handle = _pdfplumber.open(str(file_path), password=pdf_password or "")
+                            # Skip full pdfplumber handle on huge CAD sheets (>=2400pt) in low-mem mode to prevent 512MB OOM spikes
+                            is_huge_cad = False
+                            if fitz_handle is not None and len(fitz_handle) > 0:
+                                r0 = fitz_handle[0].rect
+                                is_huge_cad = max(float(r0.width or 0), float(r0.height or 0)) >= 2400.0
+                            if is_huge_cad and (os.environ.get("EXCELFLOW_LOW_MEM") == "1" or (sys.platform.startswith("linux") and os.environ.get("RENDER"))):
+                                plumber_handle = None
+                            else:
+                                plumber_handle = _pdfplumber.open(str(file_path), password=pdf_password or "")
                         except Exception:
                             plumber_handle = None
 

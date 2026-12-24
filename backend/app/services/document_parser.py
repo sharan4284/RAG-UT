@@ -131,7 +131,17 @@ class MultiFormatDocumentParser:
 
         # 1. pdfplumber table extraction (bordered first, then validated text-aligned fallback)
         page_banner_meta: List[List[str]] = []
-        if HAS_PDFPLUMBER:
+        low_mem_skip_plumber = False
+        if fitz_doc is not None and page_index < len(fitz_doc):
+            try:
+                _fr = fitz_doc[page_index].rect
+                if max(float(_fr.width or 0), float(_fr.height or 0)) >= 2400.0 and (
+                    OCRService._is_low_memory_container() or os.environ.get("EXCELFLOW_LOW_MEM") == "1"
+                ):
+                    low_mem_skip_plumber = True
+            except Exception:
+                pass
+        if HAS_PDFPLUMBER and not low_mem_skip_plumber:
             own_plumber = None
             try:
                 active_plumber = plumber_pdf
@@ -140,7 +150,13 @@ class MultiFormatDocumentParser:
                     active_plumber = own_plumber
                 if page_index < len(active_plumber.pages):
                     p_page = active_plumber.pages[page_index]
-                    bordered = p_page.extract_tables() or []
+                    p_max_pt = max(float(p_page.width or 0), float(p_page.height or 0))
+                    is_huge_cad_sheet = p_max_pt >= 2400.0
+                    low_mem_skip_plumber = (
+                        is_huge_cad_sheet
+                        and (OCRService._is_low_memory_container() or os.environ.get("EXCELFLOW_LOW_MEM") == "1")
+                    )
+                    bordered = [] if low_mem_skip_plumber else (p_page.extract_tables() or [])
                     for ext_tab in bordered:
                         cleaned_info = self._clean_table_with_metadata(ext_tab)
                         if not cleaned_info:
@@ -164,7 +180,7 @@ class MultiFormatDocumentParser:
                                 tbl_dict["report_banner_rows"] = list(page_banner_meta)
                             page_tables.append(tbl_dict)
 
-                    if not page_tables:
+                    if not page_tables and not low_mem_skip_plumber:
                         text_tabs = p_page.extract_tables({
                             "vertical_strategy": "text",
                             "horizontal_strategy": "text",
@@ -249,6 +265,13 @@ class MultiFormatDocumentParser:
                     render_dpi = 160 if OCRService._is_low_memory_container() else 200
                 else:
                     render_dpi = 72 if (OCRService._is_low_memory_container() and page_no > 3) else 105
+                # Clamp pixel dimensions on huge CAD/engineering sheets (e.g. 7030x2154pt -> 2400x735px instead of 10252x3141px / 97MB!)
+                max_px_dim = 2400.0 if OCRService._is_low_memory_container() else 3600.0
+                pw_pt = max(float(page.rect.width or 1.0), 1.0)
+                ph_pt = max(float(page.rect.height or 1.0), 1.0)
+                est_max_px = max(pw_pt, ph_pt) * (render_dpi / 72.0)
+                if est_max_px > max_px_dim:
+                    render_dpi = max(18, int(render_dpi * (max_px_dim / est_max_px)))
                 pix = page.get_pixmap(dpi=render_dpi)
                 pix.save(str(preview_path))
                 pix = None
