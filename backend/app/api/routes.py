@@ -955,8 +955,15 @@ async def list_jobs(request: Request, response: Response, limit: int = Query(30,
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=MessageResponse)
-async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
-    job = (await db.execute(select(ProcessingJob).where(ProcessingJob.id == job_id))).scalar_one_or_none()
+async def cancel_job(job_id: str, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    sid = get_session_id(request, response)
+    job = (
+        await db.execute(
+            select(ProcessingJob)
+            .join(Document, ProcessingJob.document_id == Document.id)
+            .where(ProcessingJob.id == job_id, Document.session_id == sid)
+        )
+    ).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Processing job not found.")
     if job.status in ("completed", "failed", "cancelled"):
