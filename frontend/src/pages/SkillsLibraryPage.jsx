@@ -222,15 +222,15 @@ export default function SkillsLibraryPage() {
                   : 1
               );
               return (
-                <div key={fr.fixture_name || fr.fixture} style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-subtle)', fontSize: '0.8rem' }}>
+                <div key={fr.fixture_name || fr.fixture || fr.name} style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-subtle)', fontSize: '0.8rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <strong>{fr.fixture_name || fr.fixture}</strong>
+                    <strong>{fr.fixture_name || fr.fixture || fr.name}</strong>
                     <span className={`badge ${fr.passed ? 'badge-success' : 'badge-danger'}`}>{fr.passed ? 'PASSED' : 'FAILED'}</span>
                   </div>
                   <div style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
                     Accuracy: {Math.round(metricAcc * 100)}% · Duration: {fr.duration_ms}ms
                   </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>{fr.details}</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>{fr.details || fr.detail}</div>
                 </div>
               );
             })}

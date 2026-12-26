@@ -106,6 +106,7 @@ export default function RailwayGraphWorkspacePage() {
   const [boqData, setBoqData] = useState(null);
   const [boqLoading, setBoqLoading] = useState(false);
   const [syncingBoq, setSyncingBoq] = useState(false);
+  const [origImgError, setOrigImgError] = useState(false);
 
   // Interactive Engineering Verification & Human Sign-Off Workflow
   const [showVerifyPanel, setShowVerifyPanel] = useState(false);
@@ -563,9 +564,10 @@ export default function RailwayGraphWorkspacePage() {
           </button>
           <select
             className="input"
-            style={{ width: 'auto', maxWidth: 280 }}
+            style={{ width: 'auto', maxWidth: 320, minWidth: 200, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}
             value={selectedId}
             onChange={(e) => {
+              setOrigImgError(false);
               setSelectedId(e.target.value);
               setSearchParams(e.target.value ? { id: e.target.value } : {});
             }}
@@ -861,14 +863,19 @@ export default function RailwayGraphWorkspacePage() {
       </div>
 
       {/* Live WebSocket Pipeline Progress Bar */}
-      {procStatus && (
+      {procStatus && (() => {
+        const displayStatus =
+          procStatus.current_stage === 'completed' || (procStatus.progress_percent ?? 0) >= 100 || docDetail?.status === 'completed'
+            ? 'completed'
+            : procStatus.overall_status;
+        return (
         <div className="card" style={{ marginBottom: 14, padding: '10px 14px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '0.82rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className={`badge ${wsLive ? 'badge-success' : 'badge-neutral'}`}>
                 {wsLive ? 'Live Stream Connected' : 'Snapshot'}
               </span>
-              <strong>Status: {procStatus.overall_status}</strong>
+              <strong>Status: {displayStatus}</strong>
               <span style={{ color: 'var(--text-secondary)' }}>
                 Stage: <code>{procStatus.current_stage || 'idle'}</code> ({procStatus.progress_percent ?? 0}%)
               </span>
@@ -884,13 +891,14 @@ export default function RailwayGraphWorkspacePage() {
               </span>
             </div>
           </div>
-          {procStatus.overall_status !== 'completed' && (
+          {displayStatus !== 'completed' && (
             <div style={{ marginTop: 8, height: 6, borderRadius: 99, background: 'var(--border)', overflow: 'hidden' }}>
               <div style={{ width: `${Math.min(100, Math.max(4, procStatus.progress_percent || 0))}%`, height: '100%', background: 'var(--primary)', transition: 'width 250ms ease' }} />
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {!graphData ? (
         <div className="card empty-state">
@@ -903,7 +911,7 @@ export default function RailwayGraphWorkspacePage() {
       ) : (
         <>
           {/* Summary KPI Strip */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8, marginBottom: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginBottom: 14 }}>
             {[
               ['Station', graphData.station_code || graphData.station_name],
               ['Drawing No.', graphData.drawing_number || 'NOT FOUND'],
@@ -916,9 +924,9 @@ export default function RailwayGraphWorkspacePage() {
               ['Level Crossings', graphData.validation_summary?.level_crossings ?? 0],
               ['Confidence', `${Math.round((graphData.overall_confidence || 0) * 100)}%`],
             ].map(([lbl, val]) => (
-              <div key={lbl} className="card" style={{ padding: '8px 10px' }}>
+              <div key={lbl} className="card" style={{ padding: '8px 10px' }} title={String(val ?? '')}>
                 <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{lbl}</div>
-                <div style={{ fontSize: '0.96rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{val}</div>
+                <div style={{ fontSize: '0.94rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{val}</div>
               </div>
             ))}
           </div>
@@ -937,11 +945,60 @@ export default function RailwayGraphWorkspacePage() {
                 </div>
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBoqData(null)}>Close Preview</button>
               </div>
+              {boqData.stations.length > 1 && (() => {
+                const sumV = boqData.stations.reduce((s, stn) => s + Number(stn.totals?.voltage_channels || 0), 0);
+                const sumI = boqData.stations.reduce((s, stn) => s + Number(stn.totals?.current_channels || 0), 0);
+                const sumT = boqData.stations.reduce((s, stn) => s + Number(stn.totals?.total_channels || 0), 0);
+                const sumP = boqData.stations.reduce((s, stn) => s + Number(stn.totals?.pfc || 0), 0);
+                return (
+                  <div style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 8, background: 'rgba(30, 58, 95, 0.08)', border: '1px solid var(--border)' }}>
+                    <div style={{ fontWeight: 700, fontSize: '0.84rem', marginBottom: 6 }}>
+                      <span style={{ background: '#1E3A5F', color: '#FFFFFF', padding: '2px 8px', borderRadius: 4, marginRight: 8 }}>
+                        {boqData.summary_sheet || `total ${boqData.stations.length} stn`}
+                      </span>
+                      Consolidated Rollup — {sumV} V-Ch · {sumI} I-Ch · {sumT} Total Channels · {sumP} PFC
+                    </div>
+                    <div className="table-wrap">
+                      <table className="data-table" style={{ fontSize: '0.76rem' }}>
+                        <thead>
+                          <tr>
+                            <th>Station</th>
+                            <th>Name</th>
+                            <th style={{ textAlign: 'right' }}>V-Ch</th>
+                            <th style={{ textAlign: 'right' }}>I-Ch</th>
+                            <th style={{ textAlign: 'right' }}>Total Ch</th>
+                            <th style={{ textAlign: 'right' }}>PFC</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {boqData.stations.map((s) => (
+                            <tr key={`sum_${s.station_code}`}>
+                              <td><strong style={{ background: '#92D050', color: '#111827', padding: '1px 6px', borderRadius: 3 }}>{s.station_code}</strong></td>
+                              <td>{s.station_name && s.station_name !== s.station_code ? s.station_name : s.station_code}</td>
+                              <td style={{ textAlign: 'right' }}>{s.totals.voltage_channels}</td>
+                              <td style={{ textAlign: 'right' }}>{s.totals.current_channels}</td>
+                              <td style={{ textAlign: 'right', fontWeight: 700 }}>{s.totals.total_channels}</td>
+                              <td style={{ textAlign: 'right' }}>{s.totals.pfc}</td>
+                            </tr>
+                          ))}
+                          <tr style={{ fontWeight: 700, background: 'rgba(217, 225, 242, 0.6)' }}>
+                            <td colSpan={2}>Total ({boqData.stations.length} Stations)</td>
+                            <td style={{ textAlign: 'right' }}>{sumV}</td>
+                            <td style={{ textAlign: 'right' }}>{sumI}</td>
+                            <td style={{ textAlign: 'right' }}>{sumT}</td>
+                            <td style={{ textAlign: 'right' }}>{sumP}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
               {boqData.stations.map((stn) => (
                 <div key={stn.station_code} style={{ marginBottom: 14 }}>
                   <div style={{ fontWeight: 700, fontSize: '0.84rem', marginBottom: 6, color: 'var(--text-primary)' }}>
                     <span style={{ background: '#92D050', color: '#111827', padding: '2px 8px', borderRadius: 4, marginRight: 8 }}>{stn.station_code}</span>
-                    {stn.station_name} — {stn.totals.voltage_channels} V-Ch · {stn.totals.current_channels} I-Ch · {stn.totals.total_channels} Total Channels · {stn.totals.pfc} PFC
+                    {stn.station_name && stn.station_name !== stn.station_code ? `${stn.station_name} · ` : ''}{stn.totals.voltage_channels} V-Ch · {stn.totals.current_channels} I-Ch · {stn.totals.total_channels} Total Channels · {stn.totals.pfc} PFC
                   </div>
                   <div className="table-wrap">
                     <table className="data-table" style={{ fontSize: '0.76rem' }}>
@@ -1061,10 +1118,10 @@ export default function RailwayGraphWorkspacePage() {
                   Min Conf {confidenceFloor}%
                   <input type="range" min={0} max={95} step={5} value={confidenceFloor} onChange={(e) => setConfidenceFloor(Number(e.target.value))} />
                 </label>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.25).toFixed(2))))}><ZoomOut size={13} /></button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))}><ZoomIn size={13} /></button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}><RotateCcw size={13} /></button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsFullscreen((f) => !f)}>
+                <button type="button" className="btn btn-secondary btn-sm" aria-label="Zoom out" title="Zoom out" onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.25).toFixed(2))))}><ZoomOut size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" aria-label="Zoom in" title="Zoom in" onClick={() => setZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))}><ZoomIn size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" aria-label="Reset zoom and pan" title="Reset zoom and pan" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}><RotateCcw size={13} /></button>
+                <button type="button" className="btn btn-secondary btn-sm" aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'} onClick={() => setIsFullscreen((f) => !f)}>
                   {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 </button>
               </div>
@@ -1104,11 +1161,24 @@ export default function RailwayGraphWorkspacePage() {
                   }}
                 >
                   {viewMode === 'original' ? (
+                    origImgError ? (
+                      <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, textAlign: 'center', color: darkCanvas ? '#CBD5E1' : 'var(--text-secondary)' }}>
+                        <Eye size={28} style={{ opacity: 0.55, marginBottom: 8 }} />
+                        <div style={{ fontWeight: 600, marginBottom: 4 }}>Original Drawing Preview Not Cached</div>
+                        <div style={{ fontSize: '0.78rem', maxWidth: 420, marginBottom: 12 }}>
+                          The source PDF preview image for this earlier upload is not stored on the current server instance. Your extracted graph and structured records remain safely stored in PostgreSQL.
+                        </div>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => setViewMode('graph')}>
+                          Switch to Mode B: Extracted Graph
+                        </button>
+                      </div>
+                    ) : (
                     <div style={{ position: 'relative', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                       <img
                         src={getOriginalDrawingImageUrl(selectedId, 1)}
                         alt={graphData.filename}
                         draggable={false}
+                        onError={() => setOrigImgError(true)}
                         style={{ width: '100%', height: '100%', objectFit: 'contain', userSelect: 'none' }}
                       />
                       {showOverlay && (
@@ -1140,6 +1210,7 @@ export default function RailwayGraphWorkspacePage() {
                         </svg>
                       )}
                     </div>
+                    )
                   ) : (
                     <svg viewBox="0 0 1000 420" style={{ width: '100%', height: '100%' }}>
                       {/* Background Grid */}
@@ -1277,7 +1348,7 @@ export default function RailwayGraphWorkspacePage() {
           {/* 11-Category Structured Tables */}
           <div className="card" style={{ marginBottom: 16 }}>
             <h3 style={{ fontSize: '0.96rem', fontWeight: 700, marginBottom: 8 }}>Structured Railway Components (11 Categories)</h3>
-            <div className="tabs" style={{ marginBottom: 10 }}>
+            <div className="tabs" style={{ marginBottom: 10, flexWrap: 'wrap', gap: 4 }}>
               {TABLE_TABS.map(([k, lbl]) => {
                 const cnt = ((graphData.categorized_tables || {})[k] || []).length;
                 return (
