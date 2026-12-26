@@ -1549,11 +1549,113 @@ class DocumentProcessor:
                 should_sync_online = bool(
                     eff_mode == "auto"
                     and online_conn
-                    and online_conn.selected_item_id
                     and (not user_cfg or getattr(user_cfg, "auto_sync_online", True) is not False)
                 )
 
-                if should_sync_online:
+                if should_sync_online and not worksheet_name and sep_mode:
+                    # Per-document dedicated OneDrive workbook:
+                    # Every uploaded file creates its OWN brand-new Excel Online workbook
+                    # containing multiple formatted worksheets (BOQ + all extracted sheets for railway PDFs,
+                    # or separate organized table/period sheets for all other PDFs).
+                    from app.services.excel_online_service import ExcelOnlineService
+
+                    per_doc_wb_name = ExcelAutomationEngine.make_document_workbook_name(document.filename, document_id)
+                    await self._step(
+                        db_session,
+                        job,
+                        document_id,
+                        "excel_writing",
+                        "running",
+                        97,
+                        f"Creating dedicated Microsoft Excel Online workbook '{per_doc_wb_name}' with multiple formatted sheets...",
+                    )
+                    try:
+                        base_boq_bytes: Optional[bytes] = None
+                        boq_expected_sheets: List[str] = []
+                        if railway_graph is not None:
+                            from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
+
+                            rg_dict_one = railway_graph.model_dump() if hasattr(railway_graph, "model_dump") else dict(railway_graph)
+                            _, base_boq_bytes, single_boq_meta = await asyncio.to_thread(
+                                build_channel_boq_xlsx_bytes, [rg_dict_one]
+                            )
+                            boq_expected_sheets = list(single_boq_meta.get("sheet_names") or [])
+
+                        # Build records payload from DB rows using UnifiedSyncManager rules so SK/246 & NEEDS VERIFICATION are preserved
+                        doc_db_rows = (
+                            await db_session.execute(
+                                select(ExtractedData).where(ExtractedData.document_id == document_id)
+                            )
+                        ).scalars().all()
+                        sync_payload = UnifiedSyncManager.build_document_payload(document, doc_db_rows)
+                        if not sync_payload and to_insert:
+                            sync_payload = to_insert
+
+                        per_doc_xlsx_bytes = await asyncio.to_thread(
+                            ExcelAutomationEngine.export_records_to_xlsx_bytes,
+                            document.filename,
+                            persisted_tables if railway_graph is None else [],
+                            sync_payload,
+                            base_boq_bytes,
+                        )
+                        online_svc = ExcelOnlineService()
+                        upload_res = await online_svc.upload_formatted_xlsx_and_verify(
+                            db=db_session,
+                            conn=online_conn,
+                            filename=per_doc_wb_name,
+                            xlsx_bytes=per_doc_xlsx_bytes,
+                            expected_sheets=boq_expected_sheets or None,
+                            set_as_selected=True,
+                        )
+                        is_verified_doc = bool(upload_res.get("verified"))
+                        synced_list = upload_res.get("synced_sheets") or []
+                        db_session.add(ExcelSyncAudit(
+                            session_id=sid_scope,
+                            document_id=document_id,
+                            workbook_name=upload_res["workbook_name"],
+                            file_path=upload_res.get("web_url") or f"graph://onedrive/{upload_res.get('item_id')}",
+                            worksheet_name=", ".join(synced_list)[:120],
+                            engine_used="microsoft_graph_excel_online_xlsx",
+                            operating_mode="auto",
+                            rows_inserted=len(sync_payload),
+                            rows_updated=0,
+                            duplicates_skipped=0,
+                            total_rows_after=len(sync_payload),
+                            verified=is_verified_doc,
+                            verification_details=upload_res.get("verification_details", ""),
+                            status="Synchronized" if is_verified_doc else "Uploaded",
+                            error_message=None if is_verified_doc else upload_res.get("verification_details"),
+                        ))
+                        document.sync_status = "synchronized" if is_verified_doc else "failed"
+                        document.sync_error = None if is_verified_doc else upload_res.get("verification_details")
+                        document.last_synced_at = datetime.now() if is_verified_doc else None
+                        job.sync_status = document.sync_status
+                        await db_session.commit()
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "completed" if is_verified_doc else "failed",
+                            99,
+                            f"Created new Excel Online workbook '{upload_res['workbook_name']}' ({len(synced_list)} sheet(s): {', '.join(synced_list[:8])}{'...' if len(synced_list) > 8 else ''}) — {upload_res.get('verification_details', '')}",
+                            upload_res,
+                        )
+                    except Exception as per_doc_err:
+                        logger.error(f"Per-document Excel Online workbook creation failed for doc #{document_id}: {per_doc_err}")
+                        document.sync_status = "failed"
+                        document.sync_error = str(per_doc_err)[:400]
+                        job.sync_status = "failed"
+                        await self._step(
+                            db_session,
+                            job,
+                            document_id,
+                            "cell_verification",
+                            "failed",
+                            99,
+                            f"Microsoft Excel Online sync failed: {document.sync_error}",
+                        )
+                elif should_sync_online and online_conn.selected_item_id:
                     await self._step(
                         db_session,
                         job,
@@ -1611,9 +1713,7 @@ class DocumentProcessor:
                             online_dest,
                         )
 
-                # Auto-upload formatted station Channel Estimation BOQ (.xlsx) to OneDrive in real time
-                # Builds '<STATION>_Channel_BOQ.xlsx' (single station) OR live consolidated 'All_Stations_Channel_BOQ.xlsx'
-                # with one green-header sheet per station + 'total N stn' cross-sheet formula rollup!
+                # Keep consolidated multi-station BOQ rollup updated in background (without replacing the new per-doc active workbook)
                 if (
                     eff_mode == "auto"
                     and online_conn
@@ -1626,9 +1726,7 @@ class DocumentProcessor:
                         from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
 
                         rg_dict = railway_graph.model_dump() if hasattr(railway_graph, "model_dump") else dict(railway_graph)
-                        # Load ALL processed railway drawings for this session so multi-station uploads roll up automatically
                         all_session_graphs: List[Dict[str, Any]] = []
-                        seen_gids = set()
                         art_rows = (
                             await db_session.execute(
                                 select(RailwayGraphArtifact)
@@ -1643,7 +1741,6 @@ class DocumentProcessor:
                                 parsed_g = json.loads(ar.graph_json)
                                 if isinstance(parsed_g, dict):
                                     all_session_graphs.append(parsed_g)
-                                    seen_gids.add(int(ar.document_id))
                             except Exception:
                                 pass
                         all_session_graphs.append(rg_dict)
@@ -1652,43 +1749,19 @@ class DocumentProcessor:
                         boq_name, boq_bytes, boq_meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, all_session_graphs)
                         if len(boq_meta.get("stations") or []) > 1:
                             boq_name = "All_Stations_Channel_BOQ.xlsx"
-                        boq_res = await online_svc.upload_formatted_xlsx_and_verify(
-                            db=db_session,
-                            conn=online_conn,
-                            filename=boq_name,
-                            xlsx_bytes=boq_bytes,
-                            expected_sheets=boq_meta.get("sheet_names") or [],
-                            set_as_selected=not bool(online_conn.selected_item_id),
-                        )
-                        db_session.add(ExcelSyncAudit(
-                            session_id=sid_scope,
-                            document_id=document_id,
-                            workbook_name=boq_res["workbook_name"],
-                            file_path=boq_res.get("web_url") or f"graph://onedrive/{boq_res.get('item_id')}",
-                            worksheet_name=", ".join(boq_res.get("synced_sheets") or [])[:120],
-                            engine_used="microsoft_graph_excel_online_xlsx",
-                            operating_mode="auto",
-                            rows_inserted=17 * int(boq_meta.get("station_count") or 1),
-                            rows_updated=0,
-                            duplicates_skipped=0,
-                            verified=bool(boq_res.get("verified")),
-                            verification_details=boq_res.get("verification_details", ""),
-                            status="Synchronized" if boq_res.get("verified") else "Uploaded",
-                            error_message=None if boq_res.get("verified") else boq_res.get("verification_details"),
-                        ))
-                        await db_session.commit()
-                        await self._step(
-                            db_session,
-                            job,
-                            document_id,
-                            "cell_verification",
-                            "completed",
-                            99,
-                            f"Real-time Channel BOQ '{boq_res['workbook_name']}' synced ({', '.join(boq_res.get('synced_sheets') or [])}) to Microsoft Excel Online.",
-                            boq_res,
-                        )
+                            boq_res = await online_svc.upload_formatted_xlsx_and_verify(
+                                db=db_session,
+                                conn=online_conn,
+                                filename=boq_name,
+                                xlsx_bytes=boq_bytes,
+                                expected_sheets=boq_meta.get("sheet_names") or [],
+                                set_as_selected=False,
+                            )
+                            logger.info(
+                                f"Background multi-station BOQ rollup updated: {boq_res.get('workbook_name')} ({boq_res.get('synced_sheets')})"
+                            )
                     except Exception as boq_err:
-                        logger.warning(f"Auto Channel BOQ OneDrive upload note for doc #{document_id}: {boq_err}")
+                        logger.warning(f"Background multi-station BOQ rollup note for doc #{document_id}: {boq_err}")
             except Exception as sync_mgr_err:
                 logger.warning(f"UnifiedSyncManager hook note for doc #{document_id}: {sync_mgr_err}")
 

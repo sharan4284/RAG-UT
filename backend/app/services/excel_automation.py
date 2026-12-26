@@ -1707,6 +1707,12 @@ class ExcelAutomationEngine:
         stem = re.sub(r"[^A-Za-z0-9_\- ]+", "_", Path(doc_filename).stem).strip()[:20]
         return cls.sanitize_sheet_name(f"{stem}_Doc{doc_id}")
 
+    @classmethod
+    def make_document_workbook_name(cls, doc_filename: str, doc_id: int) -> str:
+        stem = re.sub(r'[\\/:*?"<>|]+', "_", Path(doc_filename).stem)
+        stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", stem).strip("_ .")[:42] or "Document"
+        return f"{stem}_Doc{doc_id}.xlsx"
+
     @staticmethod
     def _norm_name(name: str) -> str:
         return re.sub(r"\s+", " ", str(name or "").replace("_", " ").replace("-", " ")).strip().lower()
@@ -1902,16 +1908,24 @@ class ExcelAutomationEngine:
         doc_name: str,
         tables: List[Dict[str, Any]],
         records: List[Dict[str, Any]],
+        base_xlsx_bytes: Optional[bytes] = None,
     ) -> bytes:
-        """Generates an in-memory styled .xlsx workbook from extracted document tables and records."""
+        """Generates an in-memory styled .xlsx workbook (optionally appending onto a formatted BOQ base workbook)."""
         import io
 
-        wb = openpyxl.Workbook()
+        if base_xlsx_bytes:
+            wb = openpyxl.load_workbook(io.BytesIO(base_xlsx_bytes))
+            used_names = {s.lower() for s in wb.sheetnames}
+            append_only = True
+        else:
+            wb = openpyxl.Workbook()
+            used_names = set()
+            append_only = False
+
         has_ws_buckets = any(
             isinstance(r.get("structured_row"), dict) and str(r["structured_row"].get("_worksheet") or "").strip()
             for r in (records or [])
         )
-        used_names = set()
 
         if has_ws_buckets:
             buckets: Dict[str, List[Dict[str, Any]]] = {}
@@ -1930,7 +1944,7 @@ class ExcelAutomationEngine:
                     sfx += 1
                 used_names.add(target_name.lower())
 
-                cur_ws = first_ws if idx_b == 0 else wb.create_sheet(title=target_name)
+                cur_ws = first_ws if (idx_b == 0 and not append_only) else wb.create_sheet(title=target_name)
                 cur_ws.title = target_name
                 cur_ws.views.sheetView[0].showGridLines = True
                 headers_b = cls._collect_source_fields(b_recs)
@@ -1944,8 +1958,16 @@ class ExcelAutomationEngine:
                     cur_ws.auto_filter.ref = f"A1:{get_column_letter(len(headers_b))}{max(1, len(b_recs) + 1)}"
                 cls._autofit_columns(cur_ws)
         else:
-            ws = wb.active
-            ws.title = "Extracted_Data"
+            if append_only:
+                target_name = "Extracted_Data"
+                sfx = 1
+                while target_name.lower() in used_names:
+                    target_name = cls.sanitize_sheet_name(f"Extracted_Data_{sfx}")
+                    sfx += 1
+                ws = wb.create_sheet(title=target_name)
+            else:
+                ws = wb.active
+                ws.title = "Extracted_Data"
             ws.views.sheetView[0].showGridLines = True
 
             source_headers = cls._collect_source_fields(records) if records else ["Field Name", "Extracted Value", "Page", "Source Document"]
@@ -1958,7 +1980,7 @@ class ExcelAutomationEngine:
             if source_headers:
                 ws.auto_filter.ref = f"A1:{get_column_letter(len(source_headers))}{max(1, len(records) + 1)}"
             cls._autofit_columns(ws)
-            used_names = {ws.title.lower()}
+            used_names.add(ws.title.lower())
         for t_idx, tbl in enumerate(tables or [], start=1):
             headers = [str(h) for h in (tbl.get("headers") or []) if str(h).strip()]
             rows = tbl.get("rows") or []
