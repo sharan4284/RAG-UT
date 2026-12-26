@@ -169,6 +169,14 @@ def derive_station_boq_from_graphs(station_code: str, graphs: List[Dict[str, Any
             if aid:
                 acs_seen.add(aid)
 
+        # Also capture explicitly labeled axle counters listed under track_information (e.g. BPAC/HASSDAC/MSDAC/SSDAC)
+        for tr in ct.get("track_information") or []:
+            lt = str(tr.get("layout_type") or "").upper()
+            if "AXLE COUNTER" in lt or "BPAC" in str(tr.get("component_id") or "").upper():
+                tid_raw = str(tr.get("component_id") or "").strip().upper()
+                if any(tok in tid_raw for tok in ("HASSDAC", "MSDAC", "SSDAC", "BPAC", "DPAC", "EVAC")) and len(tid_raw) >= 5:
+                    acs_seen.add(_norm_id(tid_raw))
+
         for p in ct.get("point_information") or []:
             pid = _norm_id(p.get("component_id"))
             if pid and pid not in pts_map:
@@ -179,7 +187,7 @@ def derive_station_boq_from_graphs(station_code: str, graphs: List[Dict[str, Any
             if lid:
                 lcs_seen.add(lid)
 
-        # Look for explicit route indicator or A-marker tokens inside annotations
+        # Look for explicit route indicator or A-marker tokens inside annotations and route rows
         for ann in g.get("engineering_annotations") or []:
             atxt = str(ann.get("extracted_text") or "").upper()
             if "A MARKER" in atxt or "A-MARKER" in atxt:
@@ -187,6 +195,10 @@ def derive_station_boq_from_graphs(station_code: str, graphs: List[Dict[str, Any
                 remarks["a_marker"].append("Detected A-MARKER note — verify count")
                 estimated_keys.add("a_marker")
             for m_ri in re.findall(r"\bRI[-\s]*\d+\b|\bROUTE\s+INDICATOR\s*[-:#]?\s*[A-Z0-9]+\b", atxt):
+                route_indicators_seen.add(_norm_id(m_ri))
+        for rt in ct.get("route_information") or []:
+            rtxt = f"{rt.get('component_id', '')} {rt.get('original_text', '')}".upper()
+            for m_ri in re.findall(r"\bRI[-\s]*\d+\b|\bROUTE\s+INDICATOR\s*[-:#]?\s*[A-Z0-9]+\b", rtxt):
                 route_indicators_seen.add(_norm_id(m_ri))
 
     # Classify Signals honestly from explicit IDs / category / Signal Aspect Control Chart
@@ -588,12 +600,22 @@ def _write_summary_sheet(ws: Any, stations: List[Dict[str, Any]], st: Dict[str, 
         ws.cell(r, i_tot_col, f"={im_ltr}{r}*{tot_ltr}{r}" if spec.current_mult is not None else "")
         ws.cell(r, ch_tot_col, f"={vt_ltr}{r}" if spec.total_uses_voltage_only else f"={it_ltr}{r}+{vt_ltr}{r}")
         ws.cell(r, pfc_col, "" if spec.total_uses_voltage_only else f"={it_ltr}{r}+{vt_ltr}{r}")
-        ws.cell(r, rem_col, spec.default_remark)
+
+        row_needs_review = any(s["rows"][idx].get("needs_review") for s in stations)
+        review_stns = [s["station_code"] for s in stations if s["rows"][idx].get("needs_review")]
+        rem_text = spec.default_remark
+        if review_stns:
+            review_note = f"Verify on approved SIP ({', '.join(review_stns)})"
+            rem_text = f"{rem_text} | {review_note}".strip(" |")
+        ws.cell(r, rem_col, rem_text)
 
         for c in range(1, rem_col + 1):
             cell = ws.cell(r, c)
             cell.border = st["border_cell"]
-            cell.fill = st["fill_white"]
+            if row_needs_review and (c == tot_col or c == rem_col):
+                cell.fill = st["fill_review"]
+            else:
+                cell.fill = st["fill_white"]
             if c in (1, 2, 3):
                 cell.font = st["font_bold"] if c in (1, 2) else st["font_data"]
                 cell.alignment = st["al_center"] if c == 1 else st["al_left"]

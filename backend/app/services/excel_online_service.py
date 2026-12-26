@@ -1209,28 +1209,129 @@ class ExcelOnlineService:
             return {"worksheet_name": sheet, "headers": [], "row_count": 0, "preview_rows": [], "values": []}
         values = resp.json().get("values") or []
         hdr_idx = 0
+        data_start_idx = 1
+        boq_headers: Optional[List[str]] = None
+
         if values:
-            r0_non = sum(1 for c in values[0] if str(c or "").strip())
-            if r0_non <= 6 and len(values) > 2:
-                best_non = r0_non
-                for pi in range(1, min(10, len(values))):
-                    pr = values[pi] or []
-                    pr_non = sum(1 for c in pr if str(c or "").strip())
-                    v0 = str(pr[0] if pr else "").strip().lower()
-                    if v0 in ("s.no.", "s.no", "sno", "sl.no."):
-                        hdr_idx = pi
-                        break
-                    if pr_non > best_non and pr_non >= 6:
-                        best_non = pr_non
-                        hdr_idx = pi
-        headers = [str(c).strip() for c in values[hdr_idx] if str(c or "").strip()] if values else []
-        data_rows = [r for r in values[hdr_idx + 1 :] if any(str(c or "").strip() for c in r)] if len(values) > hdr_idx + 1 else []
+            # 1. Detect multi-row merged Channel BOQ headers (e.g. GAGA, ABKP, BJRI, total 1 stn, total 6 stn)
+            for pi in range(0, min(6, len(values))):
+                row_low = [str(c or "").strip().lower() for c in (values[pi] or [])]
+                joined_low = " ".join(row_low)
+                if (
+                    any(tok in joined_low for tok in ("sl. no", "sl.no", "sl no"))
+                    and "voltage channel" in joined_low
+                    and "current channel" in joined_low
+                ):
+                    hdr_idx = pi
+                    # Sub-header row carrying station codes + TOTAL sits 1 row below (merged 3-row header band)
+                    sub_row = [str(c or "").strip() for c in (values[pi + 1] if pi + 1 < len(values) else [])]
+                    data_start_idx = min(len(values), pi + 3)
+                    max_w = max(
+                        len(values[pi] or []),
+                        len(sub_row),
+                        max((len(r or []) for r in values[data_start_idx : data_start_idx + 12]), default=0),
+                    )
+                    hdr_row_pad = [str(c or "").strip() for c in (values[pi] or [])] + [""] * max(0, max_w - len(values[pi] or []))
+                    sub_row_pad = sub_row + [""] * max(0, max_w - len(sub_row))
+
+                    def _find_col(needle: str) -> Optional[int]:
+                        for ci, lbl in enumerate(hdr_row_pad):
+                            if needle in lbl.lower():
+                                return ci
+                        return None
+
+                    vc_idx = _find_col("voltage channel")
+                    ic_idx = _find_col("current channel")
+                    tc_idx = _find_col("total channel")
+                    pfc_idx = _find_col("pfc")
+                    rem_idx = _find_col("remark")
+
+                    aligned: List[str] = []
+                    for ci in range(max_w):
+                        if ci == 0:
+                            aligned.append("Sl. No.")
+                        elif ci == 1:
+                            aligned.append("Category")
+                        elif ci == 2:
+                            aligned.append("Sub-Item")
+                        elif vc_idx is not None and ci == vc_idx:
+                            aligned.append("V-Mult")
+                        elif vc_idx is not None and ci == vc_idx + 1:
+                            aligned.append("Voltage Channels")
+                        elif ic_idx is not None and ci == ic_idx:
+                            aligned.append("I-Mult")
+                        elif ic_idx is not None and ci == ic_idx + 1:
+                            aligned.append("Current Channels")
+                        elif tc_idx is not None and ci == tc_idx:
+                            aligned.append("Total Channel")
+                        elif pfc_idx is not None and ci == pfc_idx:
+                            aligned.append("PFC")
+                        elif rem_idx is not None and ci == rem_idx:
+                            aligned.append("Remark")
+                        else:
+                            sub_lbl = sub_row_pad[ci]
+                            top_lbl = hdr_row_pad[ci]
+                            aligned.append(sub_lbl or top_lbl or f"Col {ci + 1}")
+                    boq_headers = aligned
+                    break
+
+            # 2. Normal single-row header discovery (stop at first real header row — never promote a data row!)
+            if boq_headers is None:
+                r0_non = sum(1 for c in values[0] if str(c or "").strip())
+                header_lead_tokens = {
+                    "s.no.", "s.no", "sno", "sl.no.", "sl. no.", "sl no", "sr. no.", "sr no",
+                    "document name", "signal id", "track id", "point number", "equipment id",
+                    "route id", "crossing number", "annotation id", "record id", "invoice number",
+                    "register no", "register number", "transaction date", "date", "field", "metric",
+                }
+                if r0_non <= 6 and len(values) > 2:
+                    best_non = r0_non
+                    for pi in range(1, min(10, len(values))):
+                        pr = values[pi] or []
+                        pr_non = sum(1 for c in pr if str(c or "").strip())
+                        v0 = str(pr[0] if pr else "").strip().lower()
+                        if v0 in header_lead_tokens:
+                            hdr_idx = pi
+                            break
+                        if pr_non > best_non and pr_non >= 6:
+                            best_non = pr_non
+                            hdr_idx = pi
+                            # Stop if the row is mostly text labels rather than numeric data
+                            alpha_cells = sum(1 for c in pr if str(c or "").strip() and not re.fullmatch(r"[\d.,%+\-]+", str(c).strip()))
+                            if alpha_cells >= max(4, int(pr_non * 0.7)):
+                                break
+                data_start_idx = hdr_idx + 1
+
+        if boq_headers is not None:
+            headers = boq_headers
+            data_rows = [
+                r for r in values[data_start_idx:]
+                if any(str(c or "").strip() for c in (r or []))
+            ]
+            # Filter out purely empty trailing cells beyond header width while preserving positional indices
+            normalized_values = [headers] + [
+                [r[ci] if ci < len(r) else "" for ci in range(len(headers))]
+                for r in data_rows
+            ]
+        else:
+            raw_hdr_row = values[hdr_idx] if values else []
+            last_non_empty = -1
+            for ci, c in enumerate(raw_hdr_row):
+                if str(c or "").strip():
+                    last_non_empty = ci
+            headers = [
+                (str(raw_hdr_row[ci]).strip() if ci < len(raw_hdr_row) and str(raw_hdr_row[ci]).strip() else f"Col {ci + 1}")
+                for ci in range(last_non_empty + 1)
+            ] if last_non_empty >= 0 else []
+            data_rows = [r for r in values[data_start_idx:] if any(str(c or "").strip() for c in r)] if len(values) > data_start_idx else []
+            normalized_values = values[hdr_idx:] if hdr_idx > 0 else values
+
         return {
             "worksheet_name": sheet,
             "headers": headers,
             "row_count": len(data_rows),
             "preview_rows": data_rows[:8],
-            "values": values[hdr_idx:] if hdr_idx > 0 else values,
+            "values": normalized_values,
         }
 
     async def create_worksheet(

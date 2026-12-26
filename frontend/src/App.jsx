@@ -172,11 +172,13 @@ export default function App() {
     };
     window.addEventListener('online', onRecoverSignal);
     window.addEventListener('focus', onRecoverSignal);
+    window.addEventListener('excelflow:online-status-changed', onRecoverSignal);
     document.addEventListener('visibilitychange', onRecoverSignal);
     return () => {
       clearInterval(timer);
       window.removeEventListener('online', onRecoverSignal);
       window.removeEventListener('focus', onRecoverSignal);
+      window.removeEventListener('excelflow:online-status-changed', onRecoverSignal);
       document.removeEventListener('visibilitychange', onRecoverSignal);
     };
   }, [pollHealth, offline]);

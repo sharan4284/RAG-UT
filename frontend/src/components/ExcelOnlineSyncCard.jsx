@@ -71,6 +71,7 @@ export default function ExcelOnlineSyncCard({ settings, onSettingsUpdated, onGlo
       const st = stRes.data;
       setOnlineStatus(st);
       if (typeof onOnlineStatusChange === 'function') onOnlineStatusChange(st);
+      window.dispatchEvent(new CustomEvent('excelflow:online-status-changed', { detail: st }));
 
       const diag = await getExcelOnlineDiagnostics(Boolean(probeLive && st?.connected)).catch(() => null);
       if (seq !== loadSeqRef.current) return;

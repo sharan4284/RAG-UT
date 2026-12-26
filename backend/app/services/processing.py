@@ -1611,7 +1611,9 @@ class DocumentProcessor:
                             online_dest,
                         )
 
-                # Auto-upload formatted station Channel Estimation BOQ (.xlsx) to OneDrive for railway drawings
+                # Auto-upload formatted station Channel Estimation BOQ (.xlsx) to OneDrive in real time
+                # Builds '<STATION>_Channel_BOQ.xlsx' (single station) OR live consolidated 'All_Stations_Channel_BOQ.xlsx'
+                # with one green-header sheet per station + 'total N stn' cross-sheet formula rollup!
                 if (
                     eff_mode == "auto"
                     and online_conn
@@ -1619,18 +1621,44 @@ class DocumentProcessor:
                     and (not user_cfg or getattr(user_cfg, "auto_sync_online", True) is not False)
                 ):
                     try:
+                        from app.models.database_models import RailwayGraphArtifact
                         from app.services.excel_online_service import ExcelOnlineService
                         from app.services.railway_channel_boq import build_channel_boq_xlsx_bytes
 
                         rg_dict = railway_graph.model_dump() if hasattr(railway_graph, "model_dump") else dict(railway_graph)
-                        boq_name, boq_bytes, boq_meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, [rg_dict])
-                        boq_res = await ExcelOnlineService().upload_formatted_xlsx_and_verify(
+                        # Load ALL processed railway drawings for this session so multi-station uploads roll up automatically
+                        all_session_graphs: List[Dict[str, Any]] = []
+                        seen_gids = set()
+                        art_rows = (
+                            await db_session.execute(
+                                select(RailwayGraphArtifact)
+                                .where(RailwayGraphArtifact.session_id == sid_scope)
+                                .order_by(RailwayGraphArtifact.document_id.asc())
+                            )
+                        ).scalars().all()
+                        for ar in art_rows:
+                            if not ar.graph_json or int(ar.document_id) == int(document_id):
+                                continue
+                            try:
+                                parsed_g = json.loads(ar.graph_json)
+                                if isinstance(parsed_g, dict):
+                                    all_session_graphs.append(parsed_g)
+                                    seen_gids.add(int(ar.document_id))
+                            except Exception:
+                                pass
+                        all_session_graphs.append(rg_dict)
+
+                        online_svc = ExcelOnlineService()
+                        boq_name, boq_bytes, boq_meta = await asyncio.to_thread(build_channel_boq_xlsx_bytes, all_session_graphs)
+                        if len(boq_meta.get("stations") or []) > 1:
+                            boq_name = "All_Stations_Channel_BOQ.xlsx"
+                        boq_res = await online_svc.upload_formatted_xlsx_and_verify(
                             db=db_session,
                             conn=online_conn,
                             filename=boq_name,
                             xlsx_bytes=boq_bytes,
                             expected_sheets=boq_meta.get("sheet_names") or [],
-                            set_as_selected=False,
+                            set_as_selected=not bool(online_conn.selected_item_id),
                         )
                         db_session.add(ExcelSyncAudit(
                             session_id=sid_scope,
@@ -1640,7 +1668,7 @@ class DocumentProcessor:
                             worksheet_name=", ".join(boq_res.get("synced_sheets") or [])[:120],
                             engine_used="microsoft_graph_excel_online_xlsx",
                             operating_mode="auto",
-                            rows_inserted=17,
+                            rows_inserted=17 * int(boq_meta.get("station_count") or 1),
                             rows_updated=0,
                             duplicates_skipped=0,
                             verified=bool(boq_res.get("verified")),
@@ -1656,7 +1684,7 @@ class DocumentProcessor:
                             "cell_verification",
                             "completed",
                             99,
-                            f"Uploaded formatted BOQ '{boq_res['workbook_name']}' ({', '.join(boq_res.get('synced_sheets') or [])}) to Excel Online.",
+                            f"Real-time Channel BOQ '{boq_res['workbook_name']}' synced ({', '.join(boq_res.get('synced_sheets') or [])}) to Microsoft Excel Online.",
                             boq_res,
                         )
                     except Exception as boq_err:
