@@ -269,6 +269,8 @@ async def detailed_system_health(request: Request, response: Response, db: Async
             "connected": online_connected,
             "workbook_selected": bool(online_connected and online_conn and online_conn.selected_item_id),
             "workbook_name": (online_conn.selected_workbook_name or "") if (online_connected and online_conn) else "",
+            "workbook_url": (online_conn.selected_workbook_url or "") if (online_connected and online_conn) else "",
+            "selected_workbook_url": (online_conn.selected_workbook_url or "") if (online_connected and online_conn) else "",
             "worksheet_name": (online_conn.selected_worksheet_name or "Extracted_Data") if (online_connected and online_conn) else "Extracted_Data",
             "account_email": (online_conn.microsoft_user_email or "") if (online_connected and online_conn) else "",
             "last_synced_at": online_conn.last_synced_at.isoformat() if (online_connected and online_conn and online_conn.last_synced_at) else None,
