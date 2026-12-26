@@ -938,10 +938,31 @@ class RailwayGraphBuilder:
 
         # Preserve specialized SIP sheets too (Level Crossings, Signal Aspect Control Chart, Approval Information)
         for lc in eng_report.level_crossings:
+            lc_ann = str(lc.associated_annotations or "")
+            if re.search(r"\bNON[-\s]*INTER[-\s]*LOCKED\b", lc_ann, re.I):
+                lc_il_status = "NON-INTERLOCKED"
+            elif re.search(r"\bINTER[-\s]*LOCKED\b", lc_ann, re.I):
+                lc_il_status = "INTERLOCKED"
+            else:
+                lc_il_status = NOT_FOUND_VALUE
+            has_conflict = "CONFLICT:" in lc_ann.upper()
+            lc_ver_status = "needs_review" if (has_conflict or lc.verification_status != "valid") else "valid"
+            lc_ver_label = NEEDS_VERIFICATION if lc_ver_status != "valid" else "VERIFIED"
             _push(
                 "Level Crossing Information", "engineering_level_crossings", "Level Crossing Information", f"LC {lc.lc_number}", f"{lc.classification} {lc.chainage}",
-                {"LC Number": lc.lc_number, "Classification": lc.classification, "Manning": lc.manning_status, "Chainage": lc.chainage, "KM Ref": lc.km_reference, "OHE Mast": lc.ohe_mast_ref, "TVU Details": lc.tvu_details, "Verification Status": "VERIFIED" if lc.verification_status == "valid" else NEEDS_VERIFICATION},
-                conf=lc.confidence, page=lc.page_number,
+                {
+                    "LC Number": lc.lc_number,
+                    "Classification": lc.classification,
+                    "Manning": lc.manning_status,
+                    "Interlocking Status": lc_il_status,
+                    "Chainage": lc.chainage,
+                    "KM Ref": lc.km_reference,
+                    "OHE Mast": lc.ohe_mast_ref,
+                    "TVU Details": lc.tvu_details,
+                    "Remarks / Conflict": lc_ann or NOT_FOUND_VALUE,
+                    "Verification Status": lc_ver_label,
+                },
+                conf=lc.confidence, status=lc_ver_status, page=lc.page_number,
             )
         for ch in eng_report.aspect_charts:
             row_d: Dict[str, Any] = {"Chart Name": ch.chart_name, "Direction": ch.direction, "Line No.": ch.line_no}

@@ -1101,18 +1101,30 @@ class EngineeringDrawingAgent:
                 if norm in seen_keys:
                     continue
                 seen_keys.add(norm)
-                # Find any nearby CSL= or dimension within 240px on same row
+                # Extract CSR/CSL directly from the track's own label text first so neighboring platforms never bleed over
                 meas = NOT_FOUND_VALUE
-                dim_hits = [
-                    str(o["text"]).strip()
-                    for o in evidence
-                    if int(o.get("page", 1)) == int(b.get("page", 1))
-                    and abs(float(o.get("cy", 0)) - float(b.get("cy", 0))) <= 45.0
-                    and abs(float(o.get("cx", 0)) - float(b.get("cx", 0))) <= 360.0
-                    and (self.CSL_RE.search(str(o.get("text") or "")) or self.DIM_RE.search(str(o.get("text") or "")))
-                ]
-                if dim_hits:
-                    meas = dim_hits[0]
+                own_csl = self.CSL_RE.search(txt)
+                own_csr = re.search(r"CSR\s*=\s*[\d.,]+\s*M\.?\s*(?:\([^)]+\))?", txt, re.I)
+                own_dim = self.DIM_RE.search(txt)
+                own_parts = [p.group(0).strip() for p in (own_csr, own_csl) if p]
+                if own_parts:
+                    meas = " | ".join(own_parts)
+                elif own_dim:
+                    meas = own_dim.group(0).strip()
+                else:
+                    # Only fall back to nearby boxes on the same row when the label itself has no measurement
+                    dim_hits = [
+                        (abs(float(o.get("cy", 0)) - float(b.get("cy", 0))) * 4.0 + abs(float(o.get("cx", 0)) - float(b.get("cx", 0))), str(o["text"]).strip())
+                        for o in evidence
+                        if int(o.get("page", 1)) == int(b.get("page", 1))
+                        and abs(float(o.get("cy", 0)) - float(b.get("cy", 0))) <= 45.0
+                        and abs(float(o.get("cx", 0)) - float(b.get("cx", 0))) <= 360.0
+                        and (self.CSL_RE.search(str(o.get("text") or "")) or self.DIM_RE.search(str(o.get("text") or "")))
+                        and not (kind == "Track Line" and "PLATFORM" in str(o.get("text") or "").upper())
+                    ]
+                    if dim_hits:
+                        dim_hits.sort(key=lambda item: item[0])
+                        meas = dim_hits[0][1]
 
                 dir_val = "COMMON"
                 if "UP" in txt.upper():

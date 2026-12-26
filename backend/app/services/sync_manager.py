@@ -51,13 +51,44 @@ class UnifiedSyncManager:
     @staticmethod
     def build_document_payload(doc: Document, rows: List[ExtractedData]) -> List[Dict[str, Any]]:
         payload: List[Dict[str, Any]] = []
+        _railway_structured_kinds = {
+            "engineering_level_crossings",
+            "engineering_aspect_chart",
+            "engineering_approvals",
+            "railway_signals",
+            "railway_tracks",
+            "railway_routes",
+            "railway_points",
+            "railway_curves",
+            "railway_platforms",
+            "railway_tc",
+        }
         for r in rows:
+            parsed_struct: Optional[Dict[str, Any]] = None
+            if r.structured_json:
+                try:
+                    tmp = json.loads(r.structured_json)
+                    if isinstance(tmp, dict):
+                        parsed_struct = tmp
+                except Exception:
+                    parsed_struct = None
+            sheet_kind = str((parsed_struct or {}).get("_sheet_kind") or "")
+            is_railway_structured = bool(
+                doc.domain == "railway_signalling"
+                and parsed_struct
+                and sheet_kind in _railway_structured_kinds
+            )
             has_structured_audit_flag = bool(
-                r.structured_json and float(r.confidence or 0.0) >= 0.85 and (
+                parsed_struct and float(r.confidence or 0.0) >= 0.85 and (
                     doc.domain == "academic_attendance" or (r.source_type == "table")
                 )
             )
-            if r.validation_status == "needs_review" and r.source_type != "railway_signal_cv" and not has_structured_audit_flag:
+            if (
+                r.validation_status == "needs_review"
+                and r.source_type != "railway_signal_cv"
+                and not has_structured_audit_flag
+                and not is_railway_structured
+            ):
                 continue
             item: Dict[str, Any] = {
                 "category": r.category,
@@ -69,13 +100,11 @@ class UnifiedSyncManager:
                 "document_name": doc.filename,
                 "validation_status": r.validation_status,
             }
-            if r.structured_json:
-                try:
-                    parsed = json.loads(r.structured_json)
-                    if isinstance(parsed, dict):
-                        item["structured_row"] = parsed
-                except Exception:
-                    pass
+            if parsed_struct is not None:
+                if is_railway_structured and r.validation_status == "needs_review":
+                    parsed_struct = dict(parsed_struct)
+                    parsed_struct["Verification Status"] = "NEEDS VERIFICATION"
+                item["structured_row"] = parsed_struct
             payload.append(item)
         struct_rows = [p for p in payload if "structured_row" in p]
         return struct_rows if struct_rows else payload
