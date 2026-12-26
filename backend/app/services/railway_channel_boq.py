@@ -351,12 +351,79 @@ def derive_station_boq_from_graphs(station_code: str, graphs: List[Dict[str, Any
 
 
 def group_graphs_by_station(graphs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Groups one or more extracted railway graphs by station code and builds BOQ payloads."""
+    """Groups railway graphs by canonical station code, merging name-only variants & dropping empty STN* fallbacks."""
+    def _clean_code(raw: Any) -> str:
+        val = str(raw or "").strip().upper()
+        if not val or val in ("NOT FOUND", "NONE", "NULL", "N/A"):
+            return ""
+        return re.sub(r"[^A-Z0-9_-]", "", val)[:12]
+
+    def _clean_name_keys(raw: Any) -> List[str]:
+        val = str(raw or "").strip().upper()
+        if not val or val in ("NOT FOUND", "NONE", "NULL", "N/A"):
+            return []
+        first_word = re.sub(r"[^A-Z0-9]", "", re.split(r"[\s\-/]+", val)[0])[:12]
+        full_norm = re.sub(r"[^A-Z0-9]", "", val)[:24]
+        keys: List[str] = []
+        for k in (full_norm, first_word):
+            if k and len(k) >= 3 and k not in keys:
+                keys.append(k)
+        return keys
+
+    # Pass 1: Build dynamic station_name -> station_code alias map from graphs that have both
+    name_to_code: Dict[str, str] = {}
+    known_codes: set = set()
+    for g in graphs:
+        cc = _clean_code(g.get("station_code"))
+        if cc:
+            known_codes.add(cc)
+            for nk in _clean_name_keys(g.get("station_name")):
+                name_to_code.setdefault(nk, cc)
+
+    # Pass 2: Assign every graph to its canonical station code
     grouped: Dict[str, List[Dict[str, Any]]] = {}
+    fallback_keys: set = set()
     for idx, g in enumerate(graphs, start=1):
-        code = _station_sheet_code(g, idx)
+        cc = _clean_code(g.get("station_code"))
+        if cc:
+            code = cc
+        else:
+            matched = ""
+            for nk in _clean_name_keys(g.get("station_name")):
+                if nk in name_to_code:
+                    matched = name_to_code[nk]
+                    break
+            if not matched:
+                # Check filename for "(CODE)" or known station name alias
+                fn_up = str(g.get("filename") or "").upper()
+                fn_norm = re.sub(r"[^A-Z0-9]", "", fn_up)
+                for kc in sorted(known_codes, key=len, reverse=True):
+                    if len(kc) >= 3 and re.search(rf"[\(\s_\-]{re.escape(kc)}[\)\s_\-]", fn_up):
+                        matched = kc
+                        break
+                if not matched:
+                    for nk, alias_code in sorted(name_to_code.items(), key=lambda kv: len(kv[0]), reverse=True):
+                        if len(nk) >= 4 and nk in fn_norm:
+                            matched = alias_code
+                            break
+            if matched:
+                code = matched
+            else:
+                code = _station_sheet_code(g, idx)
+                if re.fullmatch(r"STN\d+", code):
+                    fallback_keys.add(code)
         grouped.setdefault(code, []).append(g)
-    return [derive_station_boq_from_graphs(code, gs) for code, gs in grouped.items()]
+
+    results = [derive_station_boq_from_graphs(code, gs) for code, gs in grouped.items()]
+
+    # Pass 3: Drop unidentified empty fallback STN* tabs when real stations exist
+    has_named = any(r["station_code"] not in fallback_keys for r in results)
+    if has_named:
+        results = [
+            r for r in results
+            if not (r["station_code"] in fallback_keys and int((r.get("totals") or {}).get("total_channels") or 0) == 0)
+        ]
+    return results
 
 
 def _apply_boq_styles():
